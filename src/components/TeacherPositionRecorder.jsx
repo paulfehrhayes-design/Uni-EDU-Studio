@@ -25,10 +25,8 @@ const MAX_CAPTURE_SECONDS = 300;
 const MAX_LOCOMOTION_SERIES_SECONDS = 1800;
 const MAX_CAPTURE_SAMPLES = 54001;
 const MAX_JOINT_SAMPLE_AGE_MS = 250;
-const LOW_STATE_SAMPLE_INTERVAL_MS = 100;
 const CALIBRATION_SENSOR_TIMEOUT_MS = 1500;
 const CALIBRATION_STOP_TIMEOUT_MS = 5000;
-const LOW_STATE_REQUEST_TIMEOUT_MS = 500;
 const RATE_SWEEP_TARGETS_HZ = [10, 20, 30, 40, 50, 60, 80, 100, 150, 200];
 const RATE_SWEEP_PHASE_SECONDS = 2;
 const RATE_SWEEP_PHASE_MAX_SECONDS = 8;
@@ -119,119 +117,11 @@ function withTimeout(promise, milliseconds, label) {
   ]).finally(() => window.clearTimeout(timeoutId));
 }
 
-function makePoseAndJointFrame({ time, pose, positions, lowState = null }) {
+function makePoseAndJointFrame({ time, pose, positions }) {
   return {
     time,
     joints: [...positions],
     pose,
-    ...(lowState ? { low_state: lowState } : {}),
-  };
-}
-
-function normalizeLowStateResponse(response) {
-  const mapping = Array.isArray(response?.motor_joint_mapping)
-    ? response.motor_joint_mapping
-    : [];
-  const validMapping = mapping.length === G1_MODEL_INFO.joints.length
-    && mapping.every((entry, index) => (
-      entry?.joint_name === G1_MODEL_INFO.joints[index]
-      && entry.motor_index === (index < 13 ? index : index < 18 ? index + 2 : index + 4)
-    ))
-    && new Set(mapping.map(({ motor_index: motorIndex }) => motorIndex)).size === mapping.length;
-  const verifiedMapping = validMapping ? mapping : [];
-  if (response?.status !== 'available') {
-    return {
-      status: 'unavailable',
-      reason: typeof response?.reason === 'string' && response.reason
-        ? response.reason
-        : 'Unitree LowState telemetry is unavailable.',
-      motorJointMapping: verifiedMapping,
-    };
-  }
-  const motorState = response.motor_state;
-  const imuState = response.imu_state;
-  const validVector = (values) => Array.isArray(values)
-    && values.length === 3
-    && values.every(Number.isFinite);
-  if (
-    typeof response.received_at !== 'string'
-    || !Number.isFinite(new Date(response.received_at).getTime())
-    || !Number.isFinite(response.age_ms)
-    || response.age_ms < 0
-    || response.age_ms > MAX_JOINT_SAMPLE_AGE_MS
-    || !Number.isInteger(response.motor_count)
-    || !Array.isArray(motorState)
-    || motorState.length !== response.motor_count
-    || motorState.some((motor, index) => (
-      motor?.index !== index
-      || !Number.isFinite(motor.q)
-      || !Number.isFinite(motor.dq)
-      || !Number.isFinite(motor.tau_est)
-    ))
-    || !validVector(imuState?.rpy)
-    || !validVector(imuState?.gyroscope)
-    || !validVector(imuState?.accelerometer)
-    || !validMapping
-  ) {
-    return {
-      status: 'unavailable',
-      reason: 'Unitree LowState telemetry response is incomplete or invalid.',
-      motorJointMapping: [],
-    };
-  }
-  return {
-    status: 'available',
-    source: 'unitree_sdk2py:rt/lowstate',
-    receivedAt: response.received_at,
-    ageMs: response.age_ms,
-    motorCount: response.motor_count,
-    motorState: motorState.map(({ index, q, dq, tau_est: tauEst }) => ({
-      index,
-      q,
-      dq,
-      tau_est: tauEst,
-    })),
-    imuState: {
-      rpy: [...imuState.rpy],
-      gyroscope: [...imuState.gyroscope],
-      accelerometer: [...imuState.accelerometer],
-    },
-    motorJointMapping: verifiedMapping,
-  };
-}
-
-async function readOptionalLowState(connection, enabled) {
-  if (!enabled) return null;
-  if (typeof connection.lowState !== 'function') {
-    return {
-      status: 'unavailable',
-      reason: 'This robot connection does not provide Unitree LowState telemetry.',
-      motorJointMapping: [],
-    };
-  }
-  try {
-    return normalizeLowStateResponse(await withTimeout(
-      connection.lowState(),
-      LOW_STATE_REQUEST_TIMEOUT_MS,
-      'Unitree LowState telemetry',
-    ));
-  } catch (requestError) {
-    return {
-      status: 'unavailable',
-      reason: requestError.message,
-      motorJointMapping: [],
-    };
-  }
-}
-
-function lowStateSampleForFrame(sample) {
-  if (!sample || sample.status !== 'available') return null;
-  return {
-    timestamp: sample.receivedAt,
-    age_ms: sample.ageMs,
-    motor_count: sample.motorCount,
-    motor_state: sample.motorState,
-    imu_state: sample.imuState,
   };
 }
 
@@ -704,7 +594,6 @@ export default function TeacherPositionRecorder({
     let initialStatus;
     let initialPose;
     let firstJointSample;
-    let firstLowStateSample;
     try {
       if (useLocomotionSeries) {
         if (controllerVersion !== 'legacy') {
@@ -741,14 +630,12 @@ export default function TeacherPositionRecorder({
       ) {
         throw new Error('The selected controller does not report locomotion capability for this command sequence.');
       }
-      const [poseSnapshot, jointSample, lowStateSample] = await Promise.all([
+      const [poseSnapshot, jointSample] = await Promise.all([
         connection.pose(),
         readJointSample(connection),
-        readOptionalLowState(connection, controllerVersion === 'legacy'),
       ]);
       initialPose = selectPositionCapturePose(poseSnapshot);
       firstJointSample = jointSample;
-      firstLowStateSample = lowStateSample;
     } catch (startError) {
       setError(`Position capture could not start: ${startError.message}`);
       startingRef.current = false;
@@ -771,7 +658,6 @@ export default function TeacherPositionRecorder({
         time: 0,
         pose: initialPose,
         positions: firstJointSample.positions,
-        lowState: lowStateSampleForFrame(firstLowStateSample),
       })];
     let totalSampleCount = frames.length;
     setSampleCount(totalSampleCount);
@@ -791,93 +677,8 @@ export default function TeacherPositionRecorder({
     let captureLimitReached = false;
     let stopError = null;
     let nextSampleAt = startedAt + SAMPLE_INTERVAL_MS;
-    const lowStateCapture = controllerVersion === 'legacy' ? {
-      status: 'unavailable',
-      sample_count: 0,
-      failed_polls: 0,
-      reason: null,
-      motor_joint_mapping: [],
-    } : null;
-    let latestLowStateSample = null;
-    let lastRecordedLowStateTimestamp = null;
-    let lowStateHasSample = false;
-    let lowStateRequestInFlight = false;
-    let nextLowStateRequestAt = startedAt + LOW_STATE_SAMPLE_INTERVAL_MS;
-    let lowStatePollPromise = Promise.resolve();
-    const acceptLowStateResponse = (sample) => {
-      if (!lowStateCapture || !sample) return;
-      if (sample.motorJointMapping.length) {
-        lowStateCapture.motor_joint_mapping = sample.motorJointMapping;
-      }
-      latestLowStateSample = sample;
-      if (sample.status === 'available') {
-        if (!lowStateHasSample) lowStateCapture.reason = null;
-        lowStateHasSample = true;
-      } else {
-        lowStateCapture.failed_polls += 1;
-        if (!lowStateCapture.reason) lowStateCapture.reason = sample.reason;
-      }
-    };
-    if (lowStateCapture && firstLowStateSample) {
-      acceptLowStateResponse(firstLowStateSample);
-      if (!useLocomotionSeries && firstLowStateSample.status === 'available') {
-        lowStateCapture.sample_count = 1;
-        lastRecordedLowStateTimestamp = firstLowStateSample.receivedAt;
-      }
-    }
-    const getLowStateMetadata = () => {
-      if (!lowStateCapture) return null;
-      const status = lowStateCapture.sample_count === 0
-        ? 'unavailable'
-        : lowStateCapture.failed_polls > 0 ? 'partial' : 'recorded';
-      return {
-        source: 'unitree_sdk2py:rt/lowstate',
-        status,
-        sample_count: lowStateCapture.sample_count,
-        failed_polls: lowStateCapture.failed_polls,
-        reason: status === 'recorded' ? null : String(lowStateCapture.reason
-          || 'No fresh Unitree LowState measurements were received during this capture.').slice(0, 500),
-        motor_joint_mapping: lowStateCapture.motor_joint_mapping,
-      };
-    };
-    const pollLowState = (force = false) => {
-      if (
-        !lowStateCapture
-        || lowStateRequestInFlight
-        || (!force && performance.now() < nextLowStateRequestAt)
-      ) {
-        return lowStatePollPromise;
-      }
-      lowStateRequestInFlight = true;
-      nextLowStateRequestAt = performance.now() + LOW_STATE_SAMPLE_INTERVAL_MS;
-      lowStatePollPromise = readOptionalLowState(connection, true)
-        .then(acceptLowStateResponse)
-        .catch((requestError) => acceptLowStateResponse({
-          status: 'unavailable',
-          reason: requestError.message,
-          motorJointMapping: [],
-        }))
-        .finally(() => {
-          lowStateRequestInFlight = false;
-        });
-      return lowStatePollPromise;
-    };
-    const takeLowStateSample = () => {
-      if (
-        !lowStateCapture
-        || !latestLowStateSample
-        || latestLowStateSample.status !== 'available'
-        || latestLowStateSample.receivedAt === lastRecordedLowStateTimestamp
-      ) {
-        return null;
-      }
-      lastRecordedLowStateTimestamp = latestLowStateSample.receivedAt;
-      lowStateCapture.sample_count += 1;
-      return lowStateSampleForFrame(latestLowStateSample);
-    };
     const prepareCaptureSection = async (batch) => {
       setMessage(`Preparing selected calibration section: ${batch.label}.`);
-      await pollLowState(true);
       let section = seriesSectionsRef.current[batch.index];
       const [poseSnapshot, jointSample] = await Promise.all([
         withTimeout(connection.pose(), CALIBRATION_SENSOR_TIMEOUT_MS, 'Pose telemetry'),
@@ -912,7 +713,6 @@ export default function TeacherPositionRecorder({
         time: Number(section.runTimeOffset.toFixed(3)),
         pose,
         positions: jointSample.positions,
-        lowState: takeLowStateSample(),
       }));
       totalSampleCount += 1;
       setSampleCount(totalSampleCount);
@@ -923,7 +723,7 @@ export default function TeacherPositionRecorder({
       await prepareCaptureSection(batch);
       return connection.run(batch.code);
     };
-    const addSample = (pose, jointSample, lowState = null) => {
+    const addSample = (pose, jointSample) => {
       const elapsed = (performance.now() - startedAt) / 1000;
       const activeSection = activeSeriesSectionRef.current;
       const sectionLimitReached = useLocomotionSeries && (
@@ -950,7 +750,6 @@ export default function TeacherPositionRecorder({
           time: Number(sectionTime.toFixed(3)),
           pose,
           positions: jointSample.positions,
-          lowState,
         }));
       } else {
         const time = Math.max(
@@ -961,7 +760,6 @@ export default function TeacherPositionRecorder({
           time,
           pose,
           positions: jointSample.positions,
-          lowState,
         }));
       }
       totalSampleCount += 1;
@@ -993,7 +791,6 @@ export default function TeacherPositionRecorder({
           time: Number(sectionTime.toFixed(3)),
           pose,
           positions: jointSample.positions,
-          lowState: takeLowStateSample(),
         }));
       }
       const sectionIndex = section.batch.index + 1;
@@ -1012,7 +809,6 @@ export default function TeacherPositionRecorder({
         joint_names: firstJointSample.jointNames,
         captured_at: section.capturedAt,
         frames: section.frames,
-        low_state_metadata: getLowStateMetadata(),
       });
       section.saved = true;
       setRecordings((current) => [...current, saved.recording].sort(
@@ -1033,13 +829,7 @@ export default function TeacherPositionRecorder({
         }
         const stopFailure = stopError || stopFailureRef.current;
         setError(`Calibration stopped early: ${reason}${stopFailure ? ` Stop request also failed: ${stopFailure.message}` : ''}`);
-        const lowStateMetadata = getLowStateMetadata();
-        const lowStateSummary = lowStateMetadata?.status === 'recorded'
-          ? ` ${lowStateMetadata.sample_count} Unitree LowState samples were recorded.`
-          : lowStateMetadata
-            ? ` Unitree LowState was ${lowStateMetadata.status}; ROS pose/joint capture was preserved. ${lowStateMetadata.reason}`
-            : '';
-        setMessage(`Partial calibration section saved as "${saved.name}" with ${saved.frames.length} pose and joint samples.${lowStateSummary}`);
+        setMessage(`Partial calibration section saved as "${saved.name}" with ${saved.frames.length} pose and joint samples.`);
         return;
       }
       if (frames.length < 2) {
@@ -1055,7 +845,6 @@ export default function TeacherPositionRecorder({
         joint_names: firstJointSample.jointNames,
         captured_at: capturedAt,
         frames,
-        low_state_metadata: getLowStateMetadata(),
       });
       setRecordings((current) => [...current, saved.recording].sort(
         (left, right) => left.name.localeCompare(right.name),
@@ -1073,7 +862,6 @@ export default function TeacherPositionRecorder({
 
     try {
       while (!runSettled) {
-        pollLowState();
         if (
           useLocomotionSeries
           && !activeSeriesSectionRef.current
@@ -1121,7 +909,7 @@ export default function TeacherPositionRecorder({
           ) {
             throw new Error('The measured joint layout changed during capture; no recording was saved.');
           }
-          if (!addSample(pose, jointSample, takeLowStateSample())) break;
+          if (!addSample(pose, jointSample)) break;
         } catch (sampleError) {
           samplingError = sampleError;
           break;
@@ -1159,7 +947,6 @@ export default function TeacherPositionRecorder({
           stopError = requestError;
         }
       }
-      await pollLowState(true);
       if (
         !useLocomotionSeries
         && (performance.now() - startedAt) / 1000 > captureDurationLimitSeconds
@@ -1212,7 +999,7 @@ export default function TeacherPositionRecorder({
           ) {
             throw new Error('The measured joint layout changed during capture.');
           }
-          addSample(finalPose, finalJointSample, takeLowStateSample());
+          addSample(finalPose, finalJointSample);
         } catch (finalSampleError) {
           if (useLocomotionSeries) {
             await savePartialCapture(finalSampleError.message);
@@ -1223,13 +1010,7 @@ export default function TeacherPositionRecorder({
       }
       if (useLocomotionSeries) {
         const saved = await saveActiveSeriesSection();
-        const lowStateMetadata = getLowStateMetadata();
-        const lowStateSummary = lowStateMetadata?.status === 'recorded'
-          ? ` ${lowStateMetadata.sample_count} Unitree LowState samples recorded.`
-          : lowStateMetadata
-            ? ` Unitree LowState unavailable; ROS pose/joint capture was saved. ${lowStateMetadata.reason}`
-            : '';
-        setMessage(`Calibration section saved as "${saved.name}" with ${saved.frames.length} measured samples.${lowStateSummary}`);
+        setMessage(`Calibration section saved as "${saved.name}" with ${saved.frames.length} measured samples.`);
         return;
       }
       if (frames.length < 2) {
@@ -1244,20 +1025,13 @@ export default function TeacherPositionRecorder({
         joint_names: firstJointSample.jointNames,
         captured_at: capturedAt,
         frames,
-        low_state_metadata: getLowStateMetadata(),
       });
       setRecordings((current) => [...current, saved.recording].sort(
         (left, right) => left.name.localeCompare(right.name),
       ));
       setName('');
-      const lowStateMetadata = getLowStateMetadata();
-      const lowStateSummary = lowStateMetadata?.status === 'recorded'
-        ? ` ${lowStateMetadata.sample_count} Unitree LowState samples recorded.`
-        : lowStateMetadata
-          ? ` Unitree LowState was ${lowStateMetadata.status}; ROS pose/joint capture was saved. ${lowStateMetadata.reason}`
-          : '';
       setMessage(
-        `Saved ${frames.length} pose and joint samples${result.status === 'stopped' ? ' from the stopped movement' : ''}${captureLimitReached ? ` (${captureDurationLimitSeconds / 60}-minute safety limit reached)` : ''}.${lowStateSummary}`,
+        `Saved ${frames.length} pose and joint samples${result.status === 'stopped' ? ' from the stopped movement' : ''}${captureLimitReached ? ` (${captureDurationLimitSeconds / 60}-minute safety limit reached)` : ''}.`,
       );
     } catch (captureError) {
       setError(`Position capture failed: ${captureError.message}`);
@@ -1349,7 +1123,7 @@ export default function TeacherPositionRecorder({
       <h3 className="text-sm font-semibold text-cyan-950">Record movement for calibration</h3>
       <p className="mt-1 text-xs leading-5 text-cyan-900">
         Runs a validated command sequence on the selected {controllerLabel} while recording Humble TF/odometry pose and all 23 measured G1 joint positions.
-        Use short, supervised walking, turning, and arm commands to measure the actual path and joint response.
+        Unitree LowState is not polled during movement capture. Use short, supervised walking, turning, and arm commands to measure the actual path and joint response.
       </p>
       <p role="status" aria-live="polite" className="mt-2 text-xs font-medium text-slate-700">
         {readinessMessage}
@@ -1372,7 +1146,7 @@ export default function TeacherPositionRecorder({
       </label>
       {controllerVersion === 'legacy' && (
         <p className="mt-3 rounded-lg border border-cyan-200 bg-white p-3 text-xs leading-5 text-slate-800">
-          Legacy locomotion calibration always runs one selected section per press. Each section is measured and saved independently; there is no all-at-once run.
+          Legacy locomotion calibration always runs one selected section per press. Each section is measured and saved independently; there is no all-at-once run. Capture stores ROS pose and joint telemetry only.
         </p>
       )}
       {useLocomotionSeries && (
