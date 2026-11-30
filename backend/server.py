@@ -41,6 +41,7 @@ try:
         robot_status,
         stop_navigation_velocity,
         stop_robot,
+        test_legacy_arm_targets,
     )
     from .duet_robot import (
         DuetControllerError,
@@ -102,6 +103,7 @@ except ImportError:
         robot_status,
         stop_navigation_velocity,
         stop_robot,
+        test_legacy_arm_targets,
     )
     from duet_robot import (
         DuetControllerError,
@@ -295,6 +297,15 @@ class DuetCommissioningStepRequest(BaseModel):
 
 class ConnectRobotRequest(BaseModel):
     interface: Optional[str] = None
+
+
+class LegacyArmTargetTestRequest(BaseModel):
+    target_rad: Optional[List[float]] = Field(default=None, min_length=10, max_length=10)
+    targets_rad: Optional[List[List[float]]] = Field(default=None, min_length=1, max_length=6)
+    candidate_id: Optional[str] = Field(default=None, max_length=128)
+    hold_seconds: float = Field(default=1.5, ge=1, le=3)
+    confirm_robot_stationary: bool
+    confirm_arm_area_clear: bool
 
 
 class DuetLegacyHandoffRequest(BaseModel):
@@ -4464,6 +4475,53 @@ def get_robot_low_state(response: Response, user: dict = Depends(auth_required))
     _require_teacher(user)
     response.headers["Cache-Control"] = "no-store, no-cache, max-age=0"
     return robot_low_state()
+
+
+@app.post("/api/robot/arm-target-test")
+def run_legacy_arm_target_test(
+    request: LegacyArmTargetTestRequest,
+    user: dict = Depends(auth_required),
+):
+    _require_teacher(user)
+    with _MOTION_START_LOCK:
+        ensure_sdk_motion_available()
+        if (request.target_rad is None) == (request.targets_rad is None):
+            raise HTTPException(status_code=400, detail="Provide either target_rad or targets_rad, but not both.")
+        targets = request.targets_rad if request.targets_rad is not None else [request.target_rad]
+
+        def capture_arm_test_pose():
+            pose_status = get_robot_pose(Response(), user)
+            if not pose_status["ready"] or not pose_status.get("preferred_frame"):
+                raise HTTPException(
+                    status_code=503,
+                    detail="A fresh preferred ROS pose is required to produce arm calibration evidence.",
+                )
+            pose = next(
+                (
+                    sample for sample in pose_status["poses"]
+                    if sample["ready"] and sample["frame_id"] == pose_status["preferred_frame"]
+                ),
+                None,
+            )
+            if pose is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="The preferred ROS pose is unavailable during arm calibration capture.",
+                )
+            return {
+                key: pose[key]
+                for key in ("frame_id", "base_frame", "x", "y", "z", "yaw_rad", "timestamp", "age_ms", "source")
+            }
+
+        capture_arm_test_pose()
+        return test_legacy_arm_targets(
+            targets,
+            candidate_id=request.candidate_id,
+            hold_seconds=request.hold_seconds,
+            confirm_robot_stationary=request.confirm_robot_stationary,
+            confirm_arm_area_clear=request.confirm_arm_area_clear,
+            pose_provider=capture_arm_test_pose,
+        )
 
 
 @app.get("/api/robot/joint-state")

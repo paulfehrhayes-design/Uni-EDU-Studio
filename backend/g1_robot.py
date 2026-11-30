@@ -11,12 +11,20 @@ import uuid
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import HTTPException
 
 try:
     from .g1_low_state import G1LowStateCache
+    from .g1_arm_sdk import (
+        ARM_JOINT_NAMES,
+        ARM_MOTOR_INDICES,
+        G1ArmSdkController,
+        G1ArmSdkError,
+        create_unitree_g1_arm_sdk,
+        validate_arm_target,
+    )
     from .lidar_distance import DistanceSensorError, distance_sensor_status, get_front_distance_sample, get_rear_distance_sample
     from .safe_mode import (
         SAFE_MODE_STOP_MARGIN_METERS,
@@ -28,6 +36,14 @@ try:
     from .velocity_slew import configured_velocity_slew_limits, slew_velocity
 except ImportError:
     from g1_low_state import G1LowStateCache
+    from g1_arm_sdk import (
+        ARM_JOINT_NAMES,
+        ARM_MOTOR_INDICES,
+        G1ArmSdkController,
+        G1ArmSdkError,
+        create_unitree_g1_arm_sdk,
+        validate_arm_target,
+    )
     from lidar_distance import DistanceSensorError, distance_sensor_status, get_front_distance_sample, get_rear_distance_sample
     from safe_mode import (
         SAFE_MODE_STOP_MARGIN_METERS,
@@ -40,6 +56,7 @@ except ImportError:
 
 _client = None
 _arm_client = None
+_arm_sdk_controller: G1ArmSdkController | None = None
 _audio_client = None
 _low_state_subscriber = None
 _low_state_cache = G1LowStateCache()
@@ -48,9 +65,12 @@ _connection_log_path: Path | None = None
 _log_lock = threading.Lock()
 _run_lock = threading.Lock()
 _stop_requested = threading.Event()
+_legacy_arm_hold_lock = threading.Lock()
+_legacy_arm_hold: tuple[str, float] | None = None
 _MAX_EXPANDED_COMMANDS = 400
 _ARM_ACTION_REQUEST_SPACING_SECONDS = 2.0
 _LEGACY_HELD_ACTION_EXTRA_HOLD_SECONDS = 20.0
+_ARM_TEST_SETTLE_SECONDS = 1.0
 _DURABLE_LOG_EVENTS = {
     "connection_attempt",
     "connection_failed",
@@ -65,6 +85,9 @@ _DURABLE_LOG_EVENTS = {
     "safety_stop_requested",
     "stop_requested",
     "stop_failed",
+    "legacy_arm_sdk_target_test",
+    "legacy_arm_sdk_target_test_failed",
+    "legacy_arm_sdk_release_failed",
 }
 _CONTINUOUS_MOVE_DURATION = 864000.0
 _STEP_METERS = 0.345
@@ -185,6 +208,41 @@ def _log_event(event: str, **details: Any) -> None:
                 os.fsync(log_file.fileno())
 
 
+def _set_legacy_arm_hold(token: str, active_until: float) -> None:
+    global _legacy_arm_hold
+    with _legacy_arm_hold_lock:
+        _legacy_arm_hold = (token, active_until)
+
+
+def _clear_legacy_arm_hold(token: str | None = None) -> None:
+    global _legacy_arm_hold
+    with _legacy_arm_hold_lock:
+        if token is None or (_legacy_arm_hold is not None and _legacy_arm_hold[0] == token):
+            _legacy_arm_hold = None
+
+
+def _require_legacy_arm_released() -> None:
+    with _legacy_arm_hold_lock:
+        hold = _legacy_arm_hold
+    if hold is None:
+        return
+    if math.isinf(hold[1]):
+        raise HTTPException(
+            status_code=409,
+            detail="The previous Legacy arm action has not confirmed release. Run robot.arm_action(\"release arm\") before target testing.",
+        )
+    remaining = hold[1] - time.monotonic()
+    if remaining <= 0:
+        raise HTTPException(
+            status_code=409,
+            detail="The previous Legacy arm action has not confirmed release. Run robot.arm_action(\"release arm\") before target testing.",
+        )
+    raise HTTPException(
+        status_code=409,
+        detail=f"A Legacy arm preset is still active for about {remaining:.1f} seconds. Release it before target testing.",
+    )
+
+
 def _start_connection_log(interface: str, domain: int) -> None:
     global _connection_log_path
     log_dir = Path(os.getenv("G1_DATA_DIR", "/home/unitree/harry_botter"))
@@ -211,7 +269,7 @@ def _start_low_state_subscriber() -> None:
         from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_
 
         subscriber = ChannelSubscriber("rt/lowstate", LowState_)
-        result = subscriber.Init(_low_state_cache.update)
+        result = subscriber.Init(_low_state_cache.update, 10)
         if result not in (None, 0):
             raise RuntimeError(f"Unitree LowState subscriber initialization failed with code {result}.")
         _low_state_subscriber = subscriber
@@ -232,6 +290,263 @@ def robot_low_state() -> dict[str, Any]:
         **_low_state_cache.snapshot(),
         "motor_joint_mapping": mapping,
     }
+
+
+def _validate_arm_test_stationary_state(state: dict[str, Any]) -> None:
+    if state.get("status") != "available":
+        raise G1ArmSdkError(state.get("reason", "Fresh G1 LowState is unavailable."))
+    motors = state.get("motor_state")
+    imu = state.get("imu_state")
+    if not isinstance(motors, list) or len(motors) < 27 or not isinstance(imu, dict):
+        raise G1ArmSdkError("Fresh G1 LowState motor and IMU measurements are required for an arm test.")
+    moving_base_indices = tuple(range(13))
+    for index in (*moving_base_indices, *ARM_MOTOR_INDICES):
+        if abs(float(motors[index]["dq"])) > (0.1 if index < 13 else 0.2):
+            raise G1ArmSdkError("Arm target testing requires the G1 to be standing still.")
+    roll, pitch, _ = imu["rpy"]
+    if abs(roll) > 0.25 or abs(pitch) > 0.25:
+        raise G1ArmSdkError("Arm target testing requires the G1 to be upright and stationary.")
+    if any(abs(value) > 0.15 for value in imu["gyroscope"]):
+        raise G1ArmSdkError("Arm target testing requires fresh, stable G1 IMU measurements.")
+
+
+def _percentile_95(values: list[float]) -> float:
+    ordered = sorted(values)
+    if not ordered:
+        raise G1ArmSdkError("Arm test produced no settled-pose measurements.")
+    position = (len(ordered) - 1) * 0.95
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+
+
+def test_legacy_arm_targets(
+    targets: list[list[float]],
+    *,
+    candidate_id: str | None = None,
+    hold_seconds: float = 1.5,
+    confirm_robot_stationary: bool = False,
+    confirm_arm_area_clear: bool = False,
+    pose_provider: Callable[[], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if not confirm_robot_stationary or not confirm_arm_area_clear:
+        raise HTTPException(
+            status_code=400,
+            detail="Confirm the robot is standing still and the arm movement area is clear before testing.",
+        )
+    if not isinstance(targets, list) or not 1 <= len(targets) <= 6:
+        raise HTTPException(status_code=400, detail="An arm test must contain between one and six targets.")
+    if candidate_id is not None and (
+        not isinstance(candidate_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", candidate_id)
+    ):
+        raise HTTPException(status_code=400, detail="Arm test candidate ID is invalid.")
+    try:
+        checked_targets = [validate_arm_target(target) for target in targets]
+    except G1ArmSdkError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    if (
+        isinstance(hold_seconds, bool)
+        or not isinstance(hold_seconds, (int, float))
+        or not math.isfinite(float(hold_seconds))
+        or not 1 <= float(hold_seconds) <= 3
+    ):
+        raise HTTPException(status_code=400, detail="Arm test capture duration must be from 1 to 3 seconds per target.")
+    if _client is None:
+        raise HTTPException(status_code=409, detail="Connect the Legacy G1 SDK before testing arm targets.")
+    if not _run_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another robot operation is running.")
+
+    global _arm_sdk_controller
+    operation_error: Exception | None = None
+    release_error: Exception | None = None
+    result: dict[str, Any] | None = None
+    _stop_requested.clear()
+    try:
+        _require_legacy_arm_released()
+        initial_state = robot_low_state()
+        _validate_arm_test_stationary_state(initial_state)
+        if _arm_sdk_controller is None:
+            _arm_sdk_controller = create_unitree_g1_arm_sdk(_low_state_cache.snapshot)
+        controller = _arm_sdk_controller
+        test_started = time.monotonic()
+        frames: list[dict[str, Any]] = []
+        seen_timestamps: set[str] = set()
+        joint_names = [entry["joint_name"] for entry in initial_state["motor_joint_mapping"]]
+        joint_offsets = {name: index for index, name in enumerate(joint_names)}
+        target_results = []
+        movement_durations = []
+        for target_index, checked_target in enumerate(checked_targets):
+            movement_duration = controller.move_to(checked_target, _stop_requested.is_set)
+            movement_durations.append(movement_duration)
+            target_frames = []
+            hold_started = time.monotonic()
+
+            def capture_settled_sample() -> None:
+                if time.monotonic() - hold_started < _ARM_TEST_SETTLE_SECONDS:
+                    return
+                state = robot_low_state()
+                if state.get("status") != "available":
+                    raise G1ArmSdkError(
+                        state.get("reason", "G1 LowState became unavailable during arm test capture.")
+                    )
+                received_at = state["received_at"]
+                if received_at in seen_timestamps:
+                    return
+                seen_timestamps.add(received_at)
+                joint_positions = [
+                    float(state["motor_state"][entry["motor_index"]]["q"])
+                    for entry in state["motor_joint_mapping"]
+                ]
+                low_state = {
+                    "timestamp": received_at,
+                    "age_ms": state["age_ms"],
+                    "motor_count": state["motor_count"],
+                    "motor_state": state["motor_state"],
+                    "imu_state": state["imu_state"],
+                }
+                frame = {
+                    "time": 0.0 if not frames else round(time.monotonic() - test_started, 3),
+                    "joints": joint_positions,
+                    "low_state": low_state,
+                }
+                frames.append(frame)
+                target_frames.append(frame)
+
+            controller.hold(
+                checked_target,
+                _ARM_TEST_SETTLE_SECONDS + float(hold_seconds),
+                _stop_requested.is_set,
+                on_tick=capture_settled_sample,
+            )
+            if pose_provider is not None:
+                pose = pose_provider()
+                for frame in target_frames:
+                    frame["pose"] = pose
+            if len(target_frames) < 5:
+                raise G1ArmSdkError(
+                    f"Target {target_index + 1} captured only {len(target_frames)} distinct LowState samples; "
+                    "at least five are required."
+                )
+            target_errors = {}
+            for joint_name, target_position in zip(ARM_JOINT_NAMES, checked_target):
+                index = joint_offsets[joint_name]
+                target_errors[joint_name] = _percentile_95([
+                    abs(frame["joints"][index] - target_position)
+                    for frame in target_frames
+                ])
+            target_results.append({
+                "target_index": target_index,
+                "target_rad": list(checked_target),
+                "movement_duration_seconds": round(movement_duration, 3),
+                "sample_count": len(target_frames),
+                "p95_error_rad_by_joint": target_errors,
+                "passed_threshold": all(error <= 0.10 for error in target_errors.values()),
+            })
+
+        errors_by_joint = {
+            joint_name: max(
+                target_result["p95_error_rad_by_joint"][joint_name]
+                for target_result in target_results
+            )
+            for joint_name in ARM_JOINT_NAMES
+        }
+        passed_threshold = all(target_result["passed_threshold"] for target_result in target_results)
+        candidate_label = candidate_id or "target sequence"
+        timestamp = datetime.now(timezone.utc)
+        recording = {
+            "name": f"Legacy arm SDK test {candidate_label} {timestamp.strftime('%Y-%m-%d %H:%M:%S UTC')}",
+            "controller_version": "legacy",
+            "capture_type": "position_calibration" if pose_provider is not None else "motion",
+            "command": (
+                f"Legacy G1 Arm SDK candidate {candidate_label} test; not yet approved for IDE or Blocks."
+            ),
+            "joint_names": joint_names,
+            "captured_at": timestamp.isoformat(),
+            "frames": frames,
+            "low_state_metadata": {
+                "source": "unitree_sdk2py:rt/lowstate",
+                "status": "recorded",
+                "sample_count": len(frames),
+                "failed_polls": 0,
+                "reason": None,
+                "motor_joint_mapping": initial_state["motor_joint_mapping"],
+            },
+        }
+        result = {
+            "status": "completed",
+            "channel": "rt/arm_sdk",
+            "candidate_id": candidate_id,
+            "joint_names": list(ARM_JOINT_NAMES),
+            "target_rad": list(checked_targets[0]) if len(checked_targets) == 1 else None,
+            "targets_rad": [list(target) for target in checked_targets],
+            "movement_duration_seconds": round(sum(movement_durations), 3),
+            "sample_count": len(frames),
+            "target_results": target_results,
+            "p95_error_rad_by_joint": errors_by_joint,
+            "threshold_rad": 0.10,
+            "passed_threshold": passed_threshold,
+            "teacher_review_required": True,
+            "calibration_capture": pose_provider is not None,
+            "recording": recording,
+        }
+        _log_event(
+            "legacy_arm_sdk_target_test",
+            targets_rad=[list(target) for target in checked_targets],
+            sample_count=len(frames),
+            target_results=target_results,
+            p95_error_rad_by_joint=errors_by_joint,
+            passed_threshold=passed_threshold,
+        )
+    except Exception as error:
+        operation_error = error
+        _log_event(
+            "legacy_arm_sdk_target_test_failed",
+            candidate_id=candidate_id,
+            targets_rad=[list(target) for target in checked_targets],
+            error=str(error),
+        )
+    finally:
+        if _arm_sdk_controller is not None:
+            try:
+                _arm_sdk_controller.release()
+            except Exception as error:
+                release_error = error
+                _log_event("legacy_arm_sdk_release_failed", error=str(error))
+        _stop_requested.clear()
+        _run_lock.release()
+
+    if release_error is not None:
+        detail = f"Could not safely release Legacy arm SDK control: {release_error}"
+        if operation_error is not None:
+            detail = f"Arm target test failed: {operation_error}. {detail}"
+        raise HTTPException(status_code=502, detail=detail) from release_error
+    if operation_error is not None:
+        if isinstance(operation_error, HTTPException):
+            raise operation_error
+        if isinstance(operation_error, G1ArmSdkError):
+            raise HTTPException(status_code=409, detail=str(operation_error)) from operation_error
+        raise operation_error
+    if result is None:
+        raise HTTPException(status_code=500, detail="Arm target test completed without a report.")
+    return result
+
+
+def test_legacy_arm_target(
+    target: list[float],
+    *,
+    candidate_id: str | None = None,
+    hold_seconds: float = 1.5,
+    confirm_robot_stationary: bool = False,
+    confirm_arm_area_clear: bool = False,
+) -> dict[str, Any]:
+    return test_legacy_arm_targets(
+        [target],
+        candidate_id=candidate_id,
+        hold_seconds=hold_seconds,
+        confirm_robot_stationary=confirm_robot_stationary,
+        confirm_arm_area_clear=confirm_arm_area_clear,
+    )
 
 
 def _number(value: ast.AST, name: str, minimum: float, maximum: float) -> float:
@@ -1200,6 +1515,16 @@ def execute_robot_program(
                 _arm_client.ExecuteAction(command["action_id"]),
                 "ExecuteAction",
             )
+            hold_token = None
+            if command["action"] == "release arm":
+                _clear_legacy_arm_hold()
+            elif (
+                command["action"] in _ARM_ACTIONS_THAT_MAY_HOLD
+                or command["action"] in _ARM_HOLD_ACTION_IDS
+                or command["method"] == "hold_arm"
+            ):
+                hold_token = uuid.uuid4().hex
+                _set_legacy_arm_hold(hold_token, math.inf)
             _log_event(
                 "arm_action_accepted",
                 index=index,
@@ -1219,6 +1544,7 @@ def execute_robot_program(
                     "error": None,
                     "cancelled": False,
                     "lock": threading.Lock(),
+                    "hold_token": hold_token,
                 }
 
                 def release_after_hold() -> None:
@@ -1238,8 +1564,10 @@ def execute_robot_program(
                                 release_action_id=_ARM_ACTION_IDS["release arm"],
                                 note="The release preset was accepted; the SDK does not confirm pose completion.",
                             )
+                            _clear_legacy_arm_hold(pending["hold_token"])
                         except Exception as error:
                             pending["error"] = error
+                            _set_legacy_arm_hold(pending["hold_token"], math.inf)
                             _log_event(
                                 "arm_action_return_to_down_failed",
                                 index=index,
@@ -1256,6 +1584,10 @@ def execute_robot_program(
                 timer.daemon = True
                 pending["timer"] = timer
                 pending_auto_release = pending
+                _set_legacy_arm_hold(
+                    hold_token,
+                    time.monotonic() + action_runtime + _LEGACY_HELD_ACTION_EXTRA_HOLD_SECONDS,
+                )
                 timer.start()
             if _stop_requested.wait(action_runtime):
                 raise HTTPException(

@@ -8,6 +8,12 @@ import {
 } from './g1MeshRigAxes.js';
 import { buildLegacyG1SimulationFrames, getLegacyArmPoseTargets } from './g1Edu23Env.js';
 import { simulateDuetG1Edu23Program } from './duetG1Edu23Env.js';
+import {
+  G1_COMMANDS,
+  G1_EXECUTABLE_COMMANDS,
+  getG1BlocklyCommandBlocks,
+} from './g1Commands.js';
+import { getDuetArmCatalog, getDuetArmPoseTarget } from './duetArmCatalog.js';
 
 test('legacy catalog arm frames use only the 23-DOF arm chain', () => {
   const rig = readFileSync(new URL('../../public/g1/g1.xml', import.meta.url), 'utf8');
@@ -83,6 +89,49 @@ test('legacy gesture elbow and wrist-roll targets stay inside the 23-DOF workspa
     .find(({ joints }) => Math.abs(joints.right_wrist_roll_joint) > 20);
   assert.ok(highWave, 'the gesture animation reaches its wrist-roll target');
   assert.ok(highWave.joints.right_elbow_joint > 45);
+});
+
+test('expanded arm candidates are previewable through the Legacy simulation-only tester command', () => {
+  const command = G1_COMMANDS.find(({ method }) => method === 'simulate_arm_action');
+  const candidates = command.args[0].choices.map(([, value]) => value);
+  const catalog = getDuetArmCatalog();
+
+  assert.ok(!G1_EXECUTABLE_COMMANDS.some(({ method }) => method === 'simulate_arm_action'));
+  assert.ok(!getG1BlocklyCommandBlocks().some(({ type }) => type === 'g1_command_simulate_arm_action'));
+  assert.ok(Object.keys(catalog.poses).every((name) => candidates.includes(`pose:${name}`)));
+  assert.ok(Object.keys(catalog.gestures).every((name) => candidates.includes(`gesture:${name}`)));
+
+  candidates.forEach((action) => {
+    const targets = getLegacyArmPoseTargets(action);
+    assert.ok(targets.length > 0, `${action} resolves to at least one pose`);
+    targets.forEach((target) => {
+      assert.equal(Object.keys(target).length, 10, `${action} resolves all arm joints`);
+      assert.ok(Object.values(target).every(Number.isFinite), `${action} resolves finite joint angles`);
+    });
+  });
+
+  for (const poseName of Object.keys(catalog.poses)) {
+    const target = getDuetArmPoseTarget(poseName);
+    const jointTargets = getLegacyArmPoseTargets(`pose:${poseName}`)[0];
+    target.forEach((value, index) => {
+      assert.ok(Math.abs(jointTargets[catalog.jointOrder[index]] - value * (180 / Math.PI)) < 1e-8);
+    });
+  }
+
+  for (const action of [
+    'pose:left_raise_high',
+    'gesture:legacy_high_wave_left',
+    'sequence:wave_left_high',
+  ]) {
+    const frames = buildLegacyG1SimulationFrames(
+      `robot.simulate_arm_action(${JSON.stringify(action)})`,
+    );
+    const expected = getLegacyArmPoseTargets(action).at(-1);
+    const finalFrame = frames.at(-1);
+    Object.entries(expected).forEach(([joint, angle]) => {
+      assert.ok(Math.abs(finalFrame.joints[joint] - angle) < 1e-8, `${action} reaches ${joint}`);
+    });
+  }
 });
 
 test('G1 wrist-roll MuJoCo axis maps to the mesh rig longitudinal view axis', () => {

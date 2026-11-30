@@ -1592,6 +1592,59 @@ class ServerClassroomTests(unittest.TestCase):
             server.get_robot_low_state(server.Response(), {'role': 'student'})
         self.assertEqual(raised.exception.status_code, 403)
 
+    def test_legacy_arm_target_test_is_teacher_only_and_uses_explicit_safety_confirmations(self):
+        request = server.LegacyArmTargetTestRequest(
+            target_rad=[0.2, 0.3, 0.1, 0.9, 0.2, 0.2, -0.3, 0.1, 0.9, -0.2],
+            confirm_robot_stationary=True,
+            confirm_arm_area_clear=True,
+        )
+        with patch.object(server, "test_legacy_arm_targets") as test_target:
+            with self.assertRaises(HTTPException) as raised:
+                server.run_legacy_arm_target_test(request, {"role": "student"})
+        self.assertEqual(raised.exception.status_code, 403)
+        test_target.assert_not_called()
+
+        report = {"status": "completed", "teacher_review_required": True}
+        with patch.object(server, "ensure_sdk_motion_available"), patch.object(
+            server, "test_legacy_arm_targets", return_value=report
+        ) as test_target, patch.object(
+            server,
+            "get_robot_pose",
+            return_value={
+                "ready": True,
+                "preferred_frame": "odom",
+                "poses": [{
+                    "ready": True,
+                    "frame_id": "odom",
+                    "base_frame": "base_link",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "z": 0.8,
+                    "yaw_rad": 0.0,
+                    "timestamp": "2025-01-01T00:00:00Z",
+                    "age_ms": 10.0,
+                    "source": "tf2",
+                }],
+            },
+        ) as get_pose:
+            result = server.run_legacy_arm_target_test(request, {"role": "teacher"})
+
+        self.assertEqual(result, report)
+        get_pose.assert_called_once()
+        test_target.assert_called_once()
+        self.assertEqual(test_target.call_args.args, ([request.target_rad],))
+        call_kwargs = test_target.call_args.kwargs
+        self.assertTrue(callable(call_kwargs.pop("pose_provider")))
+        self.assertEqual(
+            call_kwargs,
+            {
+                "candidate_id": None,
+                "hold_seconds": request.hold_seconds,
+                "confirm_robot_stationary": True,
+                "confirm_arm_area_clear": True,
+            },
+        )
+
     def test_sensor_status_and_discovery_are_teacher_only(self):
         client = TestClient(app)
         teacher = client.post(

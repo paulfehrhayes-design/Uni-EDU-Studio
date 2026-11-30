@@ -1,0 +1,222 @@
+import unittest
+import sys
+import types
+from unittest.mock import patch
+
+try:
+    from .g1_arm_sdk import (
+        ARM_ENABLE_WEIGHT_INDEX,
+        ARM_JOINT_LIMITS,
+        ARM_MOTOR_INDICES,
+        G1ArmSdkController,
+        G1ArmSdkError,
+        create_unitree_g1_arm_sdk,
+        validate_arm_target,
+    )
+except ImportError:
+    from g1_arm_sdk import (
+        ARM_ENABLE_WEIGHT_INDEX,
+        ARM_JOINT_LIMITS,
+        ARM_MOTOR_INDICES,
+        G1ArmSdkController,
+        G1ArmSdkError,
+        create_unitree_g1_arm_sdk,
+        validate_arm_target,
+    )
+
+
+class FakeMotor:
+    def __init__(self):
+        self.q = 0.0
+        self.dq = 0.0
+        self.tau = 0.0
+        self.kp = 0.0
+        self.kd = 0.0
+
+
+class FakeMessage:
+    def __init__(self):
+        self.motor_cmd = [FakeMotor() for _ in range(35)]
+        self.crc = 0
+
+
+class FakePublisher:
+    def __init__(self):
+        self.messages = []
+
+    def Write(self, message, timeout=None):
+        self.messages.append(message)
+        return True
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def available_state(positions=None):
+    positions = positions or [0.0, 0.0, 0.0, 0.87, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0]
+    motors = [{"q": 0.0, "dq": 0.0, "tau_est": 0.0} for _ in range(35)]
+    for index, position in zip(ARM_MOTOR_INDICES, positions):
+        motors[index]["q"] = position
+    return {"status": "available", "age_ms": 10, "motor_state": motors}
+
+
+class G1ArmSdkTests(unittest.TestCase):
+    def make_controller(self, state=None):
+        clock = FakeClock()
+        publisher = FakePublisher()
+        controller = G1ArmSdkController(
+            lambda: available_state() if state is None else state,
+            publisher,
+            FakeMessage,
+            type("FakeCrc", (), {"Crc": staticmethod(lambda message: 123)}),
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+        )
+        return controller, publisher
+
+    def test_target_requires_ten_finite_positions_inside_workspace(self):
+        target = [0.0, 0.0, 0.0, 0.87, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0]
+        self.assertEqual(validate_arm_target(target), tuple(target))
+        with self.assertRaisesRegex(G1ArmSdkError, "exactly 10"):
+            validate_arm_target(target[:9])
+        target[1] = float("nan")
+        with self.assertRaisesRegex(G1ArmSdkError, "finite"):
+            validate_arm_target(target)
+        target[1] = ARM_JOINT_LIMITS[1][1] + 0.1
+        with self.assertRaisesRegex(G1ArmSdkError, "between"):
+            validate_arm_target(target)
+
+    def test_publishes_only_arm_motors_and_uses_enable_weight_sentinel(self):
+        controller, publisher = self.make_controller()
+        target = [0.1, 0.1, 0.1, 0.9, 0.1, 0.1, 0.1, 0.1, 0.9, 0.1]
+        controller.move_to(target)
+        message = publisher.messages[-1]
+        self.assertEqual(message.crc, 123)
+        self.assertEqual(
+            [message.motor_cmd[index].q for index in ARM_MOTOR_INDICES],
+            target,
+        )
+        self.assertEqual(message.motor_cmd[ARM_ENABLE_WEIGHT_INDEX].q, 1.0)
+        self.assertEqual(message.motor_cmd[20].kp, 0.0)
+        self.assertEqual(message.motor_cmd[12].kp, 0.0)
+
+    def test_move_interpolation_obeys_configured_speed_and_release_ramps_weight(self):
+        controller, publisher = self.make_controller()
+        target = [0.3, 0.3, 0.3, 1.1, 0.3, 0.3, -0.3, 0.3, 1.1, 0.3]
+        duration = controller.move_to(target)
+        arm_commands = [
+            [message.motor_cmd[index].q for index in ARM_MOTOR_INDICES]
+            for message in publisher.messages
+        ]
+        self.assertGreaterEqual(duration, 0.6)
+        self.assertGreaterEqual(len(arm_commands), 30)
+        self.assertTrue(all(
+            abs(current - previous) <= 0.010001
+            for previous_positions, current_positions in zip(arm_commands, arm_commands[1:])
+            for previous, current in zip(previous_positions, current_positions)
+        ))
+
+        controller.release()
+        weights = [message.motor_cmd[ARM_ENABLE_WEIGHT_INDEX].q for message in publisher.messages]
+        self.assertEqual(weights[-1], 0.0)
+        self.assertTrue(all(0.0 <= weight <= 1.0 for weight in weights))
+        self.assertFalse(any(
+            message.motor_cmd[index].kp != 0.0
+            for message in publisher.messages[-1:]
+            for index in (0, 12, 20, 27, 28, 30)
+        ))
+
+    def test_hold_republishes_target_and_keeps_arm_sdk_enabled(self):
+        controller, publisher = self.make_controller()
+        target = [0.2, 0.3, 0.1, 0.9, 0.2, 0.2, -0.3, 0.1, 0.9, -0.2]
+        controller.move_to(target)
+        before_hold = len(publisher.messages)
+        controller.hold(target, 0.1)
+        hold_messages = publisher.messages[before_hold:]
+        self.assertEqual(len(hold_messages), 5)
+        self.assertTrue(all(
+            message.motor_cmd[ARM_ENABLE_WEIGHT_INDEX].q == 1.0
+            for message in hold_messages
+        ))
+        self.assertTrue(all(
+            message.motor_cmd[index].q == target[offset]
+            for message in hold_messages
+            for offset, index in enumerate(ARM_MOTOR_INDICES)
+        ))
+
+    def test_rejects_stale_state_before_publishing(self):
+        state = available_state()
+        state["age_ms"] = 251
+        controller, publisher = self.make_controller(state)
+        with self.assertRaisesRegex(G1ArmSdkError, "Fresh"):
+            controller.move_to([0.0, 0.0, 0.0, 0.87, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0])
+        self.assertEqual(publisher.messages, [])
+
+    def test_stop_request_aborts_interpolation(self):
+        controller, publisher = self.make_controller()
+        checks = iter((False, True))
+        with self.assertRaisesRegex(G1ArmSdkError, "stopped by teacher"):
+            controller.move_to(
+                [0.3, 0.3, 0.3, 1.1, 0.3, 0.3, -0.3, 0.3, 1.1, 0.3],
+                lambda: next(checks),
+            )
+        self.assertGreaterEqual(len(publisher.messages), 1)
+
+    def test_unitree_factory_uses_only_rt_arm_sdk_channel(self):
+        created = {}
+
+        class FakeSdkPublisher(FakePublisher):
+            def __init__(self, topic, message_type):
+                super().__init__()
+                created["topic"] = topic
+                created["message_type"] = message_type
+
+            def Init(self):
+                return 0
+
+        class FakeCrc:
+            def Crc(self, message):
+                return 1
+
+        package_names = (
+            "unitree_sdk2py",
+            "unitree_sdk2py.core",
+            "unitree_sdk2py.idl",
+            "unitree_sdk2py.idl.unitree_hg",
+            "unitree_sdk2py.idl.unitree_hg.msg",
+            "unitree_sdk2py.utils",
+        )
+        modules = {}
+        for name in package_names:
+            module = types.ModuleType(name)
+            module.__path__ = []
+            modules[name] = module
+        channel_module = types.ModuleType("unitree_sdk2py.core.channel")
+        channel_module.ChannelPublisher = FakeSdkPublisher
+        default_module = types.ModuleType("unitree_sdk2py.idl.default")
+        default_module.unitree_hg_msg_dds__LowCmd_ = FakeMessage
+        idl_module = types.ModuleType("unitree_sdk2py.idl.unitree_hg.msg.dds_")
+        idl_module.LowCmd_ = object
+        crc_module = types.ModuleType("unitree_sdk2py.utils.crc")
+        crc_module.CRC = FakeCrc
+        modules.update({
+            channel_module.__name__: channel_module,
+            default_module.__name__: default_module,
+            idl_module.__name__: idl_module,
+            crc_module.__name__: crc_module,
+        })
+        with patch.dict(sys.modules, modules):
+            create_unitree_g1_arm_sdk(lambda: available_state())
+        self.assertEqual(created, {"topic": "rt/arm_sdk", "message_type": object})
+
+
+if __name__ == "__main__":
+    unittest.main()

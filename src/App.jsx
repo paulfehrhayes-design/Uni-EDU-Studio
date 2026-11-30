@@ -46,6 +46,7 @@ import { analyzeDuetVideo, captureDuetLiveMotion } from './sim/duetVisionMotion.
 import { createRobotConnection } from './robot/RobotConnection';
 import { DuetRobotConnection } from './robot/DuetRobotConnection.js';
 import TeacherPositionRecorder from './components/TeacherPositionRecorder.jsx';
+import LegacyArmTargetTester from './components/LegacyArmTargetTester.jsx';
 
 const blocklyRuntime = Object.assign({}, Blockly, { Python: pythonGenerator });
 window.Blockly = blocklyRuntime;
@@ -6161,6 +6162,13 @@ export default function App() {
                 selectedRecordingId={recordedMotionPreview?.id}
                 blockedByOtherMotion={isOtherRobotOperationActive}
               />
+              {controllerVersion === 'legacy' && (
+                <LegacyArmTargetTester
+                  connection={robotConnection}
+                  apiFetch={apiFetch}
+                  blocked={isOtherRobotOperationActive}
+                />
+              )}
               {recordedMotionPreview && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-200 bg-white px-3 py-2">
                   <p className="text-xs text-violet-900">

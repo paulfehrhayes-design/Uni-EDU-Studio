@@ -1,3 +1,6 @@
+import { getDuetArmCatalog } from './duetArmCatalog.js';
+import { DUET_COMMANDS } from './duetCommands.js';
+
 const numberArgument = (name, label, value, min, max, step = 1) => ({
   name,
   label,
@@ -134,6 +137,23 @@ const ARM_PRESETS = [
 const ARM_HOLD_PRESETS = ARM_PRESETS.filter(([, preset]) => (
   !['release arm', 'clap', 'face wave', 'high wave', 'shake hand'].includes(preset)
 ));
+const expandedArmCatalog = getDuetArmCatalog();
+const expandedArmSimulationChoices = [
+  ...Object.keys(expandedArmCatalog.poses).map((poseName) => [
+    `Pose: ${poseName.replaceAll('_', ' ')}`,
+    `pose:${poseName}`,
+  ]),
+  ...Object.entries(expandedArmCatalog.gestures).map(([gestureName, gesture]) => [
+    `Gesture: ${gesture.label}`,
+    `gesture:${gestureName}`,
+  ]),
+  ...DUET_COMMANDS
+    .filter((definition) => definition.armPoses)
+    .map((definition) => [
+      `Sequence: ${definition.label.replace(/%1.*$/, '').trim()}`,
+      `sequence:${definition.method}`,
+    ]),
+];
 
 const commandGroups = [
   [
@@ -178,10 +198,10 @@ const commandGroups = [
     ),
     command(
       'simulate_arm_action',
-      'Preview arm preset',
+      'Preview arm candidate (tester only)',
       'Gestures',
-      'Preview this arm pose in the simulator. It is not exact.',
-      [choiceArgument('ACTION', 'arm preset', ARM_PRESETS, 'hands up')],
+      'Preview an expanded arm pose, gesture, or sequence in the simulator. This tester-only command does not control the robot or count as physical calibration.',
+      [choiceArgument('ACTION', 'arm candidate', expandedArmSimulationChoices, expandedArmSimulationChoices[0][1])],
     ),
     command('waveleft', 'Wave left hand', 'Gestures', 'Preview a left-hand wave.', [level()]),
     command('waveleftDegrees', 'Wave left hand by', 'Gestures', 'Preview a left-hand wave.', [degrees()]),

@@ -1,6 +1,11 @@
 import { G1_MODEL_INFO } from './g1ModelRuntime.js';
 import { G1_NOMINAL_STEP_METERS, LEGACY_ARM_ACTIONS_THAT_HOLD, parseG1Program } from './g1Commands.js';
-import { getDuetArmCatalog, getDuetArmPoseTarget } from './duetArmCatalog.js';
+import {
+  getDuetArmCatalog,
+  getDuetArmGesture,
+  getDuetArmPoseTarget,
+} from './duetArmCatalog.js';
+import { getDuetCommand } from './duetCommands.js';
 import { getG1GaitEnvelope, getG1GaitJointTargets } from './g1Gait.js';
 import recordedMotions from '../../g1-recorded-motions.json' with { type: 'json' };
 
@@ -52,6 +57,26 @@ function getArmTargetsFromPose(poseName) {
 export function getLegacyArmPoseTargets(action) {
   if (action === 'release arm') {
     return [Object.fromEntries(ARM_JOINTS.map((joint) => [joint, 0]))];
+  }
+
+  const toJointTargets = (target) => Object.fromEntries(ARM_JOINTS.map((joint, index) => [
+    joint,
+    target[index] * RADIANS_TO_DEGREES,
+  ]));
+  if (action.startsWith('pose:')) {
+    return [toJointTargets(getDuetArmPoseTarget(action.slice('pose:'.length)))];
+  }
+  if (action.startsWith('gesture:')) {
+    const gesture = getDuetArmGesture(action.slice('gesture:'.length));
+    if (!gesture) throw new Error(`Unknown simulated arm gesture: ${action}`);
+    return gesture.poses.map(({ target }) => toJointTargets(target));
+  }
+  if (action.startsWith('sequence:')) {
+    const definition = getDuetCommand(action.slice('sequence:'.length));
+    if (!definition?.armPoses || !definition.armTargets) {
+      throw new Error(`Unknown simulated arm sequence: ${action}`);
+    }
+    return definition.armTargets.map(toJointTargets);
   }
 
   const gestureNames = LEGACY_ARM_GESTURES[action];

@@ -1,0 +1,216 @@
+import threading
+import unittest
+import math
+from unittest.mock import patch
+
+from fastapi import HTTPException
+
+try:
+    from . import g1_robot
+    from .g1_arm_sdk import ARM_MOTOR_INDICES, G1ArmSdkError
+    from .ros.g1_joint_state import JOINT_MOTOR_INDICES
+    from .server import RobotMotionRecordingSaveRequest
+except ImportError:
+    import g1_robot
+    from g1_arm_sdk import ARM_MOTOR_INDICES, G1ArmSdkError
+    from ros.g1_joint_state import JOINT_MOTOR_INDICES
+    from server import RobotMotionRecordingSaveRequest
+
+
+TARGET = [0.2, 0.3, 0.1, 0.9, 0.2, 0.2, -0.3, 0.1, 0.9, -0.2]
+
+
+class FakeArmController:
+    def __init__(self, move_error=None, release_error=None):
+        self.move_error = move_error
+        self.release_error = release_error
+        self.released = False
+        self.targets = []
+        self.held_targets = []
+
+    def move_to(self, target, stop_requested):
+        self.targets.append(tuple(target))
+        if self.move_error:
+            raise self.move_error
+        return 0.8
+
+    def hold(self, target, duration, stop_requested, on_tick=None):
+        self.held_targets.append(tuple(target))
+        steps = int(duration / 0.02)
+        for _ in range(steps):
+            if stop_requested():
+                raise G1ArmSdkError("Legacy arm target test stopped by teacher.")
+            if on_tick:
+                on_tick()
+            g1_robot.time.sleep(0.02)
+
+    def release(self):
+        self.released = True
+        if self.release_error:
+            raise self.release_error
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 10.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def low_state(received_at):
+    motors = [{"index": index, "q": 0.0, "dq": 0.0, "tau_est": 0.0} for index in range(35)]
+    arm_target_by_index = dict(zip(ARM_MOTOR_INDICES, TARGET))
+    for index, position in arm_target_by_index.items():
+        motors[index]["q"] = position
+    return {
+        "status": "available",
+        "received_at": received_at,
+        "age_ms": 10,
+        "motor_count": 35,
+        "motor_state": motors,
+        "imu_state": {
+            "rpy": [0.0, 0.0, 0.0],
+            "gyroscope": [0.0, 0.0, 0.0],
+            "accelerometer": [0.0, 0.0, 9.8],
+        },
+        "motor_joint_mapping": [
+            {"joint_name": name, "motor_index": index}
+            for name, index in JOINT_MOTOR_INDICES
+        ],
+    }
+
+
+class LegacyArmTargetTestTests(unittest.TestCase):
+    def _run_with_controller(
+        self,
+        controller,
+        *,
+        targets=None,
+        hold_seconds=1.0,
+        state_factory=None,
+        pose_provider=None,
+    ):
+        clock = FakeClock()
+        samples = {"count": 0}
+
+        def read_state():
+            samples["count"] += 1
+            timestamp = f"2025-01-01T00:00:00.{samples['count']:06d}+00:00"
+            return state_factory(timestamp) if state_factory else low_state(timestamp)
+
+        with patch.object(g1_robot, "_client", object()), \
+                patch.object(g1_robot, "_arm_sdk_controller", controller), \
+                patch.object(g1_robot, "_run_lock", threading.Lock()), \
+                patch.object(g1_robot, "robot_low_state", side_effect=read_state), \
+                patch.object(g1_robot.time, "monotonic", side_effect=clock.monotonic), \
+                patch.object(g1_robot.time, "sleep", side_effect=clock.sleep):
+            return g1_robot.test_legacy_arm_targets(
+                [TARGET] if targets is None else targets,
+                hold_seconds=hold_seconds,
+                confirm_robot_stationary=True,
+                confirm_arm_area_clear=True,
+                pose_provider=pose_provider,
+            )
+
+    def test_test_operation_returns_calibration_style_measured_json_and_requires_review(self):
+        controller = FakeArmController()
+        result = self._run_with_controller(controller)
+        self.assertEqual(result["channel"], "rt/arm_sdk")
+        self.assertTrue(result["passed_threshold"])
+        self.assertTrue(result["teacher_review_required"])
+        self.assertGreaterEqual(result["sample_count"], 5)
+        recording = result["recording"]
+        self.assertEqual(recording["controller_version"], "legacy")
+        self.assertEqual(recording["capture_type"], "motion")
+        self.assertEqual(len(recording["joint_names"]), 23)
+        self.assertEqual(len(recording["frames"][0]["joints"]), 23)
+        self.assertEqual(recording["frames"][0]["low_state"]["motor_count"], 35)
+        saved_recording_request = RobotMotionRecordingSaveRequest(**recording)
+        self.assertEqual(saved_recording_request.frames[0].low_state.motor_count, 35)
+        self.assertTrue(controller.released)
+
+    def test_test_operation_can_export_existing_pose_and_lowstate_calibration_shape(self):
+        controller = FakeArmController()
+        pose_provider = lambda: {
+            "frame_id": "odom",
+            "base_frame": "base_link",
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.8,
+            "yaw_rad": 0.0,
+            "timestamp": "2025-01-01T00:00:00Z",
+            "age_ms": 10.0,
+            "source": "tf2",
+        }
+        result = self._run_with_controller(controller, pose_provider=pose_provider)
+        recording = result["recording"]
+        self.assertEqual(recording["capture_type"], "position_calibration")
+        self.assertEqual(recording["low_state_metadata"]["source"], "unitree_sdk2py:rt/lowstate")
+        self.assertIsNotNone(recording["frames"][0]["pose"])
+        saved_recording_request = RobotMotionRecordingSaveRequest(**recording)
+        self.assertEqual(saved_recording_request.frames[0].pose.frame_id, "odom")
+        self.assertEqual(controller.held_targets, [tuple(TARGET)])
+
+    def test_test_operation_keeps_sequence_targets_in_one_arm_sdk_session(self):
+        controller = FakeArmController()
+        result = self._run_with_controller(controller, targets=[TARGET, TARGET], hold_seconds=1.0)
+        self.assertEqual(controller.targets, [tuple(TARGET), tuple(TARGET)])
+        self.assertEqual(controller.held_targets, [tuple(TARGET), tuple(TARGET)])
+        self.assertEqual(len(result["target_results"]), 2)
+        self.assertEqual(result["sample_count"], sum(
+            target_result["sample_count"]
+            for target_result in result["target_results"]
+        ))
+
+    def test_test_operation_fails_the_p95_threshold_when_a_joint_is_out_of_tolerance(self):
+        controller = FakeArmController()
+
+        def inaccurate_state(received_at):
+            state = low_state(received_at)
+            state["motor_state"][ARM_MOTOR_INDICES[0]]["q"] += 0.11
+            return state
+
+        result = self._run_with_controller(controller, state_factory=inaccurate_state)
+        self.assertFalse(result["passed_threshold"])
+        self.assertGreater(result["p95_error_rad_by_joint"]["left_shoulder_pitch_joint"], 0.10)
+
+    def test_test_operation_releases_control_after_failed_motion(self):
+        controller = FakeArmController(
+            move_error=G1ArmSdkError("motion failed"),
+            release_error=G1ArmSdkError("release failed"),
+        )
+        with self.assertRaises(HTTPException) as raised:
+            self._run_with_controller(controller)
+        self.assertIn("Could not safely release", raised.exception.detail)
+        self.assertTrue(controller.released)
+
+    def test_test_operation_requires_teacher_confirmations_before_control(self):
+        controller = FakeArmController()
+        with patch.object(g1_robot, "_client", object()), \
+                patch.object(g1_robot, "_arm_sdk_controller", controller), \
+                patch.object(g1_robot, "_run_lock", threading.Lock()):
+            with self.assertRaises(HTTPException) as raised:
+                g1_robot.test_legacy_arm_target(TARGET)
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertFalse(controller.released)
+
+    def test_test_operation_refuses_to_overlap_an_unreleased_named_arm_action(self):
+        with patch.object(g1_robot, "_client", object()), \
+                patch.object(g1_robot, "_arm_sdk_controller", None), \
+                patch.object(g1_robot, "_legacy_arm_hold", ("held-action", math.inf)), \
+                patch.object(g1_robot, "_run_lock", threading.Lock()):
+            with self.assertRaises(HTTPException) as raised:
+                g1_robot.test_legacy_arm_targets(
+                    [TARGET],
+                    confirm_robot_stationary=True,
+                    confirm_arm_area_clear=True,
+                )
+        self.assertIn("has not confirmed release", raised.exception.detail)
+
+
+if __name__ == "__main__":
+    unittest.main()

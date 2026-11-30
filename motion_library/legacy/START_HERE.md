@@ -17,6 +17,9 @@ or IDE script, not a full-screen interface or a robot photograph.
 - The 180-degree in-place turn is approximate: it is a timed yaw-velocity command,
   not a closed-loop heading target. Clear the full turning area first.
 - Gesture presets can continue after accepted by the vendor SDK; keep the arm area clear.
+- Expanded arm targets are available in the teacher-only Legacy Arm SDK target tester. It publishes only the ten G1 23-DoF arm joints on the Unitree `rt/arm_sdk` channel, initializes from fresh measured joint positions, limits target workspace and motion speed, and releases arm-SDK control after each test. It does not use DUET or publish to `rt/lowcmd`.
+- Before each physical test, a teacher must confirm that the robot is upright and stationary and the arm area is clear. The tester captures measured 23-joint positions, preferred ROS base pose, and full LowState motor/IMU samples; it reports per-joint settled-pose P95 error against the 0.10 rad threshold, can save the measured recording, and can download the report plus evidence as JSON. Passing the threshold does not persist approval or unlock a command; the approval/unlock workflow is not implemented yet, so these targets remain unavailable in student IDE/Blocks.
+- The target path is software-tested only. Verify `/arm_sdk` compatibility with the actual G1 EDU firmware and Legacy walking/standing controller on hardware, beginning with one small supervised arm movement. No robot motion was attempted while implementing this path.
 - Sensor activities require fresh, calibrated MID-360 front/rear distance data. If a
   sensor is missing or stale, the backend fails closed. These samples are not a
   replacement for supervised navigation or a commissioned Nav2 route.

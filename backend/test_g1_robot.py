@@ -1429,7 +1429,7 @@ class G1RobotProgramTests(unittest.TestCase):
         finally:
             g1_robot._client = original_client
 
-    def test_low_state_subscriber_uses_non_queued_lightweight_callback(self):
+    def test_low_state_subscriber_offloads_processing_to_bounded_callback_queue(self):
         class FakeSubscriber:
             def __init__(self, topic, message_type):
                 self.topic = topic
@@ -1466,7 +1466,7 @@ class G1RobotProgramTests(unittest.TestCase):
             subscriber = g1_robot._low_state_subscriber
             self.assertEqual(subscriber.topic, "rt/lowstate")
             self.assertEqual(subscriber.message_type, object)
-            self.assertEqual(subscriber.init_args, (g1_robot._low_state_cache.update,))
+            self.assertEqual(subscriber.init_args, (g1_robot._low_state_cache.update, 10))
         finally:
             g1_robot._low_state_subscriber = original_subscriber
 
