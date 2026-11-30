@@ -247,6 +247,67 @@ test('simulation preview controls are in app Settings, not the G1 simulator', as
   await expect(objectArea.getByRole('heading', { name: /Internal Simulator/ })).toHaveCount(0);
 });
 
+test('teacher Settings runs the stationary calibration load diagnostic without motion', async ({ page }) => {
+  let diagnosticRequest;
+  await page.addInitScript(() => {
+    localStorage.setItem('edu-classroom-session', JSON.stringify({
+      token: 'teacher-calibration-load-test-token',
+      user: { role: 'teacher', username: 'teacher-calibration-load-test' },
+    }));
+  });
+  await page.route('**/api/**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === '/api/robot/calibration-load-test') {
+      diagnosticRequest = request.postDataJSON();
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'completed',
+          movement_commands_sent: 0,
+          requested_sample_hz: 30,
+          duration_seconds: 10,
+          sample_cycles: 300,
+          observed_sample_hz: 30,
+          sensors: {
+            pose: { successful: 300, failed: 0, p50_ms: 2, p95_ms: 4, max_ms: 8 },
+            joint_state: { successful: 300, failed: 0, p50_ms: 2, p95_ms: 4, max_ms: 8 },
+            low_state: { available: 100, failed: 0, latest_age_ms: 4 },
+          },
+          fsm_probe_before: { status: 'ok', fsm_id: 500, elapsed_ms: 1 },
+          fsm_probe_under_load: { status: 'ok', fsm_id: 500, elapsed_ms: 2 },
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({}),
+    });
+  });
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Open app settings' }).waitFor({ state: 'visible', timeout: 20000 });
+  await page.getByRole('button', { name: 'Open app settings' }).click();
+  await expect(page.getByRole('heading', { name: 'Calibration sensor-load diagnostic' })).toBeVisible();
+
+  const runButton = page.getByRole('button', { name: 'Run stationary load test' });
+  await expect(runButton).toBeDisabled();
+  await page.getByLabel('I confirm the robot is physically stationary and no other controller is moving it.').check();
+  await expect(runButton).toBeEnabled();
+  const diagnosticResponse = page.waitForResponse((response) => (
+    new URL(response.url()).pathname === '/api/robot/calibration-load-test'
+  ));
+  await runButton.click();
+
+  expect((await diagnosticResponse).status()).toBe(200);
+  await expect.poll(() => diagnosticRequest).toEqual({ confirm_stationary: true });
+  await expect(page.getByText('Motion commands sent: 0')).toBeVisible();
+  await expect(page.getByText('GetFsmId under load: FSM 500, 2 ms')).toBeVisible();
+});
+
 test('teacher captures DUET command series with full-body pose telemetry', async ({ page }) => {
   test.setTimeout(60000);
   const savedPayloads = [];

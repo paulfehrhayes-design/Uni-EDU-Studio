@@ -943,6 +943,82 @@ class ServerClassroomTests(unittest.TestCase):
         self.assertEqual(enabled.status_code, 200)
         self.assertTrue(update["shared_overlay_enabled"])
 
+    def test_calibration_load_test_is_teacher_only_stationary_and_read_only(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            server, "DB_PATH", os.path.join(temp_dir, "classroom.db")
+        ):
+            server.init_db()
+            client = TestClient(app)
+            teacher = client.post(
+                "/api/classroom/login",
+                json={"username": "teacher", "password": "teacher"},
+            ).json()
+            student = client.post(
+                "/api/classroom/login",
+                json={"username": "student1", "password": "student1"},
+            ).json()
+            teacher_headers = {"Authorization": f"Bearer {teacher['token']}"}
+            student_headers = {"Authorization": f"Bearer {student['token']}"}
+            with patch.object(server, "_CALIBRATION_LOAD_TEST_DURATION_SECONDS", 0.08), \
+                    patch.object(server, "_CALIBRATION_LOAD_TEST_SAMPLE_HZ", 50.0), \
+                    patch.object(server, "_CALIBRATION_LOAD_TEST_LOW_STATE_INTERVAL_SECONDS", 0.01), \
+                    patch.object(server, "ensure_sdk_motion_available"), \
+                    patch.object(
+                        server, "robot_status",
+                        return_value={"sdkAvailable": True, "running": False},
+                    ) as robot_status_mock, \
+                    patch.object(server, "active_navigation_operation", return_value=None), \
+                    patch.object(server, "active_lidar_scan", return_value=None), \
+                    patch.object(server, "robot_low_state", return_value={
+                        "status": "available", "age_ms": 5,
+                    }), patch.object(server, "get_robot_pose", return_value={"ready": True}), \
+                    patch.object(
+                        server, "get_robot_joint_state",
+                        return_value={"age_ms": 5},
+                    ), patch.object(
+                        server, "probe_locomotion_fsm",
+                        side_effect=[
+                            {"status": "ok", "fsm_id": 500, "elapsed_ms": 1},
+                            {"status": "ok", "fsm_id": 500, "elapsed_ms": 1},
+                        ],
+                    ) as fsm_probe, patch.object(server, "execute_robot_program") as execute:
+                refused = client.post(
+                    "/api/robot/calibration-load-test",
+                    headers=teacher_headers,
+                    json={"confirm_stationary": False},
+                )
+                forbidden = client.post(
+                    "/api/robot/calibration-load-test",
+                    headers=student_headers,
+                    json={"confirm_stationary": True},
+                )
+                result = client.post(
+                    "/api/robot/calibration-load-test",
+                    headers=teacher_headers,
+                    json={"confirm_stationary": True},
+                )
+                robot_status_mock.return_value = {"sdkAvailable": True, "running": True}
+                refused_while_running = client.post(
+                    "/api/robot/calibration-load-test",
+                    headers=teacher_headers,
+                    json={"confirm_stationary": True},
+                )
+
+        self.assertEqual(refused.status_code, 400)
+        self.assertEqual(forbidden.status_code, 403)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(refused_while_running.status_code, 409)
+        report = result.json()
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["movement_commands_sent"], 0)
+        self.assertGreater(report["sample_cycles"], 0)
+        self.assertEqual(report["sensors"]["pose"]["successful"], report["sample_cycles"])
+        self.assertEqual(report["sensors"]["joint_state"]["successful"], report["sample_cycles"])
+        self.assertEqual(report["fsm_probe_before"]["fsm_id"], 500)
+        self.assertEqual(report["fsm_probe_under_load"]["fsm_id"], 500)
+        self.assertEqual(fsm_probe.call_count, 2)
+        execute.assert_not_called()
+
     def test_navigation_status_is_teacher_only_and_records_map_versions(self):
         client = TestClient(app)
         with tempfile.TemporaryDirectory() as temp_dir, patch.object(

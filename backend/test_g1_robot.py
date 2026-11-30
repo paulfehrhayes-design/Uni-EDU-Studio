@@ -1538,6 +1538,30 @@ class G1RobotProgramTests(unittest.TestCase):
                 g1_robot._connection_log_path,
             ) = original_clients
 
+    def test_locomotion_fsm_probe_is_read_only_and_reports_timeout_codes(self):
+        class FakeLocoClient:
+            def __init__(self, response):
+                self.response = response
+                self.calls = []
+
+            def GetFsmId(self):
+                self.calls.append("GetFsmId")
+                return self.response
+
+        client = FakeLocoClient((0, 500))
+        with patch.object(g1_robot, "_client", client):
+            probe = g1_robot.probe_locomotion_fsm()
+        self.assertEqual(probe["status"], "ok")
+        self.assertEqual(probe["fsm_id"], 500)
+        self.assertEqual(client.calls, ["GetFsmId"])
+
+        timed_out_client = FakeLocoClient((3104, None))
+        with patch.object(g1_robot, "_client", timed_out_client):
+            timed_out_probe = g1_robot.probe_locomotion_fsm()
+        self.assertEqual(timed_out_probe["status"], "error")
+        self.assertEqual(timed_out_probe["error_code"], 3104)
+        self.assertEqual(timed_out_client.calls, ["GetFsmId"])
+
 
 if __name__ == "__main__":
     unittest.main()

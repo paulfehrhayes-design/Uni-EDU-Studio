@@ -1145,6 +1145,48 @@ def robot_status() -> dict[str, Any]:
     }
 
 
+def probe_locomotion_fsm() -> dict[str, Any]:
+    if _client is None:
+        return {
+            "status": "unavailable",
+            "error": "Connect the Legacy SDK before probing locomotion state.",
+        }
+    started_at = time.perf_counter()
+    try:
+        response = _client.GetFsmId()
+    except Exception as error:
+        return {
+            "status": "error",
+            "error": str(error),
+            "elapsed_ms": round((time.perf_counter() - started_at) * 1000, 2),
+        }
+    elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+    if not isinstance(response, tuple) or len(response) != 2:
+        return {
+            "status": "error",
+            "error": "G1 GetFsmId returned an invalid response.",
+            "elapsed_ms": elapsed_ms,
+        }
+    result, fsm_id = response
+    if result not in (None, 0):
+        return {
+            "status": "error",
+            "error_code": result,
+            "elapsed_ms": elapsed_ms,
+        }
+    if isinstance(fsm_id, bool) or not isinstance(fsm_id, int):
+        return {
+            "status": "error",
+            "error": "G1 GetFsmId returned an invalid FSM identifier.",
+            "elapsed_ms": elapsed_ms,
+        }
+    return {
+        "status": "ok",
+        "fsm_id": fsm_id,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
 def _sdk_result(result: Any, operation: str) -> None:
     if result not in (None, 0):
         raise RuntimeError(f"G1 SDK operation {operation} failed with code {result}.")

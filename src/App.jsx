@@ -46,6 +46,7 @@ import { analyzeDuetVideo, captureDuetLiveMotion } from './sim/duetVisionMotion.
 import { createRobotConnection } from './robot/RobotConnection';
 import { DuetRobotConnection } from './robot/DuetRobotConnection.js';
 import TeacherPositionRecorder from './components/TeacherPositionRecorder.jsx';
+import TeacherCalibrationLoadTest from './components/TeacherCalibrationLoadTest.jsx';
 import LegacyArmTargetTester from './components/LegacyArmTargetTester.jsx';
 
 const blocklyRuntime = Object.assign({}, Blockly, { Python: pythonGenerator });
@@ -6154,6 +6155,9 @@ export default function App() {
               </fieldset>
               {currentUser.role === 'teacher' && (
                 <>
+              {controllerVersion === 'legacy' && (
+                <TeacherCalibrationLoadTest apiFetch={apiFetch} />
+              )}
               <TeacherPositionRecorder
                 connection={activeRobotConnection}
                 controllerVersion={controllerVersion}

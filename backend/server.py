@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import ast
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -37,6 +38,7 @@ try:
         execute_robot_program,
         navigation_set_velocity,
         parse_robot_program,
+        probe_locomotion_fsm,
         robot_low_state,
         robot_status,
         stop_navigation_velocity,
@@ -99,6 +101,7 @@ except ImportError:
         execute_robot_program,
         navigation_set_velocity,
         parse_robot_program,
+        probe_locomotion_fsm,
         robot_low_state,
         robot_status,
         stop_navigation_velocity,
@@ -299,6 +302,10 @@ class ConnectRobotRequest(BaseModel):
     interface: Optional[str] = None
 
 
+class CalibrationLoadTestRequest(BaseModel):
+    confirm_stationary: bool
+
+
 class LegacyArmTargetTestRequest(BaseModel):
     target_rad: Optional[List[float]] = Field(default=None, min_length=10, max_length=10)
     targets_rad: Optional[List[List[float]]] = Field(default=None, min_length=1, max_length=6)
@@ -463,6 +470,9 @@ _QUEUE_RUN_LOCK = threading.Lock()
 _MOTION_START_LOCK = threading.Lock()
 _NAVIGATION_MOTION_LOCK = threading.RLock()
 _NAVIGATION_COMMAND_LOCK = threading.Lock()
+_CALIBRATION_LOAD_TEST_DURATION_SECONDS = 10.0
+_CALIBRATION_LOAD_TEST_SAMPLE_HZ = 30.0
+_CALIBRATION_LOAD_TEST_LOW_STATE_INTERVAL_SECONDS = 0.1
 _NAVIGATION_ACTIVE_STATES = ("accepted", "starting", "running", "cancel_requested", "uncertain")
 _WEBSOCKET_TICKETS: Dict[str, tuple[str, float]] = {}
 _WEBSOCKET_TICKET_LOCK = threading.Lock()
@@ -4475,6 +4485,143 @@ def get_robot_low_state(response: Response, user: dict = Depends(auth_required))
     _require_teacher(user)
     response.headers["Cache-Control"] = "no-store, no-cache, max-age=0"
     return robot_low_state()
+
+
+@app.post("/api/robot/calibration-load-test")
+def calibration_load_test(
+    request: CalibrationLoadTestRequest,
+    user: dict = Depends(auth_required),
+):
+    _require_teacher(user)
+    if not request.confirm_stationary:
+        raise HTTPException(
+            status_code=400,
+            detail="Confirm the robot is stationary before running this no-motion diagnostic.",
+        )
+    if not _MOTION_START_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another robot operation is active.")
+    try:
+        ensure_sdk_motion_available()
+        status = robot_status()
+        if not status.get("sdkAvailable"):
+            raise HTTPException(status_code=409, detail="Connect the Legacy SDK before running this diagnostic.")
+        if (
+            status.get("running")
+            or active_navigation_operation()
+            or active_lidar_scan()
+        ):
+            raise HTTPException(status_code=409, detail="Finish all robot motion and scans before running this diagnostic.")
+
+        def timed_sensor_read(reader, reader_user):
+            started_at = time.perf_counter()
+            try:
+                return reader(Response(), reader_user), None, (time.perf_counter() - started_at) * 1000
+            except HTTPException as error:
+                return None, str(error.detail), (time.perf_counter() - started_at) * 1000
+
+        def summarize_sensor(samples):
+            ordered_latencies = sorted(samples["latencies_ms"])
+            if ordered_latencies:
+                p95_index = max(0, math.ceil(len(ordered_latencies) * 0.95) - 1)
+                latency_summary = {
+                    "p50_ms": round(ordered_latencies[(len(ordered_latencies) - 1) // 2], 2),
+                    "p95_ms": round(ordered_latencies[p95_index], 2),
+                    "max_ms": round(ordered_latencies[-1], 2),
+                }
+            else:
+                latency_summary = {"p50_ms": None, "p95_ms": None, "max_ms": None}
+            return {
+                "successful": samples["successful"],
+                "failed": samples["failed"],
+                "last_error": samples["last_error"],
+                **latency_summary,
+            }
+
+        baseline_probe = probe_locomotion_fsm()
+        duration_seconds = _CALIBRATION_LOAD_TEST_DURATION_SECONDS
+        sample_interval = 1.0 / _CALIBRATION_LOAD_TEST_SAMPLE_HZ
+        low_state_interval = _CALIBRATION_LOAD_TEST_LOW_STATE_INTERVAL_SECONDS
+        sensor_samples = {
+            "pose": {"successful": 0, "failed": 0, "last_error": None, "latencies_ms": []},
+            "joint_state": {"successful": 0, "failed": 0, "last_error": None, "latencies_ms": []},
+        }
+        low_state_samples = {"available": 0, "failed": 0, "latest_age_ms": None, "last_error": None}
+        sample_count = 0
+        started_at = time.perf_counter()
+        deadline = started_at + duration_seconds
+        next_sample_at = started_at
+        next_low_state_at = started_at
+        under_load_probe_future = None
+        probe_at = started_at + min(1.0, duration_seconds / 2)
+
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            while time.perf_counter() < deadline:
+                now = time.perf_counter()
+                if under_load_probe_future is None and now >= probe_at:
+                    under_load_probe_future = executor.submit(probe_locomotion_fsm)
+                if now < next_sample_at:
+                    time.sleep(min(next_sample_at - now, deadline - now))
+                    continue
+                if now >= next_low_state_at:
+                    low_state = robot_low_state()
+                    if low_state.get("status") == "available":
+                        low_state_samples["available"] += 1
+                        low_state_samples["latest_age_ms"] = low_state.get("age_ms")
+                        low_state_samples["last_error"] = None
+                    else:
+                        low_state_samples["failed"] += 1
+                        low_state_samples["last_error"] = low_state.get("reason")
+                    next_low_state_at = now + low_state_interval
+
+                pose_future = executor.submit(timed_sensor_read, get_robot_pose, user)
+                joint_future = executor.submit(timed_sensor_read, get_robot_joint_state, user)
+                for sensor_name, future in (
+                    ("pose", pose_future),
+                    ("joint_state", joint_future),
+                ):
+                    payload, error, elapsed_ms = future.result()
+                    sensor = sensor_samples[sensor_name]
+                    sensor["latencies_ms"].append(elapsed_ms)
+                    if error:
+                        sensor["failed"] += 1
+                        sensor["last_error"] = error
+                    else:
+                        sensor["successful"] += 1
+                        sensor["last_error"] = None
+                sample_count += 1
+                next_sample_at += sample_interval
+                now = time.perf_counter()
+                if next_sample_at <= now:
+                    next_sample_at = now + sample_interval
+
+            actual_duration = time.perf_counter() - started_at
+            if under_load_probe_future is None:
+                under_load_probe_future = executor.submit(probe_locomotion_fsm)
+            under_load_probe = under_load_probe_future.result()
+
+        has_failures = (
+            baseline_probe.get("status") != "ok"
+            or under_load_probe.get("status") != "ok"
+            or any(sensor["failed"] for sensor in sensor_samples.values())
+            or low_state_samples["failed"] > 0
+        )
+        return {
+            "status": "completed_with_errors" if has_failures else "completed",
+            "movement_commands_sent": 0,
+            "requested_sample_hz": _CALIBRATION_LOAD_TEST_SAMPLE_HZ,
+            "duration_seconds": round(actual_duration, 2),
+            "sample_cycles": sample_count,
+            "observed_sample_hz": round(sample_count / actual_duration, 2) if actual_duration else 0,
+            "sensors": {
+                "pose": summarize_sensor(sensor_samples["pose"]),
+                "joint_state": summarize_sensor(sensor_samples["joint_state"]),
+                "low_state": low_state_samples,
+            },
+            "fsm_probe_before": baseline_probe,
+            "fsm_probe_under_load": under_load_probe,
+        }
+    finally:
+        _MOTION_START_LOCK.release()
 
 
 @app.post("/api/robot/arm-target-test")
