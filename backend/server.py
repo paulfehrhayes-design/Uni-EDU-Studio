@@ -6093,15 +6093,19 @@ async def lidar_live_updates(websocket: WebSocket):
         await websocket.close(code=1008, reason="Authenticated classroom session required.")
         return
     await websocket.accept(subprotocol=protocol)
+    loop = asyncio.get_running_loop()
     try:
         while True:
-            scan = await asyncio.to_thread(active_lidar_scan)
+            scan = await loop.run_in_executor(None, active_lidar_scan)
             scan_status = None
             if scan:
                 try:
-                    scan_status = await asyncio.to_thread(navigation_scan_status, scan["job_id"])
+                    scan_status = await loop.run_in_executor(
+                        None, navigation_scan_status, scan["job_id"]
+                    )
                     if scan_status["status"] in {"failed", "canceled"}:
-                        await asyncio.to_thread(
+                        await loop.run_in_executor(
+                            None,
                             save_lidar_scan, scan["job_id"], scan_status["status"], "teacher"
                         )
                 except NavigationBridgeError as error:
@@ -6110,8 +6114,8 @@ async def lidar_live_updates(websocket: WebSocket):
                         "status": "unavailable",
                         "error": str(error),
                     }
-            bridge_status = await asyncio.to_thread(navigation_bridge_status)
-            shared_map_version = await asyncio.to_thread(get_shared_lidar_map_version)
+            bridge_status = await loop.run_in_executor(None, navigation_bridge_status)
+            shared_map_version = await loop.run_in_executor(None, get_shared_lidar_map_version)
             await websocket.send_json({
                 "type": "live_update",
                 "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -6131,7 +6135,9 @@ async def lidar_live_updates(websocket: WebSocket):
                     "error": bridge_status.get("error"),
                 },
                 "scan": scan_status,
-                "shared_overlay_enabled": await asyncio.to_thread(get_shared_lidar_overlay_enabled),
+                "shared_overlay_enabled": await loop.run_in_executor(
+                    None, get_shared_lidar_overlay_enabled
+                ),
                 "shared_map_version": shared_map_version,
             })
             await asyncio.sleep(1)

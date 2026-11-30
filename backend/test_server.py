@@ -924,7 +924,10 @@ class ServerClassroomTests(unittest.TestCase):
                 },
                 "error": "bridge unavailable",
             }
-            with patch.object(server, "navigation_bridge_status", return_value=bridge_status):
+            with patch.object(server, "active_lidar_scan", return_value=None), \
+                    patch.object(server, "navigation_bridge_status", return_value=bridge_status), \
+                    patch.object(server, "get_shared_lidar_map_version", return_value=None), \
+                    patch.object(server, "get_shared_lidar_overlay_enabled", return_value=True):
                 with client.websocket_connect(
                     "/api/lidar/live",
                     subprotocols=[f"edu-auth.{session['token']}"],
