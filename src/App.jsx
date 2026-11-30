@@ -885,6 +885,7 @@ export default function App() {
   const [showConfigEditor, setShowConfigEditor] = useState(false);
   const [showAppSettings, setShowAppSettings] = useState(false);
   const [isPositionCaptureRecording, setIsPositionCaptureRecording] = useState(false);
+  const [isCalibrationLoadTestRunning, setIsCalibrationLoadTestRunning] = useState(false);
   const [recordedMotionPreview, setRecordedMotionPreview] = useState(null);
   const [isBlocklyLoaded, setIsBlocklyLoaded] = useState(false);
   
@@ -4791,6 +4792,7 @@ export default function App() {
   const queueReviewPlannerRequest = queueReviewItem?.planner_request;
   const isOtherRobotOperationActive = isRunning
     || isRobotConnecting
+    || isCalibrationLoadTestRunning
     || isDuetCommissioningBusy
     || isDuetCommissioningAborting
     || isNavigationStarting
@@ -6156,7 +6158,11 @@ export default function App() {
               {currentUser.role === 'teacher' && (
                 <>
               {controllerVersion === 'legacy' && (
-                <TeacherCalibrationLoadTest apiFetch={apiFetch} />
+                <TeacherCalibrationLoadTest
+                  apiFetch={apiFetch}
+                  onBusyChange={setIsCalibrationLoadTestRunning}
+                  blocked={isPositionCaptureRecording || isOtherRobotOperationActive}
+                />
               )}
               <TeacherPositionRecorder
                 connection={activeRobotConnection}

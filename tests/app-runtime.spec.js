@@ -266,13 +266,13 @@ test('teacher Settings runs the stationary calibration load diagnostic without m
         body: JSON.stringify({
           status: 'completed',
           movement_commands_sent: 0,
-          requested_sample_hz: 30,
+          requested_sample_hz: 10,
           duration_seconds: 10,
-          sample_cycles: 300,
-          observed_sample_hz: 30,
+          sample_cycles: 100,
+          observed_sample_hz: 10,
           sensors: {
-            pose: { successful: 300, failed: 0, p50_ms: 2, p95_ms: 4, max_ms: 8 },
-            joint_state: { successful: 300, failed: 0, p50_ms: 2, p95_ms: 4, max_ms: 8 },
+            pose: { successful: 100, failed: 0, p50_ms: 2, p95_ms: 4, max_ms: 8 },
+            joint_state: { successful: 100, failed: 0, p50_ms: 2, p95_ms: 4, max_ms: 8 },
             low_state: { available: 100, failed: 0, latest_age_ms: 4 },
           },
           fsm_probe_before: { status: 'ok', fsm_id: 500, elapsed_ms: 1 },
@@ -295,6 +295,7 @@ test('teacher Settings runs the stationary calibration load diagnostic without m
 
   const runButton = page.getByRole('button', { name: 'Run stationary load test' });
   await expect(runButton).toBeDisabled();
+  await expect(page.getByLabel('Diagnostic sensor polling rate')).toHaveValue('10');
   await page.getByLabel('I confirm the robot is physically stationary and no other controller is moving it.').check();
   await expect(runButton).toBeEnabled();
   const diagnosticResponse = page.waitForResponse((response) => (
@@ -303,7 +304,7 @@ test('teacher Settings runs the stationary calibration load diagnostic without m
   await runButton.click();
 
   expect((await diagnosticResponse).status()).toBe(200);
-  await expect.poll(() => diagnosticRequest).toEqual({ confirm_stationary: true });
+  await expect.poll(() => diagnosticRequest).toEqual({ confirm_stationary: true, sample_hz: 10 });
   await expect(page.getByText('Motion commands sent: 0')).toBeVisible();
   await expect(page.getByText('GetFsmId under load: FSM 500, 2 ms')).toBeVisible();
 });

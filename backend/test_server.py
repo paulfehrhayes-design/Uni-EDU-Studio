@@ -960,7 +960,6 @@ class ServerClassroomTests(unittest.TestCase):
             teacher_headers = {"Authorization": f"Bearer {teacher['token']}"}
             student_headers = {"Authorization": f"Bearer {student['token']}"}
             with patch.object(server, "_CALIBRATION_LOAD_TEST_DURATION_SECONDS", 0.08), \
-                    patch.object(server, "_CALIBRATION_LOAD_TEST_SAMPLE_HZ", 50.0), \
                     patch.object(server, "_CALIBRATION_LOAD_TEST_LOW_STATE_INTERVAL_SECONDS", 0.01), \
                     patch.object(server, "ensure_sdk_motion_available"), \
                     patch.object(
@@ -985,32 +984,39 @@ class ServerClassroomTests(unittest.TestCase):
                 refused = client.post(
                     "/api/robot/calibration-load-test",
                     headers=teacher_headers,
-                    json={"confirm_stationary": False},
+                    json={"confirm_stationary": False, "sample_hz": 10},
                 )
                 forbidden = client.post(
                     "/api/robot/calibration-load-test",
                     headers=student_headers,
-                    json={"confirm_stationary": True},
+                    json={"confirm_stationary": True, "sample_hz": 10},
                 )
                 result = client.post(
                     "/api/robot/calibration-load-test",
                     headers=teacher_headers,
-                    json={"confirm_stationary": True},
+                    json={"confirm_stationary": True, "sample_hz": 10},
                 )
                 robot_status_mock.return_value = {"sdkAvailable": True, "running": True}
                 refused_while_running = client.post(
                     "/api/robot/calibration-load-test",
                     headers=teacher_headers,
-                    json={"confirm_stationary": True},
+                    json={"confirm_stationary": True, "sample_hz": 10},
+                )
+                invalid_rate = client.post(
+                    "/api/robot/calibration-load-test",
+                    headers=teacher_headers,
+                    json={"confirm_stationary": True, "sample_hz": 5},
                 )
 
         self.assertEqual(refused.status_code, 400)
         self.assertEqual(forbidden.status_code, 403)
         self.assertEqual(result.status_code, 200)
         self.assertEqual(refused_while_running.status_code, 409)
+        self.assertEqual(invalid_rate.status_code, 422)
         report = result.json()
         self.assertEqual(report["status"], "completed")
         self.assertEqual(report["movement_commands_sent"], 0)
+        self.assertEqual(report["requested_sample_hz"], 10)
         self.assertGreater(report["sample_cycles"], 0)
         self.assertEqual(report["sensors"]["pose"]["successful"], report["sample_cycles"])
         self.assertEqual(report["sensors"]["joint_state"]["successful"], report["sample_cycles"])
@@ -1292,6 +1298,20 @@ class ServerClassroomTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['interface'], 'eth0')
         connect.assert_called_once_with('eth0')
+
+    def test_robot_run_rejects_busy_motion_lock_instead_of_waiting(self):
+        self.assertTrue(server._MOTION_START_LOCK.acquire(blocking=False))
+        try:
+            with self.assertRaises(HTTPException) as raised:
+                server.run_code(
+                    server.CodeRequest(code="robot.walk(1)"),
+                    {"role": "teacher", "username": "teacher"},
+                )
+        finally:
+            server._MOTION_START_LOCK.release()
+
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertIn("Another robot operation is active", raised.exception.detail)
 
     def test_robot_status_reports_distance_provider_only_to_teacher(self):
         client = TestClient(app)

@@ -304,6 +304,7 @@ class ConnectRobotRequest(BaseModel):
 
 class CalibrationLoadTestRequest(BaseModel):
     confirm_stationary: bool
+    sample_hz: Literal[10, 15, 20, 30] = 10
 
 
 class LegacyArmTargetTestRequest(BaseModel):
@@ -471,7 +472,6 @@ _MOTION_START_LOCK = threading.Lock()
 _NAVIGATION_MOTION_LOCK = threading.RLock()
 _NAVIGATION_COMMAND_LOCK = threading.Lock()
 _CALIBRATION_LOAD_TEST_DURATION_SECONDS = 10.0
-_CALIBRATION_LOAD_TEST_SAMPLE_HZ = 30.0
 _CALIBRATION_LOAD_TEST_LOW_STATE_INTERVAL_SECONDS = 0.1
 _NAVIGATION_ACTIVE_STATES = ("accepted", "starting", "running", "cancel_requested", "uncertain")
 _WEBSOCKET_TICKETS: Dict[str, tuple[str, float]] = {}
@@ -4271,13 +4271,20 @@ def classroom_delete_user(username: str, user: dict = Depends(auth_required)):
 def run_code(request: CodeRequest, user: dict = Depends(auth_required)):
     if user["role"] != "teacher":
         raise HTTPException(status_code=403, detail="Teacher role required")
-    with _MOTION_START_LOCK:
+    if not _MOTION_START_LOCK.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="Another robot operation is active; wait for it to finish before starting this program.",
+        )
+    try:
         ensure_sdk_motion_available()
         return execute_robot_program(
             expand_shared_motion_calls(request.code, "legacy"),
             safe_mode=teacher_safe_mode_enabled(user["username"]),
             safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
         )
+    finally:
+        _MOTION_START_LOCK.release()
 
 
 def _checkpoint_localization() -> dict:
@@ -4539,7 +4546,8 @@ def calibration_load_test(
 
         baseline_probe = probe_locomotion_fsm()
         duration_seconds = _CALIBRATION_LOAD_TEST_DURATION_SECONDS
-        sample_interval = 1.0 / _CALIBRATION_LOAD_TEST_SAMPLE_HZ
+        sample_hz = float(request.sample_hz)
+        sample_interval = 1.0 / sample_hz
         low_state_interval = _CALIBRATION_LOAD_TEST_LOW_STATE_INTERVAL_SECONDS
         sensor_samples = {
             "pose": {"successful": 0, "failed": 0, "last_error": None, "latencies_ms": []},
@@ -4608,7 +4616,7 @@ def calibration_load_test(
         return {
             "status": "completed_with_errors" if has_failures else "completed",
             "movement_commands_sent": 0,
-            "requested_sample_hz": _CALIBRATION_LOAD_TEST_SAMPLE_HZ,
+            "requested_sample_hz": sample_hz,
             "duration_seconds": round(actual_duration, 2),
             "sample_cycles": sample_count,
             "observed_sample_hz": round(sample_count / actual_duration, 2) if actual_duration else 0,
