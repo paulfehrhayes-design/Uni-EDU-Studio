@@ -384,7 +384,12 @@ function isBlockedByObstacle(x, y, obstacles = []) {
 }
 
 export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
-  const { mode = 'kid-preview', obstacles = G1_EDU_23_ENV.defaultObstacles, challenge = null } = options;
+  const {
+    mode = 'kid-preview',
+    obstacles = G1_EDU_23_ENV.defaultObstacles,
+    challenge = null,
+    sharedMotions = [],
+  } = options;
 
   if (!pythonCode || !pythonCode.trim()) {
     return [{
@@ -627,6 +632,48 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     }, label, summary, durationSeconds);
   };
 
+  const animatePublishedArmMotion = (motion) => {
+    const workspace = motion?.arm_workspace;
+    if (!workspace || !Array.isArray(workspace.keyframes)) {
+      throw new Error(`Shared motion "${motion?.name || 'unknown'}" has no published Legacy arm trajectory to preview.`);
+    }
+    const totalDuration = workspace.keyframes.reduce(
+      (total, frame) => total + frame.transition_seconds + frame.hold_seconds,
+      0,
+    );
+    const sampleScale = Math.min(1, 3000 / Math.max(1, totalDuration * 30));
+    const animateTransition = (target, seconds, label) => {
+      const jointTargets = Object.fromEntries(ANIMATED_ARM_JOINTS.map((joint, index) => [
+        joint,
+        target[index] * RADIANS_TO_DEGREES,
+      ]));
+      const frameCount = Math.max(1, Math.ceil(seconds * 30 * sampleScale));
+      animateArmTargets(
+        jointTargets,
+        label,
+        'Previewing the same approved Legacy target sequence used by the physical motion.',
+        seconds,
+        frameCount,
+      );
+    };
+    const holdPose = (seconds, label) => {
+      if (seconds <= 0) return;
+      const frameCount = Math.max(1, Math.ceil(seconds * 30 * sampleScale));
+      animateAction(
+        frameCount,
+        () => {},
+        'Hold arm pose',
+        `${label} • ${seconds.toFixed(1)} seconds`,
+        seconds,
+      );
+    };
+
+    workspace.keyframes.forEach((frame, index) => {
+      animateTransition(frame.target_rad, frame.transition_seconds, `${motion.name} · pose ${index + 1}`);
+      holdPose(frame.hold_seconds, `${motion.name} pose ${index + 1}`);
+    });
+  };
+
   const executeCommand = (match) => {
     const rawCommand = match[0];
     if (rawCommand.startsWith('sport_client.Move')) {
@@ -690,6 +737,16 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     const methodName = match[1];
     const argsRaw = match[2] || '';
     const firstNumber = Number((argsRaw.match(/-?\d*\.?\d+/) || ['0'])[0]);
+
+    if (methodName === 'shared_motion') {
+      const motionId = argsRaw.trim().replace(/^(['"])(.*)\1$/, '$2');
+      const motion = sharedMotions.find((candidate) => candidate.id === motionId);
+      if (!motion) {
+        throw new Error(`Shared motion "${motionId}" is not available in the approved motion library.`);
+      }
+      animatePublishedArmMotion(motion);
+      return;
+    }
 
     if (methodName === 'moveTo') {
       const [targetX, targetY] = argsRaw.split(',').map(Number);
@@ -998,10 +1055,26 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
   };
   const booleanVariables = new Map();
 
-  const executeNodes = (nodes) => {
+  const executeNodes = (nodes, sharedMotionStack = []) => {
     for (let index = 0; index < nodes.length; index += 1) {
       const node = nodes[index];
       if (node.type === 'command') {
+        if (node.method === 'shared_motion') {
+          const motionId = node.values[0];
+          if (sharedMotionStack.includes(motionId)) {
+            throw new Error(`Shared motion cycle detected at "${motionId}".`);
+          }
+          const motion = sharedMotions.find((candidate) => candidate.id === motionId);
+          if (!motion) {
+            throw new Error(`Shared motion "${motionId}" is not available in the approved motion library.`);
+          }
+          if (motion.arm_workspace) {
+            animatePublishedArmMotion(motion);
+          } else {
+            executeNodes(parseG1Program(motion.code), [...sharedMotionStack, motionId]);
+          }
+          continue;
+        }
         if (node.method === 'arm_action') {
           const action = node.values[0];
           if (action === 'release arm') pendingLegacyArmReturn = null;
@@ -1032,7 +1105,9 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
         continue;
       }
       if (node.type === 'repeat') {
-        for (let iteration = 0; iteration < node.times; iteration += 1) executeNodes(node.body);
+        for (let iteration = 0; iteration < node.times; iteration += 1) {
+          executeNodes(node.body, sharedMotionStack);
+        }
         continue;
       }
       let selectedThen;
@@ -1067,7 +1142,7 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       actions.push({ label, summary });
       timeline.push({ label, summary });
       addFrame();
-      executeNodes(selectedThen ? node.then : node.else);
+      executeNodes(selectedThen ? node.then : node.else, sharedMotionStack);
     }
   };
 

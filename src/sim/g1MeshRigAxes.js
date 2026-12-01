@@ -1,5 +1,8 @@
 import * as THREE from 'three';
 
+export const G1_ARM_PREVIEW_MODEL_PATH = '/g1/g1_23dof.xml';
+export const G1_ARM_PREVIEW_MESH_PATH = '/g1/23dof-meshes';
+
 // The G1 project model has five actuated arm joints per side.
 export const G1_MESH_ARM_JOINT_NAMES = Object.freeze([
   'left_shoulder_pitch_joint',

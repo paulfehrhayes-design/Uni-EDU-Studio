@@ -189,6 +189,7 @@ DuetCommandGateway::~DuetCommandGateway()
 
 bool DuetCommandGateway::start()
 {
+    if (enabled_) return true;
     if (read_environment("DUET_GATEWAY_ENABLED") != "true") {
         std::cerr << "[DUET gateway] Disabled; set DUET_GATEWAY_ENABLED=true to expose the local command socket.\n";
         return false;
@@ -339,10 +340,12 @@ std::string DuetCommandGateway::status_json() const
            << ",\"ready\":" << (connected ? "true" : "false")
            << ",\"motion_active\":" << (velocity_active ? "true" : "false")
            << ",\"control_lease\":" << (control_lease ? "true" : "false")
+           << ",\"current_fsm_id\":" << duet_gateway::current_fsm_id().load(std::memory_order_acquire)
+           << ",\"current_fsm_age_ms\":" << duet_gateway::current_fsm_age_ms()
            << ",\"lowcmd_owner\":\"duet\",\"arm_targets_active\":" << (arm_active ? "true" : "false")
            << ",\"external_arm_active\":" << (external_arm_active ? "true" : "false")
            << ",\"arm_pose_active\":" << (arm_pose_enabled_ && arm_active ? "true" : "false")
-           << ",\"capabilities\":[\"base_velocity\",\"wait\",\"stop\",\"arm_targets\",\"arm_feedback\",\"gateway_identity\"";
+           << ",\"capabilities\":[\"base_velocity\",\"wait\",\"stop\",\"arm_targets\",\"arm_feedback\",\"gateway_identity\",\"fsm_control\"";
     if (arm_pose_enabled_) result << ",\"arm_pose\"";
     result << "],\"measured_joints\":[";
     for (size_t i = 0; i < measured.size(); ++i) {
@@ -444,6 +447,27 @@ void DuetCommandGateway::handle_client(int client_fd)
             if (!shared.control_lease) throw std::runtime_error("acquire the DUET control lease before RESET_ARMS");
             shared.arm_target_active = false;
             shared.arm_reset_requested = true;
+        } else if (operation == "FSM_TRANSITION") {
+            int source_fsm_id, target_fsm_id;
+            if (!(input >> source_fsm_id >> target_fsm_id)) {
+                throw std::runtime_error("FSM_TRANSITION requires the observed current state and requested target state");
+            }
+            std::string extra;
+            if (input >> extra) throw std::runtime_error("FSM_TRANSITION has unexpected arguments");
+            if (!duet_gateway::is_configured_fsm_transition(source_fsm_id, target_fsm_id)) {
+                throw std::runtime_error("FSM_TRANSITION is not an enabled handheld-mapped transition");
+            }
+            if (duet_gateway::current_fsm_id().load(std::memory_order_acquire) != source_fsm_id) {
+                throw std::runtime_error("FSM_TRANSITION current state changed; refresh status and retry");
+            }
+            std::lock_guard<std::mutex> lock(shared.mutex);
+            if (!shared.control_lease) throw std::runtime_error("acquire the DUET control lease before FSM_TRANSITION");
+            shared.velocity_active = false;
+            shared.velocity = {0.0f, 0.0f, 0.0f};
+            shared.arm_target_active = false;
+            shared.requested_fsm_source = source_fsm_id;
+            shared.requested_fsm_target = target_fsm_id;
+            shared.fsm_transition_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         } else if (operation == "STOP") {
             std::lock_guard<std::mutex> lock(shared.mutex);
             shared.velocity_active = false;

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import * as THREE from 'three';
 import {
   clampMujocoJointAngle, composeMujocoJointQuaternion, convertMujocoAxisToView,
-  getMujocoJointAngle, G1_MESH_ARM_JOINT_NAMES,
+  getMujocoJointAngle, G1_ARM_PREVIEW_MESH_PATH, G1_ARM_PREVIEW_MODEL_PATH,
+  G1_MESH_ARM_JOINT_NAMES,
 } from './g1MeshRigAxes.js';
 import { buildLegacyG1SimulationFrames, getLegacyArmPoseTargets } from './g1Edu23Env.js';
 import { simulateDuetG1Edu23Program } from './duetG1Edu23Env.js';
@@ -14,6 +15,36 @@ import {
   getG1BlocklyCommandBlocks,
 } from './g1Commands.js';
 import { getDuetArmCatalog, getDuetArmPoseTarget } from './duetArmCatalog.js';
+
+test('arm preview uses the matching 23-DoF torso and wrist meshes', () => {
+  const modelPath = new URL(`../../public${G1_ARM_PREVIEW_MODEL_PATH}`, import.meta.url);
+  const model = readFileSync(modelPath, 'utf8');
+
+  assert.match(model, /<mujoco model="g1_23dof_rev_1_0">/);
+  assert.match(model, /mesh="torso_link_23dof_rev_1_0"/);
+  assert.match(model, /name="left_wrist_roll_rubber_hand"/);
+  assert.doesNotMatch(model, /name="left_wrist_pitch_joint"/);
+  for (const mesh of [
+    'head_link.STL',
+    'logo_link.STL',
+    'torso_link_23dof_rev_1_0.STL',
+    'left_shoulder_pitch_link.STL',
+    'left_shoulder_roll_link.STL',
+    'left_shoulder_yaw_link.STL',
+    'left_elbow_link.STL',
+    'left_wrist_roll_rubber_hand.STL',
+    'right_shoulder_pitch_link.STL',
+    'right_shoulder_roll_link.STL',
+    'right_shoulder_yaw_link.STL',
+    'right_elbow_link.STL',
+    'right_wrist_roll_rubber_hand.STL',
+  ]) {
+    assert.ok(
+      existsSync(new URL(`../../public${G1_ARM_PREVIEW_MESH_PATH}/${mesh}`, import.meta.url)),
+      `${mesh} is present for the 23-DoF arm preview`,
+    );
+  }
+});
 
 test('legacy catalog arm frames use only the 23-DOF arm chain', () => {
   const rig = readFileSync(new URL('../../public/g1/g1.xml', import.meta.url), 'utf8');

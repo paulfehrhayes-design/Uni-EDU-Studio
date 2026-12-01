@@ -49,6 +49,18 @@ DUET_ALLOWED_CAPABILITIES = DUET_BASE_CAPABILITIES | {
     "arm_targets",
     "arm_feedback",
     "gateway_identity",
+    "fsm_control",
+}
+DUET_FSM_STATES = {
+    "passive": 1,
+    "fixstand": 2,
+    "velocity": 3,
+    "handoff": 4,
+}
+DUET_FSM_TRANSITIONS = {
+    "passive": {2, 3, 4},
+    "fixstand": {1, 3, 4},
+    "velocity": {2},
 }
 DUET_MOVEMENT_PRESETS = {
     "walk": (0.15, 0.0, 0.0),
@@ -1559,6 +1571,21 @@ def _validate_controller_status(status: dict) -> dict:
         or not set(capabilities).issubset(DUET_ALLOWED_CAPABILITIES)
     ):
         raise DuetControllerError("DUET controller capabilities do not match the approved command allowlist.")
+    if "fsm_control" in capabilities:
+        current_fsm_id = status.get("current_fsm_id")
+        if (
+            isinstance(current_fsm_id, bool)
+            or not isinstance(current_fsm_id, int)
+            or current_fsm_id not in {0, *DUET_FSM_STATES.values()}
+        ):
+            raise DuetControllerError("A DUET FSM-capable controller must report its current FSM identifier.")
+        current_fsm_age_ms = status.get("current_fsm_age_ms")
+        if (
+            isinstance(current_fsm_age_ms, bool)
+            or not isinstance(current_fsm_age_ms, int)
+            or current_fsm_age_ms < 0
+        ):
+            raise DuetControllerError("A DUET FSM-capable controller must report its current state age.")
     if "arm_pose" in capabilities and not isinstance(status.get("arm_pose_active"), bool):
         raise DuetControllerError("An arm-pose capable controller must report boolean arm_pose_active status.")
     if "arm_targets" in capabilities and not isinstance(status.get("arm_targets_active"), bool):
@@ -1682,12 +1709,82 @@ def controller_status() -> dict:
         "armTargetsActive": status.get("arm_targets_active") is True,
         "externalArmActive": status.get("external_arm_active") is True,
         "measuredJoints": status.get("measured_joints"),
+        "fsmControlAvailable": "fsm_control" in status.get("capabilities", []),
+        "currentFsmId": status.get("current_fsm_id"),
+        "currentFsmAgeMs": status.get("current_fsm_age_ms"),
         "programActive": _run_lock.locked(),
         "robotModel": status.get("robot_model"),
         "policyId": status.get("policy_id"),
         "gatewayBuildId": status.get("gateway_build_id"),
         "capabilities": status.get("capabilities", []),
         "error": None,
+    }
+
+
+def request_fsm_transition(
+    target: str,
+    expected_fsm_id: int,
+    operator_confirmed_stable: bool,
+) -> dict:
+    if target not in DUET_FSM_TRANSITIONS:
+        raise DuetControllerError("Choose one of the configured DUET handheld FSM transitions.")
+    if (
+        isinstance(expected_fsm_id, bool)
+        or not isinstance(expected_fsm_id, int)
+        or expected_fsm_id not in DUET_FSM_STATES.values()
+    ):
+        raise DuetControllerError("Refresh the controller status before requesting an FSM transition.")
+    if operator_confirmed_stable is not True:
+        raise DuetControllerError(
+            "An onsite operator must confirm the robot is stable, the area is clear, and the emergency stop is reachable."
+        )
+    target_fsm_id = DUET_FSM_STATES[target]
+    if expected_fsm_id not in DUET_FSM_TRANSITIONS[target]:
+        source = next(
+            name for name, state_id in DUET_FSM_STATES.items()
+            if state_id == expected_fsm_id
+        )
+        raise DuetControllerError(
+            f"The configured DUET state machine does not allow {source} -> {target}."
+        )
+    if target != "passive":
+        _require_hardware_acceptance()
+    if _run_lock.locked():
+        raise DuetControllerError("Stop the active DUET program before requesting an FSM transition.")
+
+    status = _validate_controller_status(_gateway_request("STATUS"))
+    if "fsm_control" not in status.get("capabilities", []):
+        raise DuetControllerError(
+            "The installed DUET controller does not expose teacher FSM controls; rebuild and restart the controller."
+        )
+    if (
+        status.get("connected") is not True
+        or status.get("ready") is not True
+        or status.get("control_lease") is not True
+        or status.get("lowcmd_owner") != "duet"
+    ):
+        raise DuetControllerError("Connect the ready DUET controller before requesting an FSM transition.")
+    if status.get("current_fsm_id") != expected_fsm_id:
+        raise DuetControllerError("The DUET FSM changed; refresh its status before trying again.")
+    if status.get("motion_active") is True or status.get("external_arm_active") is True:
+        raise DuetControllerError(
+            "Stop active DUET motion and wait for external arm control to end before changing the FSM."
+        )
+    if target == "velocity" and status.get("current_fsm_age_ms", 0) < 3000:
+        raise DuetControllerError(
+            "Wait at least 3 seconds for FixStand's configured posture interpolation to finish before entering Velocity."
+        )
+
+    result = _validate_controller_status(
+        _gateway_request(f"FSM_TRANSITION {expected_fsm_id} {target_fsm_id}")
+    )
+    return {
+        "status": "accepted",
+        "sourceFsmId": expected_fsm_id,
+        "targetFsmId": target_fsm_id,
+        "target": target,
+        "physicalTransitionVerified": False,
+        "currentFsmId": result.get("current_fsm_id"),
     }
 
 
@@ -1773,6 +1870,9 @@ def connect_controller() -> dict:
         "armPoseActive": result.get("arm_pose_active") is True,
         "armTargetsActive": result.get("arm_targets_active") is True,
         "measuredJoints": result.get("measured_joints"),
+        "fsmControlAvailable": "fsm_control" in result.get("capabilities", []),
+        "currentFsmId": result.get("current_fsm_id"),
+        "currentFsmAgeMs": result.get("current_fsm_age_ms"),
         "programActive": _run_lock.locked(),
         "robotModel": result.get("robot_model"),
         "policyId": result.get("policy_id"),

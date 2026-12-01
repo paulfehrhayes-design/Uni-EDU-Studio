@@ -153,6 +153,36 @@ test('teacher robot connection opens from the top bar beside Settings', async ({
   await expect(page.getByRole('heading', { name: /Internal Simulator/ })).toHaveCount(0);
 });
 
+test('teacher robot controls expose one-click Legacy posture, movement, and gesture actions', async ({ page }) => {
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(path === '/api/classroom/login'
+        ? {
+          token: 'teacher-robot-controls-token',
+          user: { role: 'teacher', username: 'teacher-robot-controls-test' },
+        }
+        : {}),
+    });
+  });
+  await page.goto('/');
+  await page.locator('input[autocomplete="username"]').fill('teacher-robot-controls-test');
+  await page.locator('input[autocomplete="current-password"]').fill('classroom-password');
+  await page.getByRole('button', { name: 'Log In' }).click();
+  await expect(page.getByRole('button', { name: 'Robot Controls' })).toBeVisible();
+  await page.getByRole('button', { name: 'Robot Controls' }).click();
+
+  const controls = page.getByTestId('teacher-robot-controls');
+  await expect(controls.getByRole('heading', { name: 'Posture / FSM' })).toBeVisible();
+  await expect(controls.getByRole('button', { name: 'Stand / ready' })).toBeDisabled();
+  await expect(controls.getByRole('button', { name: 'Squat → stand' })).toBeDisabled();
+  await expect(controls.getByRole('button', { name: 'Forward · 1 step' })).toBeDisabled();
+  await expect(controls.getByRole('button', { name: 'Hands up' })).toBeDisabled();
+  await expect(controls.getByRole('button', { name: 'Stop robot motion' })).toBeDisabled();
+});
+
 test('teacher confirms Passive before the app stops DUET and switches to legacy', async ({ page }) => {
   const requests = [];
   let handoffConfirmation = '';
@@ -271,6 +301,76 @@ test('simulation preview controls are in app Settings, not the G1 simulator', as
   await expect(objectArea.getByText('Box', { exact: true })).toBeVisible();
   await expect(objectArea.getByRole('button', { name: 'Delete' })).toBeVisible();
   await expect(objectArea.getByRole('heading', { name: /Internal Simulator/ })).toHaveCount(0);
+});
+
+test('teacher can open the Legacy visual arm planner and edit storyboard poses', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('edu-classroom-session', JSON.stringify({
+      token: 'teacher-arm-planner-token',
+      user: { role: 'teacher', username: 'teacher-arm-planner-test' },
+    }));
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function getContextWithoutWebGL(type, ...arguments_) {
+      if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') return null;
+      return getContext.call(this, type, ...arguments_);
+    };
+  });
+  await page.route('**/api/**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === '/api/robot/arm-workspaces' && request.method() === 'GET') {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [] }) });
+      return;
+    }
+    if (path.startsWith('/api/robot/arm-workspaces/') && request.method() === 'PUT') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(request.postDataJSON()),
+      });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+  });
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Open robot connection' }).click();
+  await page.getByRole('button', { name: 'Close connection panel' }).click();
+  await page.getByRole('button', { name: 'Open app settings' }).click();
+  const openPlanner = page.getByRole('button', { name: 'Open selected candidate in visual planner' });
+  await openPlanner.evaluate((element) => element.click());
+  await expect(page).toHaveURL(/\/arm-motion-planner$/);
+  const planner = page.getByTestId('arm-motion-planner-page');
+  const plannerViewport = page.getByTestId('arm-motion-planner-viewport');
+  await expect(planner).toBeVisible();
+  await expect(plannerViewport).toHaveCSS('position', 'fixed');
+  await expect(planner.getByLabel('Interactive G1 upper body arm motion preview')).toBeVisible();
+  await expect(planner.getByText('Drag empty space to orbit 360°')).toBeVisible();
+  await expect(planner.getByRole('group', { name: 'Arm preview camera controls' })).toBeVisible();
+  await expect(planner.getByRole('button', { name: /Pan view/ })).toHaveCount(0);
+  await expect(planner.getByRole('slider', { name: 'Left shoulder pitch target in radians' })).toBeVisible();
+  await expect(planner.getByRole('slider', { name: 'Scrub arm motion preview' })).toBeVisible();
+  await expect(planner.getByText('End behavior')).toHaveCount(0);
+  const poseCount = planner.getByText('1/128 poses');
+  await expect(poseCount).toHaveCSS('color', 'rgb(30, 41, 59)');
+  await expect(poseCount).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+  await planner.getByRole('button', { name: 'Add pose' }).click();
+  await expect(planner.getByRole('button', { name: /Pose 2/ })).toBeVisible();
+  await expect(planner.getByText('Hold final pose before release (seconds)')).toBeVisible();
+  const finalHoldInput = planner.getByLabel('Hold final pose before release (seconds)');
+  await expect(finalHoldInput).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+  await expect(finalHoldInput).toHaveCSS('color', 'rgb(15, 23, 42)');
+  await expect(planner.getByText(/release control in that pose/)).toBeVisible();
+  await planner.getByRole('button', { name: 'Duplicate' }).click();
+  await expect(planner.getByRole('button', { name: /Pose 3/ })).toBeVisible();
+  for (let index = 0; index < 30; index += 1) {
+    await planner.getByRole('button', { name: 'Add pose' }).click();
+  }
+  await expect(planner.getByRole('button', { name: /Pose 33/ })).toBeVisible();
+  await expect(planner.getByText('33/128 poses')).toBeVisible();
+  await planner.getByRole('button', { name: 'Return to teacher workspace' }).click();
+  await expect(planner).toHaveCount(0);
+  await expect(page).toHaveURL('/');
 });
 
 test('teacher Settings runs the stationary calibration load diagnostic without motion', async ({ page }) => {

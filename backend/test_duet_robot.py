@@ -20,6 +20,65 @@ class DuetProgramValidationTests(unittest.TestCase):
         self.assertIn("if (!shared.velocity_active", override)
         self.assertIn("return std::nullopt;", override)
 
+    def test_teacher_fsm_transition_uses_configured_source_and_handheld_target(self):
+        status = {
+            "protocol": duet_robot.DUET_PROTOCOL,
+            "robot_model": duet_robot.DUET_ROBOT_MODEL,
+            "policy_id": "sha256:test",
+            "connected": True,
+            "ready": True,
+            "motion_active": False,
+            "control_lease": True,
+            "lowcmd_owner": "duet",
+            "current_fsm_id": 4,
+            "current_fsm_age_ms": 1000,
+            "capabilities": ["base_velocity", "wait", "stop", "fsm_control"],
+        }
+        with patch.dict(os.environ, {"DUET_EXPECTED_POLICY_ID": "sha256:test"}), \
+                patch.object(duet_robot, "_require_hardware_acceptance"), \
+                patch.object(duet_robot, "_gateway_request", side_effect=[status, status]) as gateway:
+            result = duet_robot.request_fsm_transition("fixstand", 4, True)
+
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["targetFsmId"], 2)
+        self.assertEqual(
+            [request.args[0] for request in gateway.call_args_list],
+            ["STATUS", "FSM_TRANSITION 4 2"],
+        )
+
+    def test_teacher_fsm_velocity_transition_waits_for_fixstand_to_settle(self):
+        status = {
+            "protocol": duet_robot.DUET_PROTOCOL,
+            "robot_model": duet_robot.DUET_ROBOT_MODEL,
+            "policy_id": "sha256:test",
+            "connected": True,
+            "ready": True,
+            "motion_active": False,
+            "control_lease": True,
+            "lowcmd_owner": "duet",
+            "current_fsm_id": 2,
+            "current_fsm_age_ms": 2999,
+            "capabilities": ["base_velocity", "wait", "stop", "fsm_control"],
+        }
+        with patch.dict(os.environ, {"DUET_EXPECTED_POLICY_ID": "sha256:test"}), \
+                patch.object(duet_robot, "_require_hardware_acceptance"), \
+                patch.object(duet_robot, "_gateway_request", return_value=status) as gateway:
+            with self.assertRaisesRegex(duet_robot.DuetControllerError, "at least 3 seconds"):
+                duet_robot.request_fsm_transition("velocity", 2, True)
+
+        gateway.assert_called_once_with("STATUS")
+
+    def test_teacher_fsm_rejects_unknown_or_unconfirmed_transitions_without_gateway_access(self):
+        with patch.object(duet_robot, "_gateway_request") as gateway:
+            with self.assertRaisesRegex(duet_robot.DuetControllerError, "configured DUET"):
+                duet_robot.request_fsm_transition("unknown", 4, True)
+            with self.assertRaisesRegex(duet_robot.DuetControllerError, "onsite operator"):
+                duet_robot.request_fsm_transition("passive", 4, False)
+            with self.assertRaisesRegex(duet_robot.DuetControllerError, "does not allow"):
+                duet_robot.request_fsm_transition("velocity", 4, True)
+
+        gateway.assert_not_called()
+
     def test_navigation_uses_only_the_existing_leased_move_and_stop_protocol(self):
         moving = {
             "ready": True,

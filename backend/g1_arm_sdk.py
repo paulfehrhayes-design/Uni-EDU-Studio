@@ -20,16 +20,16 @@ ARM_JOINT_NAMES = (
 ARM_MOTOR_INDICES = (15, 16, 17, 18, 19, 22, 23, 24, 25, 26)
 ARM_ENABLE_WEIGHT_INDEX = 29
 ARM_JOINT_LIMITS = (
-    (-2.0, 1.0),
-    (-0.25, 1.6),
-    (-1.0, 1.0),
-    (0.25, 1.6),
-    (-1.5, 1.5),
-    (-2.0, 1.0),
-    (-1.6, 0.25),
-    (-1.0, 1.0),
-    (0.25, 1.6),
-    (-1.5, 1.5),
+    (-3.0892, 2.6704),
+    (-1.5882, 2.2515),
+    (-2.618, 2.618),
+    (-1.0472, 2.0944),
+    (-1.972222054, 1.972222054),
+    (-3.0892, 2.6704),
+    (-2.2515, 1.5882),
+    (-2.618, 2.618),
+    (-1.0472, 2.0944),
+    (-1.972222054, 1.972222054),
 )
 
 CONTROL_PERIOD_SECONDS = 0.02
@@ -125,17 +125,32 @@ class G1ArmSdkController:
         self._last_target = tuple(float(position) for position in positions)
         self._active = enable_weight > 0.0
 
-    def move_to(self, target: Sequence[float], stop_requested: Callable[[], bool] = lambda: False) -> float:
+    def move_to(
+        self,
+        target: Sequence[float],
+        stop_requested: Callable[[], bool] = lambda: False,
+        duration_seconds: float | None = None,
+    ) -> float:
         checked_target = validate_arm_target(target)
         measured = self._measured_arm_positions()
         if stop_requested():
             raise G1ArmSdkError("Legacy arm target test stopped by teacher.")
-        self._publish(measured, 1.0)
-        duration = max(
+        minimum_duration = max(
             self._control_period,
             max(abs(end - start) for start, end in zip(measured, checked_target))
             / self._max_joint_speed,
         )
+        if duration_seconds is not None and (
+            isinstance(duration_seconds, bool)
+            or not isinstance(duration_seconds, (int, float))
+            or not math.isfinite(float(duration_seconds))
+            or float(duration_seconds) + 1e-9 < minimum_duration
+        ):
+            raise G1ArmSdkError(
+                f"Arm transition needs at least {minimum_duration:.2f} seconds at the supported joint speed."
+            )
+        duration = max(minimum_duration, float(duration_seconds or minimum_duration))
+        self._publish(measured, 1.0)
         steps = max(1, math.ceil(duration / self._control_period))
         next_tick = self._monotonic()
         for step in range(1, steps + 1):

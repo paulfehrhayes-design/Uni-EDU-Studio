@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from backend import duet_setup
+from backend import duet_robot
+import yaml
 
 
 class DuetSetupTests(unittest.TestCase):
@@ -76,6 +78,32 @@ class DuetSetupTests(unittest.TestCase):
         self.assertGreaterEqual(deployed_min, trained_min)
         self.assertLessEqual(deployed_max, trained_max)
         self.assertEqual(standstill_height, deployed_max)
+
+    def test_teacher_fsm_transition_graph_matches_deployed_handheld_config(self):
+        project = Path(__file__).resolve().parents[1]
+        config = yaml.safe_load(
+            (
+                project / "vendor" / "DUET" / "deploy" / "robots" / "g1_23dof"
+                / "config" / "config.yaml"
+            ).read_text(encoding="utf-8")
+        )["FSM"]
+        state_ids = {
+            name.lower(): definition["id"]
+            for name, definition in config["_"].items()
+        }
+        configured_sources = {
+            target.lower(): set()
+            for target in duet_robot.DUET_FSM_TRANSITIONS
+        }
+        for source_name, definition in config.items():
+            if source_name == "_":
+                continue
+            for target_name in definition.get("transitions", {}):
+                target = target_name.lower()
+                if target in configured_sources:
+                    configured_sources[target].add(state_ids[source_name.lower()])
+
+        self.assertEqual(configured_sources, duet_robot.DUET_FSM_TRANSITIONS)
 
     def test_policy_identity_matches_latest_policy_selected_by_controller_config(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

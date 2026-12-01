@@ -18,7 +18,9 @@ import {
   DEFAULT_CAMERA_DISTANCE, DEFAULT_CAMERA_PITCH, DEFAULT_CAMERA_TARGET_HEIGHT,
   DEFAULT_CAMERA_YAW, getCameraHorizontalFocusOffset, getCameraPanDirection, getCameraPanTargetOffset,
 } from '../sim/cameraNavigation';
+import { G1_ARM_JOINT_NAMES } from '../sim/g1ArmTrajectory.js';
 
+const EMPTY_SHARED_MOTIONS = Object.freeze([]);
 const G1_SHELL_COLOR = 0xd0d2d4;
 const G1_DARK_COMPONENT_COLOR = 0x121416;
 const G1_ELBOW_BAND_MIN = -0.005;
@@ -142,6 +144,28 @@ function createObstacleMesh(obstacle) {
   return group;
 }
 
+function addArmJointHandles(joints) {
+  const handles = [];
+  G1_ARM_JOINT_NAMES.forEach((jointName) => {
+    const joint = joints[jointName];
+    if (!joint) return;
+    const marker = new THREE.Mesh(
+      new THREE.SphereGeometry(0.035, 16, 12),
+      new THREE.MeshStandardMaterial({
+        color: jointName.startsWith('left_') ? 0x38bdf8 : 0xf472b6,
+        emissive: 0x082f49,
+        roughness: 0.35,
+      }),
+    );
+    marker.name = `arm-handle-${jointName}`;
+    marker.userData.armJointName = jointName;
+    marker.userData.baseColor = marker.material.color.clone();
+    joint.add(marker);
+    handles.push(marker);
+  });
+  return handles;
+}
+
 function disposeObstacleMeshes(group) {
   group.traverse((object) => {
     object.geometry?.dispose();
@@ -167,6 +191,40 @@ function updateCameraPosition(camera, view) {
     view.target.z + Math.cos(view.yaw) * Math.cos(view.pitch) * view.distance,
   );
   camera.lookAt(view.target);
+}
+
+function getVisibleRobotBounds(robot) {
+  const bounds = new THREE.Box3();
+  robot.updateWorldMatrix(true, true);
+  robot.traverse((object) => {
+    if (!object.isMesh || !object.geometry) return;
+    let ancestor = object;
+    while (ancestor && ancestor.visible) ancestor = ancestor.parent;
+    if (ancestor) return;
+    if (!object.geometry.boundingBox) object.geometry.computeBoundingBox();
+    if (object.geometry.boundingBox) {
+      bounds.union(new THREE.Box3().copy(object.geometry.boundingBox).applyMatrix4(object.matrixWorld));
+    }
+  });
+  return bounds;
+}
+
+function fitArmEditorCamera(robot, camera, view) {
+  const bounds = getVisibleRobotBounds(robot);
+  if (bounds.isEmpty()) return;
+  const size = bounds.getSize(new THREE.Vector3());
+  const verticalFov = THREE.MathUtils.degToRad(camera.fov);
+  const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * camera.aspect);
+  const distance = Math.max(
+    size.y / (2 * Math.tan(verticalFov / 2)),
+    size.x / (2 * Math.tan(horizontalFov / 2)),
+  ) * 1.18;
+  view.yaw = 0;
+  view.pitch = 0.03;
+  view.distance = THREE.MathUtils.clamp(distance, 1.4, 5);
+  view.target.copy(bounds.getCenter(new THREE.Vector3()));
+  view.focusOffset.set(0, 0, 0);
+  updateCameraPosition(camera, view);
 }
 
 function addSegment(parent, start, end, width, color) {
@@ -231,10 +289,10 @@ function addHeadLed(parent, position, width, height, frontDirection) {
   return display;
 }
 
-function createRobot() {
+function createRobot(upperBodyOnly = false) {
   const robot = new THREE.Group();
   robot.name = 'G1-23DoF';
-  robot.scale.setScalar(0.45);
+  robot.scale.setScalar(upperBodyOnly ? 0.62 : 0.45);
   const dark = G1_DARK_COMPONENT_COLOR;
   const light = G1_SHELL_COLOR;
   const joints = {};
@@ -279,6 +337,10 @@ function createRobot() {
   };
   leg('left', -0.24);
   leg('right', 0.24);
+  if (upperBodyOnly) {
+    joints.left_hip_roll_joint.visible = false;
+    joints.right_hip_roll_joint.visible = false;
+  }
 
   const arm = (side, x) => {
     const shoulderPitch = register(`${side}_shoulder_pitch_joint`, torso, [x, 0.68, 0]);
@@ -295,8 +357,10 @@ function createRobot() {
   arm('right', 0.46);
 
   const ring = new THREE.Mesh(new THREE.TorusGeometry(0.72, 0.012, 8, 64), new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.7 }));
+  ring.name = 'base-ring';
   ring.rotation.x = Math.PI / 2;
   ring.position.y = -1.64;
+  ring.visible = !upperBodyOnly;
   robot.add(ring);
   return { robot, joints };
 }
@@ -498,8 +562,12 @@ function setWaypointMarkerDragging(marker, isDragging) {
   marker.userData.ring.material.opacity = isDragging ? 1 : 0.82;
 }
 
-async function loadG1MeshRig() {
-  const xmlText = await fetch('/g1/g1.xml').then((response) => {
+export async function loadG1MeshRig({
+  modelPath = '/g1/g1.xml',
+  meshPath = '/g1/meshes',
+  meshBodyNames = null,
+} = {}) {
+  const xmlText = await fetch(modelPath).then((response) => {
     if (!response.ok) throw new Error(`G1 rig unavailable (${response.status})`);
     return response.text();
   });
@@ -508,6 +576,7 @@ async function loadG1MeshRig() {
   const loader = new STLLoader();
   const geometryCache = new Map();
   const materialCache = new Map();
+  const meshBodyNameSet = meshBodyNames ? new Set(meshBodyNames) : null;
   const activeJointNames = new Set(G1_EDU_23_ENV.joints);
   if (activeJointNames.size !== 23) {
     throw new Error(`Expected 23 active G1 joints, found ${activeJointNames.size}`);
@@ -536,7 +605,7 @@ async function loadG1MeshRig() {
     if (!geometryCache.has(meshName)) {
       const file = meshFiles.get(meshName);
       if (!file) return null;
-      const geometry = await loader.loadAsync(`/g1/meshes/${file}`);
+      const geometry = await loader.loadAsync(`${meshPath}/${file}`);
       geometry.applyMatrix4(MUJOCO_TO_VIEW);
       geometry.computeVertexNormals();
       if (G1_ELBOW_MESH_NAMES.has(meshName)) {
@@ -595,7 +664,9 @@ async function loadG1MeshRig() {
       body.userData.jointRange = joint.getAttribute('range') || jointClassRanges.get(joint.getAttribute('class'));
     }
 
-    const geomElements = [...bodyElement.querySelectorAll(':scope > geom[mesh]')];
+    const geomElements = meshBodyNameSet && !meshBodyNameSet.has(bodyName)
+      ? []
+      : [...bodyElement.querySelectorAll(':scope > geom[mesh]')];
     await Promise.all(geomElements.map(async (geom) => {
       const meshName = geom.getAttribute('mesh');
       const geometry = await loadGeometry(meshName);
@@ -621,7 +692,7 @@ async function loadG1MeshRig() {
   return { robot, joints };
 }
 
-export default function G1Simulation3D({ code, simulatorState, controllerVersion = 'legacy', recordedMotionPreview = null, obstacles = [], waypoints = [], onObstacleChange, onObstacleSelect, onWaypointChange, isWaypointPlacementEnabled = false, onWaypointPlace, isPlaying = false, playbackSpeed = 1, playbackProgress = 0, gridSize = 20, onPlaybackProgress, onPlaybackToggle, onPlaybackReset, onPlaybackSpeedChange, workspacePanelRef }) {
+export default function G1Simulation3D({ code, simulatorState, controllerVersion = 'legacy', recordedMotionPreview = null, armTrajectoryFrames = null, armEditorMode = false, onArmJointDrag, sharedMotions = EMPTY_SHARED_MOTIONS, obstacles = [], waypoints = [], onObstacleChange, onObstacleSelect, onWaypointChange, isWaypointPlacementEnabled = false, onWaypointPlace, isPlaying = false, playbackSpeed = 1, playbackProgress = 0, gridSize = 20, onPlaybackProgress, onPlaybackToggle, onPlaybackReset, onPlaybackSpeedChange, workspacePanelRef }) {
   const mountRef = useRef(null);
   const sceneRef = useRef(null);
   const rendererRef = useRef(null);
@@ -630,6 +701,8 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
   const robotRef = useRef(null);
   const robotHeadingOffsetRef = useRef(-90);
   const jointRefs = useRef({});
+  const armJointHandlesRef = useRef([]);
+  const armJointDragRef = useRef(null);
   const obstacleGroupRef = useRef(null);
   const waypointGroupRef = useRef(null);
   const plannerLineRef = useRef(null);
@@ -638,6 +711,7 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
   const obstacleSelectCallbackRef = useRef(onObstacleSelect);
   const waypointChangeCallbackRef = useRef(onWaypointChange);
   const waypointPlaceCallbackRef = useRef(onWaypointPlace);
+  const armJointDragCallbackRef = useRef(onArmJointDrag);
   const waypointPlacementEnabledRef = useRef(isWaypointPlacementEnabled);
   const draggingMarkerRef = useRef(null);
   const simulatorStateRef = useRef(simulatorState);
@@ -650,6 +724,10 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
     pointers: new Map(),
     pinchDistance: 0,
     pinchMidpoint: null,
+  });
+  const armEditorDefaultViewRef = useRef({
+    target: new THREE.Vector3(0, 1.25, 0),
+    distance: 2.2,
   });
   const defaultHorizontalFocusRef = useRef(null);
   const isPlayingRef = useRef(isPlaying);
@@ -737,18 +815,30 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
 
   const zoomView = (factor) => {
     const view = viewRef.current;
-    view.distance = THREE.MathUtils.clamp(view.distance * factor, 2.5, 30);
+    view.distance = THREE.MathUtils.clamp(
+      view.distance * factor,
+      armEditorMode ? 1.2 : 2.5,
+      armEditorMode ? 5 : 30,
+    );
     updateCameraPosition(cameraRef.current, view);
   };
 
   const resetView = () => {
     const view = viewRef.current;
-    view.yaw = DEFAULT_CAMERA_YAW;
-    view.pitch = DEFAULT_CAMERA_PITCH;
-    view.distance = DEFAULT_CAMERA_DISTANCE;
-    const horizontalFocus = defaultHorizontalFocusRef.current || 0;
-    view.focusOffset.set(horizontalFocus, 0, 0);
-    view.target.set(horizontalFocus, DEFAULT_CAMERA_TARGET_HEIGHT, 0);
+    if (armEditorMode) {
+      view.yaw = 0;
+      view.pitch = 0.03;
+      view.distance = armEditorDefaultViewRef.current.distance;
+      view.target.copy(armEditorDefaultViewRef.current.target);
+      view.focusOffset.set(0, 0, 0);
+    } else {
+      view.yaw = DEFAULT_CAMERA_YAW;
+      view.pitch = DEFAULT_CAMERA_PITCH;
+      view.distance = DEFAULT_CAMERA_DISTANCE;
+      const horizontalFocus = defaultHorizontalFocusRef.current || 0;
+      view.focusOffset.set(horizontalFocus, 0, 0);
+      view.target.set(horizontalFocus, DEFAULT_CAMERA_TARGET_HEIGHT, 0);
+    }
     updateCameraPosition(cameraRef.current, view);
   };
 
@@ -779,11 +869,12 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
     obstacleSelectCallbackRef.current = onObstacleSelect;
     waypointChangeCallbackRef.current = onWaypointChange;
     waypointPlaceCallbackRef.current = onWaypointPlace;
+    armJointDragCallbackRef.current = onArmJointDrag;
     waypointPlacementEnabledRef.current = isWaypointPlacementEnabled;
     if (rendererRef.current) {
       rendererRef.current.domElement.style.cursor = isWaypointPlacementEnabled ? 'crosshair' : '';
     }
-  }, [waypoints, onObstacleChange, onObstacleSelect, onWaypointChange, isWaypointPlacementEnabled, onWaypointPlace]);
+  }, [waypoints, onObstacleChange, onObstacleSelect, onWaypointChange, isWaypointPlacementEnabled, onWaypointPlace, onArmJointDrag]);
 
   useEffect(() => {
     if (!waypoints.length) return;
@@ -819,15 +910,23 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
   }, [waypoints]);
 
   useEffect(() => {
-    framesRef.current = recordedMotionPreview
+    framesRef.current = armTrajectoryFrames
+      ? armTrajectoryFrames.map((frame) => ({
+        ...frame,
+        joints: Object.fromEntries(G1_ARM_JOINT_NAMES.map((name, index) => (
+          [name, THREE.MathUtils.radToDeg(frame.joints_rad[index])]
+        ))),
+      }))
+      : recordedMotionPreview
       ? buildG1RecordedArmMotionFrames(recordedMotionPreview)
       : controllerVersion === 'duet'
         ? simulateDuetG1Edu23Program(code)
         : buildG1SimulationFrames(code, {
           obstacles,
           challenge: simulatorState?.goal ? { goal: simulatorState.goal } : null,
+          sharedMotions,
         });
-  }, [code, controllerVersion, obstacles, recordedMotionPreview, simulatorState?.goal]);
+  }, [armTrajectoryFrames, code, controllerVersion, obstacles, recordedMotionPreview, sharedMotions, simulatorState?.goal]);
 
   useEffect(() => {
     const group = obstacleGroupRef.current;
@@ -844,8 +943,8 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
     if (!mount) return undefined;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x08111d);
-    scene.fog = new THREE.Fog(0x08111d, 11, 28);
+    scene.background = new THREE.Color(armEditorMode ? 0x111c2a : 0x08111d);
+    if (!armEditorMode) scene.fog = new THREE.Fog(0x08111d, 11, 28);
     const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 100);
     cameraRef.current = camera;
     let renderer;
@@ -864,7 +963,9 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
     renderer.domElement.tabIndex = 0;
     renderer.domElement.setAttribute(
       'aria-label',
-      '3D simulation. Use arrow keys or W A S D to pan, Q and E to rotate, plus and minus to zoom.',
+      armEditorMode
+        ? '3D upper-body arm preview. Drag the background to rotate, or scroll to zoom.'
+        : '3D simulation. Use arrow keys or W A S D to pan, Q and E to rotate, plus and minus to zoom.',
     );
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -881,53 +982,61 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
     rim.position.set(-4, 3, -3);
     scene.add(rim);
 
-    const ground = new THREE.Mesh(new THREE.PlaneGeometry(gridSize, gridSize), new THREE.MeshStandardMaterial({ color: 0x101c29, roughness: 0.85, metalness: 0.1 }));
-    ground.rotation.x = -Math.PI / 2;
-    ground.receiveShadow = true;
-    scene.add(ground);
-    const grid = new THREE.GridHelper(gridSize, Math.max(1, Math.round(gridSize)), 0x67c9ed, 0x49677f);
-    grid.position.y = 0.012;
-    grid.material.transparent = true;
-    grid.material.opacity = 0.9;
-    grid.material.depthWrite = false;
-    scene.add(grid);
-    const majorGrid = new THREE.GridHelper(gridSize, Math.max(1, Math.round(gridSize / 5)), 0xa5e6ff, 0x7197ad);
-    majorGrid.position.y = 0.018;
-    majorGrid.material.transparent = true;
-    majorGrid.material.opacity = 0.62;
-    majorGrid.material.depthWrite = false;
-    scene.add(majorGrid);
+    if (!armEditorMode) {
+      const ground = new THREE.Mesh(new THREE.PlaneGeometry(gridSize, gridSize), new THREE.MeshStandardMaterial({ color: 0x101c29, roughness: 0.85, metalness: 0.1 }));
+      ground.rotation.x = -Math.PI / 2;
+      ground.receiveShadow = true;
+      scene.add(ground);
+      const grid = new THREE.GridHelper(gridSize, Math.max(1, Math.round(gridSize)), 0x67c9ed, 0x49677f);
+      grid.position.y = 0.012;
+      grid.material.transparent = true;
+      grid.material.opacity = 0.9;
+      grid.material.depthWrite = false;
+      scene.add(grid);
+      const majorGrid = new THREE.GridHelper(gridSize, Math.max(1, Math.round(gridSize / 5)), 0xa5e6ff, 0x7197ad);
+      majorGrid.position.y = 0.018;
+      majorGrid.material.transparent = true;
+      majorGrid.material.opacity = 0.62;
+      majorGrid.material.depthWrite = false;
+      scene.add(majorGrid);
+    }
 
     const goal = new THREE.Mesh(new THREE.RingGeometry(0.7, 0.76, 48), new THREE.MeshBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.8, side: THREE.DoubleSide }));
     goal.rotation.x = -Math.PI / 2;
     goal.position.y = 0.03;
-    scene.add(goal);
+    if (!armEditorMode) scene.add(goal);
 
     const pathLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.6 }));
-    scene.add(pathLine);
+    if (!armEditorMode) scene.add(pathLine);
 
     const waypointGroup = new THREE.Group();
     waypointGroupRef.current = waypointGroup;
-    scene.add(waypointGroup);
+    if (!armEditorMode) scene.add(waypointGroup);
     const plannerLine = new THREE.Line(
       new THREE.BufferGeometry(),
       new THREE.LineBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.92 }),
     );
     plannerLine.visible = false;
     plannerLineRef.current = plannerLine;
-    scene.add(plannerLine);
+    if (!armEditorMode) scene.add(plannerLine);
     syncWaypointMarkers(waypointGroup, plannerLine, waypointsRef.current);
 
     const obstacleGroup = new THREE.Group();
     obstacleGroupRef.current = obstacleGroup;
-    scene.add(obstacleGroup);
-    obstacles.forEach((obstacle) => {
-      obstacleGroup.add(createObstacleMesh(obstacle));
-    });
+    if (!armEditorMode) {
+      scene.add(obstacleGroup);
+      obstacles.forEach((obstacle) => {
+        obstacleGroup.add(createObstacleMesh(obstacle));
+      });
+    }
 
-    const built = createRobot();
+    const built = createRobot(armEditorMode);
     robotRef.current = built.robot;
     jointRefs.current = built.joints;
+    if (armEditorMode) {
+      robotHeadingOffsetRef.current = 180;
+      built.robot.rotation.y = THREE.MathUtils.degToRad(180);
+    }
     scene.add(built.robot);
     let disposed = false;
     loadG1MeshRig().then((loaded) => {
@@ -944,8 +1053,43 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
       });
       robotRef.current = loaded.robot;
       robotHeadingOffsetRef.current = 90;
+      if (armEditorMode) loaded.robot.rotation.y = THREE.MathUtils.degToRad(90);
       jointRefs.current = loaded.joints;
+      if (armEditorMode) {
+        const upperBodyLinks = new Set([
+          'pelvis',
+          'waist_yaw_link',
+          'waist_roll_link',
+          'torso_link',
+          'head_link',
+          'left_shoulder_pitch_link',
+          'left_shoulder_roll_link',
+          'left_shoulder_yaw_link',
+          'left_elbow_link',
+          'left_wrist_roll_link',
+          'left_wrist_pitch_link',
+          'left_wrist_yaw_link',
+          'right_shoulder_pitch_link',
+          'right_shoulder_roll_link',
+          'right_shoulder_yaw_link',
+          'right_elbow_link',
+          'right_wrist_roll_link',
+          'right_wrist_pitch_link',
+          'right_wrist_yaw_link',
+        ]);
+        loaded.robot.traverse((object) => {
+          if (object.name && object.name.endsWith('_link') && !upperBodyLinks.has(object.name)) {
+            object.visible = false;
+          }
+        });
+      }
+      armJointHandlesRef.current = armEditorMode ? addArmJointHandles(loaded.joints) : [];
       scene.add(loaded.robot);
+      if (armEditorMode) {
+        fitArmEditorCamera(loaded.robot, camera, viewRef.current);
+        armEditorDefaultViewRef.current.target.copy(viewRef.current.target);
+        armEditorDefaultViewRef.current.distance = viewRef.current.distance;
+      }
     }).catch((error) => {
       console.warn('G1 mesh rig unavailable; using procedural fallback.', error);
     });
@@ -977,7 +1121,15 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
         camera.fov,
       );
       viewRef.current.focusOffset.set(defaultHorizontalFocusRef.current, 0, 0);
-      viewRef.current.target.set(defaultHorizontalFocusRef.current, DEFAULT_CAMERA_TARGET_HEIGHT, 0);
+      viewRef.current.yaw = armEditorMode ? 0 : DEFAULT_CAMERA_YAW;
+      viewRef.current.pitch = armEditorMode ? 0.08 : DEFAULT_CAMERA_PITCH;
+      viewRef.current.distance = armEditorMode ? 2.2 : DEFAULT_CAMERA_DISTANCE;
+      viewRef.current.target.set(defaultHorizontalFocusRef.current, armEditorMode ? 1.25 : DEFAULT_CAMERA_TARGET_HEIGHT, 0);
+    }
+    if (armEditorMode) {
+      fitArmEditorCamera(built.robot, camera, viewRef.current);
+      armEditorDefaultViewRef.current.target.copy(viewRef.current.target);
+      armEditorDefaultViewRef.current.distance = viewRef.current.distance;
     }
     const observer = new ResizeObserver(resize);
     observer.observe(mount);
@@ -1013,8 +1165,25 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
         && now - lastPointerClick.time < 350
         && Math.hypot(event.clientX - lastPointerClick.x, event.clientY - lastPointerClick.y) < 24;
       if (isDoubleClickDrag) lastPointerClick = null;
-      const mousePan = event.pointerType === 'mouse'
+      const mousePan = !armEditorMode && event.pointerType === 'mouse'
         && (event.button === 1 || event.button === 2 || event.shiftKey || isDoubleClickDrag);
+      const armJointHit = armEditorMode && !mousePan
+        ? raycaster.intersectObjects(armJointHandlesRef.current, false)[0]
+        : null;
+      if (armJointHit) {
+        const marker = armJointHit.object;
+        marker.material.emissive.set(0x0e7490);
+        armJointDragRef.current = {
+          jointName: marker.userData.armJointName,
+          pointerId: event.pointerId,
+          lastY: event.clientY,
+          marker,
+        };
+        renderer.domElement.style.cursor = 'grabbing';
+        renderer.domElement.setPointerCapture?.(event.pointerId);
+        event.preventDefault();
+        return;
+      }
       if (waypointPlacementEnabledRef.current && !mousePan) {
         const worldPosition = raycaster.ray.intersectPlane(groundPlane, new THREE.Vector3());
         const halfGrid = gridSize / 2;
@@ -1072,6 +1241,14 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
       }
     };
     const onPointerMove = (event) => {
+      const armJointDrag = armJointDragRef.current;
+      if (armJointDrag?.pointerId === event.pointerId) {
+        const deltaRadians = (armJointDrag.lastY - event.clientY) * 0.01;
+        armJointDrag.lastY = event.clientY;
+        if (deltaRadians) armJointDragCallbackRef.current?.(armJointDrag.jointName, deltaRadians);
+        event.preventDefault();
+        return;
+      }
       const draggingMarker = draggingMarkerRef.current;
       if (draggingMarker?.pointerId === event.pointerId) {
         readPointer(event);
@@ -1110,8 +1287,12 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
         const pinchDistance = Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y);
         const width = renderer.domElement.clientWidth || 1;
         const zoomRatio = view.pinchDistance ? view.pinchDistance / Math.max(1, pinchDistance) : 1;
-        view.distance = Math.max(3.4, Math.min(12, view.distance * zoomRatio));
-        if (view.pinchMidpoint) {
+        view.distance = THREE.MathUtils.clamp(
+          view.distance * zoomRatio,
+          armEditorMode ? 1.2 : 3.4,
+          armEditorMode ? 5 : 12,
+        );
+        if (view.pinchMidpoint && !armEditorMode) {
           const deltaX = midpoint.x - view.pinchMidpoint.x;
           const deltaY = midpoint.y - view.pinchMidpoint.y;
           const panScale = view.distance / width;
@@ -1132,12 +1313,22 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
           moveCameraTarget(view, -deltaX * panScale, deltaY * panScale);
         } else {
           view.yaw -= deltaX * 0.008;
-          view.pitch = Math.max(0.2, Math.min(1.35, view.pitch - deltaY * 0.006));
+          view.pitch = Math.max(
+            armEditorMode ? -0.15 : 0.2,
+            Math.min(1.35, view.pitch - deltaY * 0.006),
+          );
         }
       }
       updateCamera();
     };
     const onPointerUp = (event) => {
+      const armJointDrag = armJointDragRef.current;
+      if (armJointDrag?.pointerId === event.pointerId) {
+        armJointDrag.marker.material.emissive.set(0x082f49);
+        armJointDragRef.current = null;
+        renderer.domElement.style.cursor = armEditorMode ? 'crosshair' : '';
+        return;
+      }
       const draggingMarker = draggingMarkerRef.current;
       if (draggingMarker?.pointerId === event.pointerId) {
         if (draggingMarker.kind === 'waypoint') {
@@ -1163,7 +1354,11 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
     const onWheel = (event) => {
       event.preventDefault();
       const zoomFactor = Math.exp(event.deltaY * 0.0012);
-      viewRef.current.distance = Math.max(2.5, Math.min(30, viewRef.current.distance * zoomFactor));
+      viewRef.current.distance = THREE.MathUtils.clamp(
+        viewRef.current.distance * zoomFactor,
+        armEditorMode ? 1.2 : 2.5,
+        armEditorMode ? 5 : 30,
+      );
       updateCamera();
     };
     const onKeyDown = (event) => {
@@ -1174,7 +1369,7 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
       ) return;
       const pan = getCameraPanDirection(event.key);
       const view = viewRef.current;
-      if (pan) {
+      if (pan && !armEditorMode) {
         event.preventDefault();
         const step = view.distance * 0.12;
         moveCameraTarget(view, pan[0] * step, pan[1] * step);
@@ -1189,7 +1384,11 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
       }
       if (event.key === '+' || event.key === '=' || event.key === '-') {
         event.preventDefault();
-        view.distance = THREE.MathUtils.clamp(view.distance * (event.key === '-' ? 1.12 : 0.89), 2.5, 30);
+        view.distance = THREE.MathUtils.clamp(
+          view.distance * (event.key === '-' ? 1.12 : 0.89),
+          armEditorMode ? 1.2 : 2.5,
+          armEditorMode ? 5 : 30,
+        );
         updateCamera();
       }
     };
@@ -1309,14 +1508,14 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
       plannerLineRef.current = null;
       obstacleGroupRef.current = null;
     };
-  }, [gridSize, obstacles, workspacePanelRef]);
+  }, [armEditorMode, gridSize, obstacles, workspacePanelRef]);
 
   useEffect(() => {
     syncWaypointMarkers(waypointGroupRef.current, plannerLineRef.current, waypoints);
   }, [waypoints]);
 
   return (
-    <div ref={mountRef} className="absolute inset-0 overflow-hidden touch-none" aria-label={`Live ${G1_EDU_23_ENV.robotType} 3D simulation`}>
+    <div ref={mountRef} className="absolute inset-0 overflow-hidden touch-none" aria-label={armEditorMode ? 'Interactive G1 upper body arm motion preview' : `Live ${G1_EDU_23_ENV.robotType} 3D simulation`}>
       {renderError && (
         <div role="alert" className="absolute inset-0 z-20 flex items-center justify-center bg-slate-950/95 p-6 text-center">
           <div className="max-w-lg rounded-xl border border-amber-300/30 bg-slate-900 p-6 text-slate-100 shadow-xl">
@@ -1326,9 +1525,22 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
         </div>
       )}
       <div className="pointer-events-none absolute left-3 top-3 max-w-[calc(100%-5.5rem)] rounded-lg border border-cyan-300/20 bg-slate-950/65 px-3 py-2 text-cyan-100 backdrop-blur-sm sm:left-4 sm:top-4">
-        <p className="text-[10px] uppercase tracking-[0.16em]">Live G1 23-DoF simulation</p>
+        <p className="text-[10px] uppercase tracking-[0.16em]">{armEditorMode ? 'Upper body · drag a joint to pose, background to rotate' : 'Live G1 23-DoF simulation'}</p>
       </div>
-      <div
+      {armEditorMode && (
+        <div role="group" aria-label="Arm preview camera controls" className="absolute right-3 top-3 z-20 flex items-center gap-1 rounded-lg border border-white/10 bg-slate-950/75 p-1 shadow-lg backdrop-blur-sm sm:right-4 sm:top-4">
+          <button type="button" aria-label="Zoom out" title="Zoom out" onClick={() => zoomView(1.12)} className="flex h-9 w-9 items-center justify-center rounded-md text-slate-100 hover:bg-cyan-800">
+            <Minus size={16} />
+          </button>
+          <button type="button" aria-label="Zoom in" title="Zoom in" onClick={() => zoomView(0.89)} className="flex h-9 w-9 items-center justify-center rounded-md text-slate-100 hover:bg-cyan-800">
+            <Plus size={16} />
+          </button>
+          <button type="button" aria-label="Reset camera view" title="Reset front view" onClick={resetView} className="flex h-9 w-9 items-center justify-center rounded-md text-slate-100 hover:bg-cyan-800">
+            <RotateCcw size={15} />
+          </button>
+        </div>
+      )}
+      {!armEditorMode && <div
         ref={cameraPadRef}
         role={isCameraPadCollapsed ? undefined : 'group'}
         aria-label={isCameraPadCollapsed ? undefined : '3D camera navigation'}
@@ -1402,8 +1614,8 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
         </div>
           </>
         )}
-      </div>
-      <div
+      </div>}
+      {!armEditorMode && <div
         role="group"
         aria-label="Motion playback controls"
         className={`absolute left-2 right-2 z-30 overflow-y-auto transition-transform sm:left-4 sm:right-4 ${isPlaybackBarOpen ? '' : 'translate-y-[calc(100%-2.5rem)]'}`}
@@ -1437,7 +1649,7 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
             </div>
           )}
         </div>
-      </div>
+      </div>}
     </div>
   );
 }

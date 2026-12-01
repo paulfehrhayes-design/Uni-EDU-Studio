@@ -77,6 +77,17 @@ export class DuetRobotConnection {
     return this.request('/api/duet/stop', { method: 'POST' });
   }
 
+  async transitionFsm(target, expectedFsmId) {
+    return this.request('/api/duet/fsm-transition', {
+      method: 'POST',
+      body: JSON.stringify({
+        target,
+        expected_fsm_id: expectedFsmId,
+        operator_confirmed_stable: true,
+      }),
+    });
+  }
+
   async commissioningStatus() {
     return this.request('/api/duet/commissioning', { cache: 'no-store' });
   }

@@ -186,10 +186,15 @@ cannot be verified, do not guess at a transition based on the missing gateway.
 Only a qualified onsite operator who has verified the robot and controller state
 may use the configured L1+Up/F1 transition into `FixStand`, followed by R2+X to
 enter `Velocity`, when the model-specific procedure requires it. L1+A selects the
-damped `Passive` state; it is not a zero-torque command. The local gateway
-socket starts only in Velocity, so a running service by itself is not evidence that
-the app can reach the gateway. The interface check does not prove DDS connectivity,
-and this software handoff is not physical-safety acceptance.
+damped `Passive` state; it is not a zero-torque command. The rebuilt local gateway
+reports the active FSM and accepts only transitions present in the deployed state
+graph while the app holds its control lease. Teacher controls wait for FixStand's
+three-second posture interpolation before enabling the FixStand-to-Velocity
+transition. Active FixStand/Velocity requests remain behind the separate hardware
+acceptance gate; passive is available as a damped stop state. A running service by
+itself is not evidence that the app can reach the gateway or verify physical
+posture. The interface check does not prove DDS connectivity, and this software
+handoff is not physical-safety acceptance.
 Never enable the unit at boot. Before stopping the unit, use the app's explicit stop
 and have the operator return the controller to Passive; a systemd stop is not an
 emergency stop.

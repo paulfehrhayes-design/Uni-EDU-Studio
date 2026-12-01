@@ -4,7 +4,11 @@ import * as Blockly from 'blockly';
 import { pythonGenerator } from 'blockly/python';
 import recordedMotions from '../../g1-recorded-motions.json' with { type: 'json' };
 import { flattenG1Commands, formatG1Program, G1_COMMANDS, G1_EXECUTABLE_COMMANDS, G1_NOMINAL_STEP_METERS, LEGACY_ARM_ACTIONS_THAT_HOLD, getG1BlocklyCommandBlocks, getG1BlocklyConditionBlocks, parseG1Program } from './g1Commands.js';
-import { compileMotionPrompt } from './textToMotion.js';
+import {
+  compileLegacyApprovedMotionPrompt,
+  compileLegacyVisionMotion,
+  compileMotionPrompt,
+} from './textToMotion.js';
 import { buildG1SimulationFrames } from './g1Edu23Env.js';
 import { getDuetArmCatalog, getDuetArmPoseTarget } from './duetArmCatalog.js';
 import { G1_MESH_ARM_JOINT_NAMES } from './g1MeshRigAxes.js';
@@ -132,6 +136,37 @@ test('G1 command catalog emits matching bounded Blockly commands', () => {
     getG1BlocklyCommandBlocks(G1_COMMANDS).find((block) => block.type === 'g1_command_waveleft').tooltip.endsWith('This action is only available in the simulator.'),
     true,
   );
+});
+
+test('Legacy arm prompts select only one published arm motion and reject unapproved or mixed requests', () => {
+  const sharedMotions = [{
+    id: 'sm_0123456789abcdef0123456789abcdef',
+    name: 'High wave left',
+    controller_version: 'legacy',
+    arm_workspace: { keyframes: [], ending: {} },
+  }];
+  const matched = compileLegacyApprovedMotionPrompt('Please wave left high', sharedMotions);
+  assert.equal(matched.code, `robot.shared_motion("${sharedMotions[0].id}")`);
+  assert.equal(compileLegacyApprovedMotionPrompt('Wave left high', []).code, '');
+  assert.match(
+    compileLegacyApprovedMotionPrompt('Walk forward and wave left high', sharedMotions).unknown[0],
+    /run on their own/,
+  );
+  assert.equal(compileLegacyApprovedMotionPrompt('Walk forward 3 steps'), null);
+});
+
+test('Legacy vision matching emits only an existing approved shared-motion reference', () => {
+  const motion = {
+    id: 'sm_0123456789abcdef0123456789abcdef',
+    name: 'High wave left',
+    controller_version: 'legacy',
+    arm_workspace: { keyframes: [], ending: {} },
+  };
+  const matched = compileLegacyVisionMotion('duet.wave_left("high", 1)', [motion]);
+  assert.equal(matched.code, `robot.shared_motion("${motion.id}")`);
+  assert.equal(matched.observed_action_count, 1);
+  assert.match(compileLegacyVisionMotion('duet.wave_left("high", 1)', []).unknown[0], /No approved Legacy/);
+  assert.equal(compileLegacyVisionMotion('duet.reset_arms()', [motion]).code, '');
 });
 
 test('Legacy shared-motion calls parse as stable references for Blockly and IDE previews', () => {
@@ -764,4 +799,44 @@ test('timed arm pose block uses supported static presets and previews the reques
   ]) {
     assert.throws(() => parseG1Program(code));
   }
+});
+
+test('published Legacy arm shared motions preview the keyframes and retain the final pose', () => {
+  const motion = {
+    id: 'sm_0123456789abcdef0123456789abcdef',
+    name: 'Approved arm motion',
+    controller_version: 'legacy',
+    arm_workspace: {
+      id: 'workspace-1',
+      name: 'Approved arm motion',
+      keyframes: [
+        {
+          target_rad: [0.2, 0.1, 0, 0.5, 0, 0.2, -0.1, 0, 0.5, 0],
+          transition_seconds: 1,
+          hold_seconds: 0.5,
+        },
+        {
+          target_rad: [0.4, 0.1, 0, 0.7, 0, 0.4, -0.1, 0, 0.7, 0],
+          transition_seconds: 1,
+          hold_seconds: 0,
+        },
+      ],
+      ending: { behavior: 'release_in_final' },
+    },
+  };
+  const frames = buildG1SimulationFrames(
+    `robot.shared_motion(${JSON.stringify(motion.id)})`,
+    { sharedMotions: [motion] },
+  );
+  const target = motion.arm_workspace.keyframes[1].target_rad;
+  const targetFrame = frames.find((frame) => (
+    Math.abs(frame.joints.left_shoulder_pitch_joint - target[0] * 180 / Math.PI) < 0.01
+  ));
+  assert.ok(targetFrame);
+  const finalFrame = frames.at(-1);
+  assert.ok(Math.abs(
+    finalFrame.joints.left_shoulder_pitch_joint
+      - target[0] * 180 / Math.PI,
+  ) < 0.01);
+  assert.match(finalFrame.timeline.at(-1).summary, /Previewing the same approved Legacy target sequence/);
 });

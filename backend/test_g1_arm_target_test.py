@@ -26,16 +26,20 @@ class FakeArmController:
         self.release_error = release_error
         self.released = False
         self.targets = []
+        self.transition_durations = []
         self.held_targets = []
+        self.hold_durations = []
 
-    def move_to(self, target, stop_requested):
+    def move_to(self, target, stop_requested, duration_seconds=None):
         self.targets.append(tuple(target))
+        self.transition_durations.append(duration_seconds)
         if self.move_error:
             raise self.move_error
-        return 0.8
+        return duration_seconds or 0.8
 
     def hold(self, target, duration, stop_requested, on_tick=None):
         self.held_targets.append(tuple(target))
+        self.hold_durations.append(duration)
         steps = int(duration / 0.02)
         for _ in range(steps):
             if stop_requested():
@@ -91,11 +95,15 @@ class LegacyArmTargetTestTests(unittest.TestCase):
         *,
         targets=None,
         hold_seconds=1.0,
+        transition_seconds=None,
+        hold_seconds_by_target=None,
+        include_recording=True,
         state_factory=None,
         pose_provider=None,
     ):
         clock = FakeClock()
         samples = {"count": 0}
+        g1_robot._clear_legacy_arm_hold()
 
         def read_state():
             samples["count"] += 1
@@ -111,6 +119,9 @@ class LegacyArmTargetTestTests(unittest.TestCase):
             return g1_robot.test_legacy_arm_targets(
                 [TARGET] if targets is None else targets,
                 hold_seconds=hold_seconds,
+                transition_seconds=transition_seconds,
+                hold_seconds_by_target=hold_seconds_by_target,
+                include_recording=include_recording,
                 confirm_robot_stationary=True,
                 confirm_arm_area_clear=True,
                 pose_provider=pose_provider,
@@ -129,6 +140,9 @@ class LegacyArmTargetTestTests(unittest.TestCase):
         self.assertEqual(len(recording["joint_names"]), 23)
         self.assertEqual(len(recording["frames"][0]["joints"]), 23)
         self.assertEqual(recording["frames"][0]["low_state"]["motor_count"], 35)
+        self.assertGreaterEqual(recording["telemetry_quality"]["distinct_low_state_samples"], 5)
+        self.assertLessEqual(recording["telemetry_quality"]["distinct_low_state_samples"], 10)
+        self.assertGreater(recording["frames"][-1]["time"], recording["frames"][0]["time"])
         saved_recording_request = RobotMotionRecordingSaveRequest(**recording)
         self.assertEqual(saved_recording_request.frames[0].low_state.motor_count, 35)
         self.assertTrue(controller.released)
@@ -150,10 +164,20 @@ class LegacyArmTargetTestTests(unittest.TestCase):
         recording = result["recording"]
         self.assertEqual(recording["capture_type"], "position_calibration")
         self.assertEqual(recording["low_state_metadata"]["source"], "unitree_sdk2py:rt/lowstate")
-        self.assertIsNotNone(recording["frames"][0]["pose"])
+        self.assertEqual(recording["calibration_readings"][0]["readings"]["frame_id"], "odom")
         saved_recording_request = RobotMotionRecordingSaveRequest(**recording)
-        self.assertEqual(saved_recording_request.frames[0].pose.frame_id, "odom")
+        self.assertIsNone(saved_recording_request.frames[0].pose)
         self.assertEqual(controller.held_targets, [tuple(TARGET)])
+
+    def test_workspace_test_returns_compact_evidence_without_a_large_raw_recording(self):
+        result = self._run_with_controller(
+            FakeArmController(),
+            include_recording=False,
+        )
+        self.assertNotIn("recording", result)
+        self.assertGreaterEqual(result["sample_count"], 5)
+        self.assertTrue(result["passed_threshold"])
+        self.assertEqual(result["telemetry_quality"]["failed_low_state_polls"], 0)
 
     def test_test_operation_keeps_sequence_targets_in_one_arm_sdk_session(self):
         controller = FakeArmController()
@@ -165,6 +189,31 @@ class LegacyArmTargetTestTests(unittest.TestCase):
             target_result["sample_count"]
             for target_result in result["target_results"]
         ))
+
+    def test_test_operation_honors_slow_transition_and_per_target_hold_durations(self):
+        controller = FakeArmController()
+        result = self._run_with_controller(
+            controller,
+            targets=[TARGET, TARGET],
+            transition_seconds=[2.5, 3.0],
+            hold_seconds_by_target=[0.0, 0.4],
+        )
+        self.assertEqual(result["movement_duration_seconds"], 5.5)
+        self.assertEqual(len(controller.held_targets), 2)
+
+    def test_test_operation_holds_the_final_pose_then_releases_control(self):
+        controller = FakeArmController()
+        target = [position + 0.05 for position in TARGET]
+        result = self._run_with_controller(
+            controller,
+            targets=[TARGET, target],
+            transition_seconds=[1.0, 1.0],
+            hold_seconds_by_target=[0.0, 2.0],
+        )
+        self.assertEqual(controller.targets, [tuple(TARGET), tuple(target)])
+        self.assertEqual(controller.held_targets[-1], tuple(target))
+        self.assertEqual(result["ending_behavior"], "release_in_final")
+        self.assertTrue(controller.released)
 
     def test_test_operation_fails_the_p95_threshold_when_a_joint_is_out_of_tolerance(self):
         controller = FakeArmController()
@@ -197,6 +246,23 @@ class LegacyArmTargetTestTests(unittest.TestCase):
                 g1_robot.test_legacy_arm_target(TARGET)
         self.assertEqual(raised.exception.status_code, 400)
         self.assertFalse(controller.released)
+
+    def test_approved_workspace_executor_holds_final_pose_then_releases(self):
+        controller = FakeArmController()
+        second_target = [position + 0.05 for position in TARGET]
+        workspace = {
+            "keyframes": [
+                {"target_rad": TARGET, "transition_seconds": 1.0, "hold_seconds": 0.0},
+                {"target_rad": second_target, "transition_seconds": 2.0, "hold_seconds": 3.0},
+            ],
+            "ending": {"behavior": "release_in_final"},
+        }
+        result = g1_robot.execute_approved_arm_workspace(workspace, controller)
+        self.assertEqual(controller.transition_durations, [1.0, 2.0])
+        self.assertEqual(controller.held_targets, [tuple(second_target)])
+        self.assertEqual(controller.hold_durations, [3.0])
+        self.assertEqual(result["movement_duration_seconds"], 3.0)
+        self.assertTrue(controller.released)
 
     def test_test_operation_refuses_to_overlap_an_unreleased_named_arm_action(self):
         with patch.object(g1_robot, "_client", object()), \

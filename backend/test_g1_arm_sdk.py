@@ -1,11 +1,14 @@
 import unittest
 import sys
 import types
+import xml.etree.ElementTree as ET
+from pathlib import Path
 from unittest.mock import patch
 
 try:
     from .g1_arm_sdk import (
         ARM_ENABLE_WEIGHT_INDEX,
+        ARM_JOINT_NAMES,
         ARM_JOINT_LIMITS,
         ARM_MOTOR_INDICES,
         G1ArmSdkController,
@@ -16,6 +19,7 @@ try:
 except ImportError:
     from g1_arm_sdk import (
         ARM_ENABLE_WEIGHT_INDEX,
+        ARM_JOINT_NAMES,
         ARM_JOINT_LIMITS,
         ARM_MOTOR_INDICES,
         G1ArmSdkController,
@@ -94,6 +98,24 @@ class G1ArmSdkTests(unittest.TestCase):
         with self.assertRaisesRegex(G1ArmSdkError, "between"):
             validate_arm_target(target)
 
+    def test_arm_sdk_limits_match_the_bundled_g1_23dof_urdf(self):
+        urdf_path = Path(__file__).resolve().parent.parent / "g1_23dof.urdf.txt"
+        root = ET.parse(urdf_path).getroot()
+        urdf_limits = {
+            joint.attrib["name"]: (
+                float(joint.find("limit").attrib["lower"]),
+                float(joint.find("limit").attrib["upper"]),
+            )
+            for joint in root.findall("joint")
+            if joint.attrib.get("name") in ARM_JOINT_NAMES
+        }
+
+        self.assertEqual(len(urdf_limits), len(ARM_JOINT_NAMES))
+        self.assertEqual(
+            tuple(urdf_limits[name] for name in ARM_JOINT_NAMES),
+            ARM_JOINT_LIMITS,
+        )
+
     def test_publishes_only_arm_motors_and_uses_enable_weight_sentinel(self):
         controller, publisher = self.make_controller()
         target = [0.1, 0.1, 0.1, 0.9, 0.1, 0.1, 0.1, 0.1, 0.9, 0.1]
@@ -133,6 +155,17 @@ class G1ArmSdkTests(unittest.TestCase):
             for message in publisher.messages[-1:]
             for index in (0, 12, 20, 27, 28, 30)
         ))
+
+    def test_move_to_honors_a_slower_requested_duration_and_rejects_an_unsafe_short_one(self):
+        controller, publisher = self.make_controller()
+        target = [0.3, 0.3, 0.3, 1.1, 0.3, 0.3, -0.3, 0.3, 1.1, 0.3]
+        with self.assertRaisesRegex(G1ArmSdkError, "at least"):
+            controller.move_to(target, duration_seconds=0.1)
+        self.assertEqual(publisher.messages, [])
+
+        duration = controller.move_to(target, duration_seconds=2.0)
+        self.assertEqual(duration, 2.0)
+        self.assertEqual(len(publisher.messages), 101)
 
     def test_hold_republishes_target_and_keeps_arm_sdk_enabled(self):
         controller, publisher = self.make_controller()

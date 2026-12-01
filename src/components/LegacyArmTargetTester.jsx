@@ -1,9 +1,12 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import {
-  getDuetArmCatalog,
-  getDuetArmPoseNames,
-  getDuetArmPoseTarget,
-} from '../sim/duetArmCatalog.js';
+  getLegacyArmMotionCandidates,
+} from '../sim/legacyArmLibrary.js';
+import {
+  clampG1ArmJointPosition,
+  G1_ARM_JOINT_LIMITS,
+} from '../sim/g1ArmJointLimits.js';
+import { createArmMotionWorkspace } from '../sim/g1ArmTrajectory.js';
 
 const JOINT_NAMES = [
   'Left shoulder pitch',
@@ -18,26 +21,16 @@ const JOINT_NAMES = [
   'Right wrist roll',
 ];
 
-const catalog = getDuetArmCatalog();
-const candidates = [
-  ...getDuetArmPoseNames().map((name) => ({
-    id: `pose:${name}`,
-    label: `Pose · ${name}`,
-    targets: [getDuetArmPoseTarget(name)],
-  })),
-  ...Object.entries(catalog.gestures).map(([id, gesture]) => ({
-    id: `gesture:${id}`,
-    label: `Gesture · ${gesture.label}`,
-    targets: gesture.poses.map((name) => getDuetArmPoseTarget(name)),
-  })),
-];
+const candidates = getLegacyArmMotionCandidates();
 const candidateById = new Map(candidates.map((candidate) => [candidate.id, candidate]));
 const firstCandidate = candidates[0];
+const MAX_TARGETS = 32;
 
 export default function LegacyArmTargetTester({
-  connection,
   apiFetch,
+  connected = false,
   blocked = false,
+  onOpenPlanner,
 }) {
   const [candidateId, setCandidateId] = useState(firstCandidate.id);
   const [targets, setTargets] = useState(() => firstCandidate.targets.map((target) => [...target]));
@@ -48,11 +41,14 @@ export default function LegacyArmTargetTester({
   const [report, setReport] = useState(null);
   const [saved, setSaved] = useState(false);
 
-  const connected = connection?.status === 'connected';
   const canTest = connected && !blocked && !busy && confirmRobotStationary && confirmArmAreaClear;
-  const candidateLabel = candidateById.get(candidateId)?.label || 'Legacy arm candidate';
-
-  const target = targets[0];
+  const targetsAreValid = targets.every((target) => (
+    target.length === JOINT_NAMES.length && target.every((position, jointIndex) => {
+      const [minimum, maximum] = G1_ARM_JOINT_LIMITS[jointIndex];
+      return Number.isFinite(position) && position >= minimum && position <= maximum;
+    })
+  ));
+  const candidateLabel = candidateById.get(candidateId)?.label || 'Custom arm sequence';
 
   const chooseCandidate = (nextCandidateId) => {
     const candidate = candidateById.get(nextCandidateId);
@@ -63,19 +59,65 @@ export default function LegacyArmTargetTester({
     setMessage('');
   };
 
-  const updateTarget = (index, value) => {
-    setTargets((current) => current.map((positions, targetIndex) => targetIndex !== 0
-      ? positions
-      : positions.map((position, positionIndex) => (
-      positionIndex === index
-        ? (value === '' ? '' : Number(value))
-        : position
-      ))));
+  const updateTarget = (targetIndex, jointIndex, value) => {
+    setTargets((current) => current.map((positions, index) => (
+      index !== targetIndex
+        ? positions
+        : positions.map((position, positionIndex) => (
+          positionIndex === jointIndex
+            ? (value === '' ? '' : Number(value))
+            : position
+        ))
+    )));
+    setCandidateId('custom:sequence');
     setReport(null);
     setSaved(false);
   };
 
+  const addWaypoint = () => {
+    setTargets((current) => (
+      current.length >= MAX_TARGETS
+        ? current
+        : [...current, [...current[current.length - 1]]]
+    ));
+    setCandidateId('custom:sequence');
+    setReport(null);
+    setSaved(false);
+    setMessage('');
+  };
+
+  const removeWaypoint = (targetIndex) => {
+    setTargets((current) => (
+      current.length <= 1
+        ? current
+        : current.filter((_, index) => index !== targetIndex)
+    ));
+    setCandidateId('custom:sequence');
+    setReport(null);
+    setSaved(false);
+    setMessage('');
+  };
+
+  const openCandidateInPlanner = () => {
+    const candidate = candidateById.get(candidateId);
+    const workspace = createArmMotionWorkspace(
+      candidate?.label || 'Custom Legacy arm sequence',
+      {
+        targets,
+        holdSecondsByTarget: candidate?.hold_seconds_by_target,
+        catalogSource: candidate
+          ? { id: candidate.catalog_id, label: candidate.label }
+          : null,
+      },
+    );
+    onOpenPlanner(workspace);
+  };
+
   const runTest = async () => {
+    if (!targetsAreValid) {
+      setMessage('Enter a finite angle for every joint in every waypoint before testing.');
+      return;
+    }
     setBusy(true);
     setMessage('');
     setReport(null);
@@ -86,6 +128,7 @@ export default function LegacyArmTargetTester({
         body: JSON.stringify({
           targets_rad: targets,
           candidate_id: candidateId,
+          catalog_id: candidateById.get(candidateId)?.catalog_id || null,
           hold_seconds: 1.5,
           confirm_robot_stationary: confirmRobotStationary,
           confirm_arm_area_clear: confirmArmAreaClear,
@@ -155,8 +198,17 @@ export default function LegacyArmTargetTester({
       </h3>
       <p className="mt-1 text-xs text-amber-900">
         Teacher-only physical test using <code>rt/arm_sdk</code> (not DUET or <code>rt/lowcmd</code>).
-        Gesture targets run in order under one arm-SDK session. Candidates stay out of IDE and Blocks until separately reviewed and approved.
+        The catalog includes {candidates.length} pose, gesture, sequence, and pose-macro candidates, plus custom motions.
+        A complete motion runs in order under one arm-SDK session. Candidates stay out of IDE and Blocks until tested, physically reviewed, and approved.
       </p>
+      <button
+        type="button"
+        onClick={openCandidateInPlanner}
+        disabled={busy}
+        className="mt-3 rounded-md bg-cyan-800 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
+      >
+        Open selected candidate in visual planner
+      </button>
 
       <label className="mt-3 block text-xs font-medium text-slate-700">
         Candidate pose or gesture
@@ -166,26 +218,82 @@ export default function LegacyArmTargetTester({
           disabled={busy}
           className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-2"
         >
-          {candidates.map((candidate) => (
-            <option key={candidate.id} value={candidate.id}>{candidate.label}</option>
+          {[
+            ['DUET poses', candidates.filter(({ catalog_id: id }) => id.startsWith('duet:pose:'))],
+            ['DUET gestures', candidates.filter(({ catalog_id: id }) => id.startsWith('duet:gesture:'))],
+            ['Authored sequences and macros', candidates.filter(({ catalog_id: id }) => (
+              id.startsWith('duet:sequence:') || id.startsWith('duet:macro:')
+            ))],
+          ].map(([label, entries]) => (
+            <optgroup key={label} label={`${label} (${entries.length})`}>
+              {entries.map((candidate) => (
+                <option key={candidate.catalog_id} value={candidate.catalog_id}>{candidate.label}</option>
+              ))}
+            </optgroup>
           ))}
         </select>
       </label>
 
-      <div className="mt-3 grid gap-2 sm:grid-cols-2">
-        {JOINT_NAMES.map((name, index) => (
-          <label key={name} className="text-xs font-medium text-slate-700">
-            {name} (rad)
-            <input
-              type="number"
-              step="0.01"
-              value={target[index]}
-              onChange={(event) => updateTarget(index, event.target.value)}
-              disabled={busy}
-              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5"
-            />
-          </label>
+      <div className="mt-3 space-y-3">
+        {targets.map((target, targetIndex) => (
+          <div
+            key={targetIndex}
+            role="group"
+            aria-labelledby={`legacy-arm-waypoint-${targetIndex}`}
+            className="rounded-lg border border-amber-200 bg-white/70 p-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h4 id={`legacy-arm-waypoint-${targetIndex}`} className="text-xs font-semibold text-slate-800">
+                Waypoint {targetIndex + 1}
+              </h4>
+              <button
+                type="button"
+                onClick={() => removeWaypoint(targetIndex)}
+                disabled={busy || targets.length <= 1}
+                aria-label={`Remove waypoint ${targetIndex + 1}`}
+                className="rounded border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 disabled:opacity-50"
+              >
+                Remove
+              </button>
+            </div>
+            <div className="mt-2 grid gap-2 sm:grid-cols-2">
+              {JOINT_NAMES.map((name, jointIndex) => (
+                <label key={name} className="text-xs font-medium text-slate-700">
+                  {name} (rad; {G1_ARM_JOINT_LIMITS[jointIndex][0]} to {G1_ARM_JOINT_LIMITS[jointIndex][1]})
+                  <input
+                    type="number"
+                    step="0.01"
+                    min={G1_ARM_JOINT_LIMITS[jointIndex][0]}
+                    max={G1_ARM_JOINT_LIMITS[jointIndex][1]}
+                    value={target[jointIndex]}
+                    onChange={(event) => updateTarget(targetIndex, jointIndex, event.target.value)}
+                    onBlur={(event) => {
+                      const value = event.currentTarget.valueAsNumber;
+                      if (Number.isFinite(value)) {
+                        updateTarget(
+                          targetIndex,
+                          jointIndex,
+                          String(clampG1ArmJointPosition(jointIndex, value)),
+                        );
+                      }
+                    }}
+                    disabled={busy}
+                    aria-label={`${name}, waypoint ${targetIndex + 1} (rad)`}
+                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5"
+                  />
+                </label>
+              ))}
+            </div>
+          </div>
         ))}
+        <button
+          type="button"
+          onClick={addWaypoint}
+          disabled={busy || targets.length >= MAX_TARGETS}
+          className="rounded-md border border-amber-700 px-3 py-2 text-xs font-semibold text-amber-950 disabled:opacity-50"
+        >
+          Add waypoint ({targets.length}/{MAX_TARGETS})
+        </button>
       </div>
 
       <div className="mt-3 grid gap-2 text-xs text-amber-950">
@@ -213,7 +321,7 @@ export default function LegacyArmTargetTester({
         <button
           type="button"
           onClick={runTest}
-          disabled={!canTest}
+          disabled={!canTest || !targetsAreValid}
           className="rounded-md bg-amber-800 px-3 py-2 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"
         >
           {busy ? 'Testing…' : 'Test target on Legacy G1'}
@@ -242,6 +350,14 @@ export default function LegacyArmTargetTester({
 
       {!connected && (
         <p className="mt-2 text-xs text-slate-700">Connect the Legacy G1 SDK before running a physical target test.</p>
+      )}
+      {connected && !blocked && !busy && (!confirmRobotStationary || !confirmArmAreaClear) && (
+        <p className="mt-2 text-xs text-slate-700">
+          Confirm both that the robot is upright and still and that the arm movement area is clear to enable testing.
+        </p>
+      )}
+      {!targetsAreValid && (
+        <p className="mt-2 text-xs text-amber-900">Enter a finite angle for every joint in every waypoint before testing.</p>
       )}
       {blocked && (
         <p className="mt-2 text-xs text-slate-700">Another robot operation is active; testing is disabled.</p>

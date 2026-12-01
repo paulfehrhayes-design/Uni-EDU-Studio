@@ -4,6 +4,7 @@ import asyncio
 import ast
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import math
 import os
@@ -31,11 +32,18 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictFloat, ValidationError
 try:
+    from .g1_arm_sdk import (
+        ARM_JOINT_NAMES,
+        G1ArmSdkError,
+        MAX_JOINT_SPEED_RAD_PER_SECOND,
+        validate_arm_target,
+    )
     from .g1_robot import (
         CommandValidationError,
         clear_robot_stop_request,
         connect_robot,
         execute_robot_program,
+        execute_approved_arm_workspace,
         navigation_set_velocity,
         parse_robot_program,
         probe_locomotion_fsm,
@@ -58,6 +66,7 @@ try:
         disconnect_controller as disconnect_duet_controller,
         execute_program as execute_duet_program,
         navigation_move as duet_navigation_move,
+        request_fsm_transition as request_duet_fsm_transition,
         stop_navigation_motion as stop_duet_navigation_motion,
         _require_hardware_acceptance as _require_duet_hardware_acceptance,
         parse_duet_program,
@@ -95,11 +104,18 @@ try:
     )
     from .map_alignment import MapAlignmentError, align_occupancy_maps, transform_pose_between_maps
 except ImportError:
+    from g1_arm_sdk import (
+        ARM_JOINT_NAMES,
+        G1ArmSdkError,
+        MAX_JOINT_SPEED_RAD_PER_SECOND,
+        validate_arm_target,
+    )
     from g1_robot import (
         CommandValidationError,
         clear_robot_stop_request,
         connect_robot,
         execute_robot_program,
+        execute_approved_arm_workspace,
         navigation_set_velocity,
         parse_robot_program,
         probe_locomotion_fsm,
@@ -122,6 +138,7 @@ except ImportError:
         disconnect_controller as disconnect_duet_controller,
         execute_program as execute_duet_program,
         navigation_move as duet_navigation_move,
+        request_fsm_transition as request_duet_fsm_transition,
         stop_navigation_motion as stop_duet_navigation_motion,
         _require_hardware_acceptance as _require_duet_hardware_acceptance,
         parse_duet_program,
@@ -199,7 +216,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 @app.middleware("http")
 async def prevent_stale_frontend_index(request, call_next):
     response = await call_next(request)
-    if request.url.path in {"/", "/index.html"}:
+    if request.url.path in {"/", "/index.html", "/arm-motion-planner"}:
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
@@ -211,6 +228,12 @@ class CodeRequest(BaseModel):
 
 class DuetProgramRequest(BaseModel):
     code: str
+
+
+class DuetFsmTransitionRequest(BaseModel):
+    target: Literal["passive", "fixstand", "velocity"]
+    expected_fsm_id: int = Field(ge=1, le=4)
+    operator_confirmed_stable: Literal[True]
 
 
 class DuetMotionSaveRequest(BaseModel):
@@ -311,11 +334,29 @@ class CalibrationLoadTestRequest(BaseModel):
 
 class LegacyArmTargetTestRequest(BaseModel):
     target_rad: Optional[List[float]] = Field(default=None, min_length=10, max_length=10)
-    targets_rad: Optional[List[List[float]]] = Field(default=None, min_length=1, max_length=6)
+    targets_rad: Optional[List[List[float]]] = Field(default=None, min_length=1, max_length=128)
     candidate_id: Optional[str] = Field(default=None, max_length=128)
-    hold_seconds: float = Field(default=1.5, ge=1, le=3)
+    catalog_id: Optional[str] = Field(default=None, max_length=128)
+    hold_seconds: float = Field(default=1.5, ge=0, le=3600)
+    transition_seconds: Optional[List[float]] = Field(default=None, min_length=1, max_length=128)
+    hold_seconds_by_target: Optional[List[float]] = Field(default=None, min_length=1, max_length=128)
+    workspace: Optional[dict] = None
     confirm_robot_stationary: bool
     confirm_arm_area_clear: bool
+
+
+class ArmWorkspaceImportRequest(BaseModel):
+    workspaces: List[dict] = Field(min_length=1, max_length=50)
+    export_token: Optional[str] = Field(default=None, max_length=128)
+
+
+class ArmWorkspaceExportRequest(BaseModel):
+    workspace_ids: List[str] = Field(min_length=1, max_length=50)
+
+
+class ArmMotionApprovalRequest(BaseModel):
+    teacher_observation_confirmed: bool
+    observation_notes: str = Field(default="", max_length=1000)
 
 
 class DuetLegacyHandoffRequest(BaseModel):
@@ -424,7 +465,7 @@ class SharedLidarSettingsRequest(BaseModel):
 
 
 class SidebarSettingsRequest(BaseModel):
-    locked_panels: List[Literal["blocks", "ide", "planner", "prompt", "camera"]]
+    locked_panels: List[Literal["blocks", "ide", "planner", "prompt", "camera", "robot-controls"]]
 
 
 class CommandVisibilitySettingsRequest(BaseModel):
@@ -1114,7 +1155,7 @@ def _stop_navigation_motion(operation_id: str, *, terminal: bool = False, reason
             result = _stop_navigation_controller(pin["controller_mode"])
         _set_navigation_motion_state(operation_id, "stopped")
         return {**result, "operation_id": operation_id, "reason": reason, "confirmed": True}
-    except Exception as error:
+    except G1ArmSdkError as error:
         try:
             _set_navigation_motion_state(operation_id, "latched", str(error))
         except Exception:
@@ -1757,6 +1798,40 @@ def init_db():
             low_state_metadata TEXT NOT NULL DEFAULT '{}',
             PRIMARY KEY (username, recording_id),
             UNIQUE (username, name)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS legacy_arm_workspaces (
+            workspace_id TEXT NOT NULL,
+            username TEXT NOT NULL,
+            name TEXT NOT NULL,
+            workspace_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (username, workspace_id),
+            UNIQUE (username, name)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS legacy_arm_test_evidence (
+            evidence_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            username TEXT NOT NULL,
+            evidence_json TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS legacy_arm_workspace_exports (
+            token_hash TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
         """
     )
@@ -2880,7 +2955,7 @@ def expand_duet_motion_calls(code: str, username: str) -> str:
     return expanded_code
 
 
-def list_shared_starter_motions() -> list[dict]:
+def list_shared_starter_motions(*, published_only: bool = False) -> list[dict]:
     conn = get_db_connection()
     rows = conn.execute(
         """
@@ -2890,8 +2965,9 @@ def list_shared_starter_motions() -> list[dict]:
         """
     ).fetchall()
     conn.close()
-    return [
-        {
+    motions = []
+    for row in rows:
+        motion = {
             "id": row["motion_id"],
             "name": row["name"],
             "controller_version": row["controller_version"],
@@ -2900,8 +2976,33 @@ def list_shared_starter_motions() -> list[dict]:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
-        for row in rows
-    ]
+        match = re.fullmatch(r"robot\.arm_motion\((\"[^\r\n]+\")\)", row["code"].strip())
+        if match:
+            try:
+                workspace_id = json.loads(match.group(1))
+                workspace = get_published_arm_workspace(workspace_id)
+            except (json.JSONDecodeError, HTTPException):
+                if published_only:
+                    continue
+                motions.append(motion)
+                continue
+            lifecycle = workspace.get("lifecycle", {})
+            if (
+                row["controller_version"] != "legacy"
+                or lifecycle.get("published_command") != row["motion_id"]
+            ):
+                if published_only:
+                    continue
+            else:
+                motion["arm_workspace"] = {
+                    "id": workspace["id"],
+                    "name": workspace["name"],
+                    "catalog_source": workspace.get("catalog_source"),
+                    "keyframes": workspace["keyframes"],
+                    "ending": workspace["ending"],
+                }
+        motions.append(motion)
+    return motions
 
 
 def expand_shared_motion_calls(code: str, controller_version: str) -> str:
@@ -3237,7 +3338,7 @@ def classroom_codes(user: dict = Depends(auth_required)):
     return {
         "codes": codes,
         "starter_codes": get_starter_motion_codes(),
-        "shared_motions": list_shared_starter_motions(),
+        "shared_motions": list_shared_starter_motions(published_only=True),
     }
 
 
@@ -3836,6 +3937,7 @@ def run_next(request: QueueRunRequest, user: dict = Depends(auth_required)):
                     ensure_sdk_motion_available()
                     result = execute_robot_program(
                         expand_shared_motion_calls(item["code"], "legacy"),
+                        arm_motion_provider=get_published_arm_workspace,
                         safe_mode=teacher_safe_mode_enabled(user["username"]),
                         safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
                     )
@@ -4282,6 +4384,7 @@ def run_code(request: CodeRequest, user: dict = Depends(auth_required)):
         ensure_sdk_motion_available()
         return execute_robot_program(
             expand_shared_motion_calls(request.code, "legacy"),
+            arm_motion_provider=get_published_arm_workspace,
             safe_mode=teacher_safe_mode_enabled(user["username"]),
             safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
         )
@@ -4645,6 +4748,601 @@ def calibration_load_test(
             _MOTION_START_LOCK.release()
 
 
+def _normalize_arm_workspace_ending(workspace: dict) -> None:
+    if not isinstance(workspace, dict):
+        return
+    ending = workspace.get("ending")
+    if not isinstance(ending, dict):
+        return
+    if ending.get("behavior") == "return_to_start" and workspace.get("keyframes"):
+        final_keyframe = workspace["keyframes"][-1]
+        legacy_hold = ending.get("return_seconds")
+        if (
+            isinstance(legacy_hold, (int, float))
+            and not isinstance(legacy_hold, bool)
+            and math.isfinite(float(legacy_hold))
+            and 0 <= float(legacy_hold) <= 3600
+        ):
+            current_hold = final_keyframe.get("hold_seconds")
+            if (
+                isinstance(current_hold, (int, float))
+                and not isinstance(current_hold, bool)
+                and math.isfinite(float(current_hold))
+                and 0 <= float(current_hold) <= 3600
+            ):
+                final_keyframe["hold_seconds"] = max(float(current_hold), float(legacy_hold))
+    workspace["ending"] = {"behavior": "release_in_final"}
+
+
+def _validate_arm_workspace(workspace: dict) -> None:
+    if not isinstance(workspace, dict) or workspace.get("schema_version") != 1:
+        raise HTTPException(status_code=400, detail="Arm workspace version is unsupported.")
+    workspace_id = workspace.get("id")
+    name = workspace.get("name")
+    if not isinstance(workspace_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", workspace_id):
+        raise HTTPException(status_code=400, detail="Arm workspace ID is invalid.")
+    if not isinstance(name, str) or not name.strip() or len(name) > 120:
+        raise HTTPException(status_code=400, detail="Arm workspace name must contain 1 to 120 characters.")
+    catalog_source = workspace.get("catalog_source")
+    if catalog_source is not None and (
+        not isinstance(catalog_source, dict)
+        or not isinstance(catalog_source.get("id"), str)
+        or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", catalog_source["id"])
+        or not isinstance(catalog_source.get("label"), str)
+        or not catalog_source["label"]
+        or len(catalog_source["label"]) > 160
+    ):
+        raise HTTPException(status_code=400, detail="Arm workspace catalog identity is invalid.")
+    keyframes = workspace.get("keyframes")
+    if not isinstance(keyframes, list) or not 1 <= len(keyframes) <= 128:
+        raise HTTPException(status_code=400, detail="Arm workspace must contain between one and 128 keyframes.")
+    starting_pose = (0.35, 0.18, 0.0, 0.87, 0.0, 0.35, -0.18, 0.0, 0.87, 0.0)
+    previous_target = starting_pose
+    seen_ids = set()
+    for index, keyframe in enumerate(keyframes):
+        if not isinstance(keyframe, dict):
+            raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1} is invalid.")
+        frame_id = keyframe.get("id")
+        if not isinstance(frame_id, str) or not frame_id or frame_id in seen_ids:
+            raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1} ID is invalid or duplicated.")
+        seen_ids.add(frame_id)
+        try:
+            target = validate_arm_target(keyframe.get("target_rad"))
+        except Exception as error:
+            raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1}: {error}") from error
+        transition = keyframe.get("transition_seconds")
+        hold = keyframe.get("hold_seconds")
+        if (
+            isinstance(transition, bool) or not isinstance(transition, (int, float))
+            or not math.isfinite(float(transition)) or not 0 <= float(transition) <= 3600
+        ):
+            raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1} transition duration is invalid.")
+        if (
+            isinstance(hold, bool) or not isinstance(hold, (int, float))
+            or not math.isfinite(float(hold)) or not 0 <= float(hold) <= 3600
+        ):
+            raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1} hold duration is invalid.")
+        minimum = max(
+            abs(target[joint_index] - previous_target[joint_index])
+            for joint_index in range(len(ARM_JOINT_NAMES))
+        ) / MAX_JOINT_SPEED_RAD_PER_SECOND
+        if float(transition) + 1e-9 < minimum:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Arm keyframe {index + 1} transition is too short; minimum is {minimum:.2f} seconds.",
+            )
+        previous_target = target
+    if workspace.get("preview_sample_hz") not in (5, 10, 15, 20, 30, 60):
+        raise HTTPException(status_code=400, detail="Arm preview sample density is unsupported.")
+    ending = workspace.get("ending")
+    if not isinstance(ending, dict) or ending.get("behavior") != "release_in_final":
+        raise HTTPException(status_code=400, detail="Arm workspace ending behavior is invalid.")
+    lifecycle = workspace.get("lifecycle")
+    if not isinstance(lifecycle, dict) or lifecycle.get("test_status") not in ("untested", "passed", "failed"):
+        raise HTTPException(status_code=400, detail="Arm workspace test lifecycle is invalid.")
+    if not isinstance(lifecycle.get("approved"), bool):
+        raise HTTPException(status_code=400, detail="Arm workspace approval status is invalid.")
+    evidence = lifecycle.get("test_evidence")
+    if lifecycle["test_status"] in ("passed", "failed") and not isinstance(evidence, dict):
+        raise HTTPException(status_code=400, detail="Arm workspace test evidence is missing.")
+    if lifecycle["test_status"] == "passed" and evidence.get("passed_threshold") is not True:
+        raise HTTPException(status_code=400, detail="Passing arm test evidence must meet the measured threshold.")
+    if lifecycle["test_status"] == "failed" and evidence.get("passed_threshold") is not False:
+        raise HTTPException(status_code=400, detail="Failed arm test evidence must record a threshold failure.")
+    if lifecycle["approved"] and lifecycle["test_status"] != "passed":
+        raise HTTPException(status_code=400, detail="Arm workspace approval requires a passed physical test.")
+    if lifecycle["approved"] and (
+        not isinstance(lifecycle.get("teacher_review"), dict)
+        or lifecycle["teacher_review"].get("observed") is not True
+        or not isinstance(lifecycle["teacher_review"].get("reviewed_at"), str)
+        or not lifecycle["teacher_review"]["reviewed_at"]
+    ):
+        raise HTTPException(status_code=400, detail="Arm workspace approval requires a recorded teacher observation.")
+    published_command = lifecycle.get("published_command")
+    if published_command is not None and (
+        not isinstance(published_command, str)
+        or not re.fullmatch(r"sm_[a-f0-9]{32}", published_command)
+    ):
+        raise HTTPException(status_code=400, detail="Published arm motion ID is invalid.")
+    try:
+        encoded = json.dumps(workspace, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail="Arm workspace must contain valid JSON values.") from error
+    if len(encoded.encode("utf-8")) > 2_000_000:
+        raise HTTPException(status_code=413, detail="Arm workspace exceeds the 2 MB storage limit.")
+
+
+def _store_arm_workspace(
+    workspace: dict,
+    username: str,
+    *,
+    allow_stage_restore: bool = False,
+    test_result: bool = False,
+) -> dict:
+    _normalize_arm_workspace_ending(workspace)
+    _validate_arm_workspace(workspace)
+    conn = get_db_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conflicting_id = conn.execute(
+            """
+            SELECT 1 FROM legacy_arm_workspaces
+            WHERE workspace_id = ? AND username != ?
+            """,
+            (workspace["id"], username),
+        ).fetchone()
+        if conflicting_id is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Arm workspace IDs must be unique across teachers because published motions use the ID.",
+            )
+        row = conn.execute(
+            "SELECT workspace_json FROM legacy_arm_workspaces WHERE username = ? AND workspace_id = ?",
+            (username, workspace["id"]),
+        ).fetchone()
+        stored = json.loads(row["workspace_json"]) if row else None
+        stage = workspace.get("lifecycle") if isinstance(workspace.get("lifecycle"), dict) else {}
+        if allow_stage_restore:
+            if stage.get("test_status") not in ("untested", "passed", "failed"):
+                raise HTTPException(status_code=400, detail="Imported arm test status is invalid.")
+            if stage.get("test_status") == "passed" and (
+                not isinstance(stage.get("test_evidence"), dict)
+                or stage["test_evidence"].get("passed_threshold") is not True
+            ):
+                raise HTTPException(status_code=400, detail="Imported passing status requires passing test evidence.")
+            if stage.get("approved") and stage.get("test_status") != "passed":
+                raise HTTPException(status_code=400, detail="Imported approval requires a passed physical test.")
+        elif test_result:
+            workspace["lifecycle"] = {
+                "test_status": stage.get("test_status", "failed"),
+                "test_evidence": stage.get("test_evidence"),
+                "approved": False,
+                "published_command": None,
+            }
+        elif stored is not None and (
+            stored.get("keyframes") == workspace.get("keyframes")
+            and stored.get("ending") == workspace.get("ending")
+            and stored.get("catalog_source") == workspace.get("catalog_source")
+        ):
+            workspace["lifecycle"] = stored.get("lifecycle", {
+                "test_status": "untested", "test_evidence": None, "approved": False, "published_command": None,
+            })
+        else:
+            workspace["lifecycle"] = {
+                "test_status": "untested",
+                "test_evidence": None,
+                "approved": False,
+                "published_command": None,
+            }
+        trajectory_unchanged = stored is not None and (
+            stored.get("keyframes") == workspace.get("keyframes")
+            and stored.get("ending") == workspace.get("ending")
+            and stored.get("catalog_source") == workspace.get("catalog_source")
+        )
+        old_published_id = (stored or {}).get("lifecycle", {}).get("published_command")
+        if old_published_id and (not trajectory_unchanged or test_result):
+            has_starter_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'starter_motions'"
+            ).fetchone()
+            if has_starter_table:
+                conn.execute(
+                    "DELETE FROM starter_motions WHERE motion_id = ? AND controller_version = 'legacy'",
+                    (old_published_id,),
+                )
+        payload = json.dumps(workspace, allow_nan=False, separators=(",", ":"))
+        conn.execute(
+            """
+            INSERT INTO legacy_arm_workspaces (workspace_id, username, name, workspace_json, updated_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(username, workspace_id) DO UPDATE SET
+                name = excluded.name,
+                workspace_json = excluded.workspace_json,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (workspace["id"], username, workspace["name"].strip(), payload),
+        )
+        conn.commit()
+        return workspace
+    except sqlite3.IntegrityError as error:
+        raise HTTPException(status_code=409, detail="An arm workspace with that name already exists.") from error
+    finally:
+        conn.close()
+
+
+@app.get("/api/robot/arm-workspaces")
+def list_legacy_arm_workspaces(user: dict = Depends(auth_required)):
+    _require_teacher(user)
+    conn = get_db_connection()
+    try:
+        rows = conn.execute(
+            "SELECT workspace_json FROM legacy_arm_workspaces WHERE username = ? ORDER BY name COLLATE NOCASE",
+            (user["username"],),
+        ).fetchall()
+        return {"workspaces": [json.loads(row["workspace_json"]) for row in rows]}
+    finally:
+        conn.close()
+
+
+@app.put("/api/robot/arm-workspaces/{workspace_id}")
+def save_legacy_arm_workspace(workspace_id: str, workspace: dict, user: dict = Depends(auth_required)):
+    _require_teacher(user)
+    if workspace.get("id") != workspace_id:
+        raise HTTPException(status_code=400, detail="Arm workspace path and payload IDs do not match.")
+    return _store_arm_workspace(workspace, user["username"])
+
+
+def _arm_workspace_export_hash(workspaces: list[dict]) -> str:
+    payload = json.dumps(workspaces, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+@app.post("/api/robot/arm-workspaces/export")
+def export_legacy_arm_workspaces(
+    request: ArmWorkspaceExportRequest,
+    user: dict = Depends(auth_required),
+):
+    _require_teacher(user)
+    if len(set(request.workspace_ids)) != len(request.workspace_ids):
+        raise HTTPException(status_code=400, detail="Arm workspace export IDs must be unique.")
+    conn = get_db_connection()
+    try:
+        workspaces = []
+        for workspace_id in request.workspace_ids:
+            row = conn.execute(
+                "SELECT workspace_json FROM legacy_arm_workspaces WHERE username = ? AND workspace_id = ?",
+                (user["username"], workspace_id),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"Arm workspace {workspace_id!r} was not found.")
+            workspaces.append(json.loads(row["workspace_json"]))
+        export_token = secrets.token_urlsafe(32)
+        conn.execute(
+            """
+            INSERT INTO legacy_arm_workspace_exports (token_hash, username, payload_hash)
+            VALUES (?, ?, ?)
+            """,
+            (
+                hashlib.sha256(export_token.encode("utf-8")).hexdigest(),
+                user["username"],
+                _arm_workspace_export_hash(workspaces),
+            ),
+        )
+        conn.commit()
+        return {"export_token": export_token, "workspaces": workspaces}
+    finally:
+        conn.close()
+
+
+@app.post("/api/robot/arm-workspaces/import")
+def import_legacy_arm_workspaces(
+    request: ArmWorkspaceImportRequest,
+    user: dict = Depends(auth_required),
+):
+    _require_teacher(user)
+    trusted_export = False
+    if request.export_token:
+        token_hash = hashlib.sha256(request.export_token.encode("utf-8")).hexdigest()
+        conn = get_db_connection()
+        try:
+            export = conn.execute(
+                """
+                SELECT payload_hash FROM legacy_arm_workspace_exports
+                WHERE token_hash = ? AND username = ?
+                """,
+                (token_hash, user["username"]),
+            ).fetchone()
+        finally:
+            conn.close()
+        if export is None or export["payload_hash"] != _arm_workspace_export_hash(request.workspaces):
+            raise HTTPException(status_code=409, detail="Arm workspace export signature is invalid or belongs to another teacher.")
+        trusted_export = True
+
+    imported = []
+    motions = []
+    for imported_workspace in request.workspaces:
+        workspace = dict(imported_workspace)
+        lifecycle = workspace.get("lifecycle", {})
+        if not trusted_export and (
+            not isinstance(lifecycle, dict)
+            or lifecycle.get("test_status") != "untested"
+            or lifecycle.get("approved") is not False
+            or lifecycle.get("published_command") is not None
+        ):
+            workspace["unverified_import"] = {
+                "prior_lifecycle": lifecycle if isinstance(lifecycle, dict) else None,
+                "warning": "Imported test and approval state was not server-authenticated; retest before approval.",
+            }
+            workspace["lifecycle"] = {
+                "test_status": "untested",
+                "test_evidence": None,
+                "approved": False,
+                "published_command": None,
+            }
+            lifecycle = workspace["lifecycle"]
+        lifecycle = workspace.get("lifecycle", {})
+        published_id = lifecycle.get("published_command") if isinstance(lifecycle, dict) else None
+        if published_id:
+            conn = get_db_connection()
+            published = conn.execute(
+                "SELECT code, controller_version FROM starter_motions WHERE motion_id = ?",
+                (published_id,),
+            ).fetchone()
+            conn.close()
+            expected_code = f"robot.arm_motion({json.dumps(workspace.get('id'))})"
+            if published and (
+                published["controller_version"] != "legacy"
+                or published["code"].strip() != expected_code
+            ):
+                raise HTTPException(status_code=409, detail="Imported publication ID belongs to another motion.")
+            if not published:
+                motion = create_shared_starter_motion(
+                    f"{str(workspace.get('name', 'Arm motion'))[:65]} (Arm)",
+                    expected_code,
+                    "legacy",
+                    user["username"],
+                )
+                workspace["lifecycle"]["published_command"] = motion["id"]
+                motions.append(motion)
+            else:
+                motions.extend(
+                    motion for motion in list_shared_starter_motions(published_only=True)
+                    if motion["id"] == published_id
+                )
+        imported.append(_store_arm_workspace(
+            workspace,
+            user["username"],
+            allow_stage_restore=trusted_export,
+        ))
+    return {"workspaces": imported, "motions": motions}
+
+
+@app.post("/api/robot/arm-workspaces/{workspace_id}/approve")
+def approve_legacy_arm_workspace(
+    workspace_id: str,
+    request: ArmMotionApprovalRequest,
+    user: dict = Depends(auth_required),
+):
+    _require_teacher(user)
+    if request.teacher_observation_confirmed is not True:
+        raise HTTPException(status_code=400, detail="A teacher must confirm direct observation of the complete physical motion.")
+    conn = get_db_connection()
+    try:
+        row = conn.execute(
+            "SELECT workspace_json FROM legacy_arm_workspaces WHERE username = ? AND workspace_id = ?",
+            (user["username"], workspace_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Arm workspace was not found.")
+        workspace = json.loads(row["workspace_json"])
+        lifecycle = workspace.get("lifecycle", {})
+        if (
+            lifecycle.get("test_status") != "passed"
+            or not isinstance(lifecycle.get("test_evidence"), dict)
+            or lifecycle["test_evidence"].get("passed_threshold") is not True
+        ):
+            raise HTTPException(status_code=409, detail="A successful physical test is required before teacher approval.")
+        evidence_id = lifecycle["test_evidence"].get("evidence_id")
+        evidence = conn.execute(
+            """
+            SELECT 1 FROM legacy_arm_test_evidence
+            WHERE evidence_id = ? AND workspace_id = ? AND username = ?
+            """,
+            (evidence_id, workspace_id, user["username"]),
+        ).fetchone()
+        if evidence is None:
+            raise HTTPException(status_code=409, detail="Stored raw test evidence is required before teacher approval.")
+        workspace["lifecycle"]["approved"] = True
+        workspace["lifecycle"]["teacher_review"] = {
+            "observed": True,
+            "reviewed_at": datetime.now(timezone.utc).isoformat(),
+            "reviewed_by": user["username"],
+            "notes": request.observation_notes.strip(),
+        }
+    finally:
+        conn.close()
+    saved = _store_arm_workspace(workspace, user["username"], allow_stage_restore=True)
+    if isinstance(evidence_id, str):
+        conn = get_db_connection()
+        try:
+            row = conn.execute(
+                """
+                SELECT evidence_json FROM legacy_arm_test_evidence
+                WHERE evidence_id = ? AND workspace_id = ? AND username = ?
+                """,
+                (evidence_id, workspace_id, user["username"]),
+            ).fetchone()
+            if row is not None:
+                evidence = json.loads(row["evidence_json"])
+                evidence["teacher_review"] = saved["lifecycle"]["teacher_review"]
+                conn.execute(
+                    "UPDATE legacy_arm_test_evidence SET evidence_json = ? WHERE evidence_id = ?",
+                    (json.dumps(evidence, allow_nan=False, separators=(",", ":")), evidence_id),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+    return saved
+
+
+@app.get("/api/robot/arm-workspaces/{workspace_id}/evidence")
+def get_legacy_arm_workspace_evidence(
+    workspace_id: str,
+    user: dict = Depends(auth_required),
+):
+    _require_teacher(user)
+    conn = get_db_connection()
+    try:
+        workspace_row = conn.execute(
+            """
+            SELECT workspace_json FROM legacy_arm_workspaces
+            WHERE workspace_id = ? AND username = ?
+            """,
+            (workspace_id, user["username"]),
+        ).fetchone()
+        if workspace_row is None:
+            raise HTTPException(status_code=404, detail="Arm workspace was not found.")
+        lifecycle = json.loads(workspace_row["workspace_json"]).get("lifecycle", {})
+        evidence_id = (
+            lifecycle.get("test_evidence", {}).get("evidence_id")
+            if isinstance(lifecycle.get("test_evidence"), dict)
+            else None
+        )
+        if not isinstance(evidence_id, str):
+            raise HTTPException(status_code=404, detail="No current physical test evidence is available for this arm workspace.")
+        row = conn.execute(
+            """
+            SELECT evidence_json FROM legacy_arm_test_evidence
+            WHERE evidence_id = ? AND workspace_id = ? AND username = ?
+            """,
+            (evidence_id, workspace_id, user["username"]),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise HTTPException(status_code=404, detail="No physical test evidence is available for this arm workspace.")
+    return json.loads(row["evidence_json"])
+
+
+def get_published_arm_workspace(workspace_id: str) -> dict:
+    conn = get_db_connection()
+    try:
+        rows = conn.execute(
+            "SELECT username, workspace_json FROM legacy_arm_workspaces WHERE workspace_id = ?",
+            (workspace_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        raise HTTPException(status_code=409, detail="The published arm motion workspace no longer exists.")
+    if len(rows) != 1:
+        raise HTTPException(status_code=409, detail="The published arm motion workspace ID is ambiguous.")
+    workspace_row = rows[0]
+    workspace = json.loads(workspace_row["workspace_json"])
+    lifecycle = workspace.get("lifecycle", {})
+    if (
+        lifecycle.get("approved") is not True
+        or not lifecycle.get("published_command")
+        or lifecycle.get("test_status") != "passed"
+        or lifecycle.get("test_evidence", {}).get("passed_threshold") is not True
+        or not isinstance(lifecycle.get("test_evidence", {}).get("evidence_id"), str)
+    ):
+        raise HTTPException(status_code=409, detail="This arm motion is not currently approved and published.")
+    conn = get_db_connection()
+    try:
+        evidence = conn.execute(
+            """
+            SELECT 1 FROM legacy_arm_test_evidence
+            WHERE evidence_id = ? AND workspace_id = ? AND username = ?
+            """,
+            (
+                lifecycle["test_evidence"]["evidence_id"],
+                workspace_id,
+                workspace_row["username"],
+            ),
+        ).fetchone()
+    finally:
+        conn.close()
+    if evidence is None:
+        raise HTTPException(status_code=409, detail="The physical test evidence for this arm motion is unavailable.")
+    _validate_arm_workspace(workspace)
+    return workspace
+
+
+@app.post("/api/robot/arm-workspaces/{workspace_id}/publish")
+def publish_legacy_arm_workspace(workspace_id: str, user: dict = Depends(auth_required)):
+    _require_teacher(user)
+    conn = get_db_connection()
+    try:
+        row = conn.execute(
+            "SELECT workspace_json FROM legacy_arm_workspaces WHERE username = ? AND workspace_id = ?",
+            (user["username"], workspace_id),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Arm workspace was not found.")
+    workspace = json.loads(row["workspace_json"])
+    lifecycle = workspace.get("lifecycle", {})
+    if (
+        lifecycle.get("approved") is not True
+        or lifecycle.get("test_status") != "passed"
+        or lifecycle.get("test_evidence", {}).get("passed_threshold") is not True
+    ):
+        raise HTTPException(status_code=409, detail="A successful physical test and teacher approval are required before publishing.")
+    code = f"robot.arm_motion({json.dumps(workspace_id)})"
+    existing_id = lifecycle.get("published_command")
+    if existing_id:
+        existing_motion = next(
+            (
+                motion for motion in list_shared_starter_motions(published_only=True)
+                if motion["id"] == existing_id
+            ),
+            None,
+        )
+        if existing_motion and existing_motion["controller_version"] == "legacy" and existing_motion["code"].strip() == code:
+            return {"workspace": workspace, "motion": existing_motion}
+        conn = get_db_connection()
+        try:
+            conn.execute(
+                "DELETE FROM starter_motions WHERE motion_id = ? AND controller_version = 'legacy'",
+                (existing_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        workspace["lifecycle"]["published_command"] = None
+    motion = None
+    for suffix in range(1, 1000):
+        label = f"{workspace['name'][:65]} (Arm {suffix})"
+        try:
+            motion = create_shared_starter_motion(label, code, "legacy", user["username"])
+            break
+        except HTTPException as error:
+            if error.status_code != 409:
+                raise
+    if motion is None:
+        raise HTTPException(status_code=409, detail="Could not create a unique published arm motion.")
+    workspace["lifecycle"]["published_command"] = motion["id"]
+    try:
+        saved = _store_arm_workspace(workspace, user["username"], allow_stage_restore=True)
+    except Exception:
+        conn = get_db_connection()
+        try:
+            conn.execute("DELETE FROM starter_motions WHERE motion_id = ?", (motion["id"],))
+            conn.commit()
+        finally:
+            conn.close()
+        raise
+    published_motion = next(
+        (
+            item for item in list_shared_starter_motions(published_only=True)
+            if item["id"] == motion["id"]
+        ),
+        motion,
+    )
+    return {"workspace": saved, "motion": published_motion}
+
+
 @app.post("/api/robot/arm-target-test")
 def run_legacy_arm_target_test(
     request: LegacyArmTargetTestRequest,
@@ -4656,8 +5354,33 @@ def run_legacy_arm_target_test(
         if (request.target_rad is None) == (request.targets_rad is None):
             raise HTTPException(status_code=400, detail="Provide either target_rad or targets_rad, but not both.")
         targets = request.targets_rad if request.targets_rad is not None else [request.target_rad]
+        if request.transition_seconds is not None and len(request.transition_seconds) != len(targets):
+            raise HTTPException(status_code=400, detail="Provide one transition duration for each arm target.")
+        if request.hold_seconds_by_target is not None and len(request.hold_seconds_by_target) != len(targets):
+            raise HTTPException(status_code=400, detail="Provide one hold duration for each arm target.")
+        if request.workspace is not None:
+            _normalize_arm_workspace_ending(request.workspace)
+            _validate_arm_workspace(request.workspace)
+            trajectory = request.workspace
+            expected_catalog_id = (
+                trajectory.get("catalog_source", {}).get("id")
+                if isinstance(trajectory.get("catalog_source"), dict)
+                else None
+            )
+            expected_targets = [frame["target_rad"] for frame in trajectory["keyframes"]]
+            expected_transitions = [frame["transition_seconds"] for frame in trajectory["keyframes"]]
+            expected_holds = [frame["hold_seconds"] for frame in trajectory["keyframes"]]
+            if (
+                trajectory["id"] != request.candidate_id
+                or request.catalog_id != expected_catalog_id
+                or targets != expected_targets
+                or request.transition_seconds != expected_transitions
+                or request.hold_seconds_by_target != expected_holds
+                or trajectory["ending"]["behavior"] != "release_in_final"
+            ):
+                raise HTTPException(status_code=400, detail="The submitted arm test does not match the saved trajectory.")
 
-        def capture_arm_test_pose():
+        def capture_arm_test_readings():
             pose_status = get_robot_pose(Response(), user)
             if not pose_status["ready"] or not pose_status.get("preferred_frame"):
                 raise HTTPException(
@@ -4676,21 +5399,116 @@ def run_legacy_arm_target_test(
                     status_code=503,
                     detail="The preferred ROS pose is unavailable during arm calibration capture.",
                 )
+            low_state = robot_low_state()
+            if low_state.get("status") != "available":
+                raise HTTPException(
+                    status_code=503,
+                    detail="Fresh G1 LowState telemetry is required for arm calibration evidence.",
+                )
+            joint_names = [entry["joint_name"] for entry in low_state["motor_joint_mapping"]]
+            joint_state = {
+                "joint_names": joint_names,
+                "positions_rad": [
+                    float(low_state["motor_state"][entry["motor_index"]]["q"])
+                    for entry in low_state["motor_joint_mapping"]
+                ],
+                "received_at": low_state["received_at"],
+                "age_ms": low_state["age_ms"],
+            }
             return {
-                key: pose[key]
-                for key in ("frame_id", "base_frame", "x", "y", "z", "yaw_rad", "timestamp", "age_ms", "source")
+                "pose": {
+                    key: pose[key]
+                    for key in ("frame_id", "base_frame", "x", "y", "z", "yaw_rad", "timestamp", "age_ms", "source")
+                },
+                "joint_state": joint_state,
+                "low_state": low_state,
             }
 
-        capture_arm_test_pose()
         try:
-            return test_legacy_arm_targets(
+            initial_calibration_readings = capture_arm_test_readings()
+            result = test_legacy_arm_targets(
                 targets,
                 candidate_id=request.candidate_id,
+                catalog_id=request.catalog_id,
                 hold_seconds=request.hold_seconds,
+                transition_seconds=request.transition_seconds,
+                hold_seconds_by_target=request.hold_seconds_by_target,
+                include_recording=True,
                 confirm_robot_stationary=request.confirm_robot_stationary,
                 confirm_arm_area_clear=request.confirm_arm_area_clear,
-                pose_provider=capture_arm_test_pose,
+                pose_provider=capture_arm_test_readings,
             )
+            if request.workspace is not None:
+                recording = result.pop("recording")
+                evidence_id = f"armtest_{uuid.uuid4().hex}"
+                evidence = {
+                    "schema_version": 1,
+                    "evidence_id": evidence_id,
+                    "workspace_id": request.workspace["id"],
+                    "catalog_identity": request.workspace.get("catalog_source"),
+                    "candidate_id": result.get("candidate_id"),
+                    "catalog_id": result.get("catalog_id"),
+                    "tested_at": result.get("tested_at"),
+                    "requested_targets_rad": result.get("requested_targets_rad"),
+                    "requested_transition_seconds": result.get("requested_transition_seconds"),
+                    "requested_hold_seconds_by_target": result.get("requested_hold_seconds_by_target"),
+                    "ending_behavior": result.get("ending_behavior"),
+                    "threshold_rad": result.get("threshold_rad"),
+                    "passed_threshold": result.get("passed_threshold") is True,
+                    "sample_count": result.get("sample_count"),
+                    "p95_error_rad_by_joint": result.get("p95_error_rad_by_joint"),
+                    "target_results": result.get("target_results"),
+                    "telemetry_quality": result.get("telemetry_quality"),
+                    "initial_calibration_readings": initial_calibration_readings,
+                    "recording": recording,
+                    "teacher_review": None,
+                }
+                evidence_json = json.dumps(
+                    evidence,
+                    allow_nan=False,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                if len(evidence_json.encode("utf-8")) > 8_000_000:
+                    raise HTTPException(status_code=413, detail="Arm test evidence exceeds the 8 MB storage limit.")
+                conn = get_db_connection()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO legacy_arm_test_evidence
+                            (evidence_id, workspace_id, username, evidence_json)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (evidence_id, request.workspace["id"], user["username"], evidence_json),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                report = {
+                    "evidence_id": evidence_id,
+                    "candidate_id": result.get("candidate_id"),
+                    "catalog_id": result.get("catalog_id"),
+                    "passed_threshold": result.get("passed_threshold") is True,
+                    "tested_at": result.get("tested_at"),
+                    "sample_count": result.get("sample_count"),
+                    "p95_error_rad_by_joint": result.get("p95_error_rad_by_joint"),
+                    "threshold_rad": result.get("threshold_rad"),
+                    "target_results": result.get("target_results"),
+                    "telemetry_quality": result.get("telemetry_quality"),
+                }
+                request.workspace["lifecycle"] = {
+                    "test_status": "passed" if report["passed_threshold"] else "failed",
+                    "test_evidence": report,
+                    "approved": False,
+                    "published_command": None,
+                }
+                result["workspace"] = _store_arm_workspace(
+                    request.workspace,
+                    user["username"],
+                    test_result=True,
+                )
+                result["evidence_id"] = evidence_id
+            return result
         finally:
             stop_low_state_subscriber()
 
@@ -5208,6 +6026,43 @@ def run_duet_code(request: DuetProgramRequest, user: dict = Depends(auth_require
         raise HTTPException(status_code=400, detail=str(error)) from error
     except DuetControllerError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+    finally:
+        _MOTION_START_LOCK.release()
+
+
+@app.post("/api/duet/fsm-transition")
+def run_duet_fsm_transition(
+    request: DuetFsmTransitionRequest,
+    user: dict = Depends(auth_required),
+):
+    if user["role"] != "teacher":
+        raise HTTPException(status_code=403, detail="Teacher role required")
+    if not _MOTION_START_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another robot operation is active.")
+    try:
+        if active_navigation_operation():
+            raise HTTPException(status_code=409, detail="Stop ROS navigation before changing the DUET FSM.")
+        scan = active_lidar_scan()
+        if scan:
+            raise HTTPException(
+                status_code=409,
+                detail=f"LiDAR scan {scan['job_id']} is capturing the room; stop it before changing the DUET FSM.",
+            )
+        if robot_status().get("running"):
+            raise HTTPException(status_code=409, detail="Stop the active SDK program before changing the DUET FSM.")
+        status = duet_controller_status()
+        if status.get("programActive") is True:
+            raise HTTPException(status_code=409, detail="Stop the active DUET program before changing its FSM.")
+        if status.get("currentFsmId") != request.expected_fsm_id:
+            raise HTTPException(status_code=409, detail="The DUET FSM changed; refresh its status before trying again.")
+        try:
+            return request_duet_fsm_transition(
+                request.target,
+                request.expected_fsm_id,
+                request.operator_confirmed_stable,
+            )
+        except DuetControllerError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
     finally:
         _MOTION_START_LOCK.release()
 
@@ -6753,6 +7608,11 @@ def find_available_port(start_port: int = 5179, max_tries: int = 20) -> int:
 
 # 托管前端静态文件 (构建后的 React 产物放在 backend/static 目录下)
 # 使用绝对路径，避免从项目根目录或其他目录启动时出现空白页
+@app.get("/arm-motion-planner", include_in_schema=False)
+def arm_motion_planner_page():
+    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+
+
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
 
 if __name__ == "__main__":

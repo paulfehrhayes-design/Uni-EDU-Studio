@@ -30,6 +30,95 @@ function addStep(steps, label, code, detail) {
   steps.push({ label, code, detail });
 }
 
+const LEGACY_ARM_INTENT = /\b(?:arm|arms|wave|gesture|pose|clap|raise|lift|reach|hug|kiss|hand|elbow|shoulder)\b|挥手|手臂|姿势|举起/;
+const LEGACY_LOCOMOTION_INTENT = /\b(?:walk|walking|step|steps|turn|rotate|sidestep|forward|backward|run|move)\b|行走|前进|后退|转弯/;
+const MATCH_STOP_WORDS = new Set([
+  'the', 'a', 'an', 'my', 'our', 'their', 'please', 'robot', 'motion', 'routine',
+  'move', 'make', 'do', 'to', 'for', 'with', 'and', 'then', 'arms', 'arm',
+  'pose', 'gesture', 'sequence', 'catalog', 'duet',
+]);
+
+function motionTokens(text) {
+  return new Set(
+    text.toLowerCase().match(/[a-z0-9]+|[\u4e00-\u9fff]+/g)?.filter(
+      (token) => !MATCH_STOP_WORDS.has(token) && token.length > 1,
+    ) || [],
+  );
+}
+
+export function compileLegacyApprovedMotionPrompt(prompt = '', sharedMotions = []) {
+  const normalized = String(prompt).toLowerCase();
+  if (!LEGACY_ARM_INTENT.test(normalized)) return null;
+  if (LEGACY_LOCOMOTION_INTENT.test(normalized)) {
+    return {
+      code: '',
+      steps: [],
+      unknown: ['Approved Legacy arm motions run on their own. Separate arm-pose requests from walking or turning instructions.'],
+      summary: 'A mixed arm and locomotion routine cannot be generated from the approved Legacy arm library.',
+    };
+  }
+  const queryTokens = motionTokens(normalized);
+  const candidates = sharedMotions
+    .filter((motion) => motion.controller_version === 'legacy' && motion.arm_workspace)
+    .map((motion) => {
+      const source = motion.arm_workspace.catalog_source;
+      const label = `${motion.name} ${source?.label || ''}`;
+      const candidateTokens = motionTokens(label);
+      const matchedTokens = [...queryTokens].filter((token) => candidateTokens.has(token));
+      return { motion, matchedTokens };
+    })
+    .filter(({ matchedTokens }) => matchedTokens.length > 0);
+  const maxMatches = Math.max(0, ...candidates.map(({ matchedTokens }) => matchedTokens.length));
+  const best = candidates.filter(({ matchedTokens }) => matchedTokens.length === maxMatches);
+  if (best.length !== 1) {
+    return {
+      code: '',
+      steps: [],
+      unknown: [best.length
+        ? `More than one approved Legacy arm motion matches. Name one specifically: ${best.map(({ motion }) => motion.name).join(', ')}.`
+        : 'No approved Legacy arm motion matches this request. A teacher must create, physically test, approve, and publish it first.'],
+      summary: 'Only published, teacher-approved Legacy arm motions can be selected here.',
+    };
+  }
+  const { motion } = best[0];
+  const code = `robot.shared_motion(${JSON.stringify(motion.id)})`;
+  const step = {
+    label: motion.name,
+    code,
+    detail: 'Published teacher-approved Legacy arm motion.',
+  };
+  return {
+    code,
+    steps: [step],
+    unknown: [],
+    summary: `Selected approved Legacy arm motion "${motion.name}".`,
+  };
+}
+
+export function compileLegacyVisionMotion(visionCode = '', sharedMotions = [], instruction = '') {
+  const observedActions = [...String(visionCode).matchAll(
+    /duet\.(wave_left|wave_right|raise_left_arm|raise_right_arm|raise_both_arms)\("([^"]+)"/g,
+  )];
+  if (!observedActions.length) {
+    return {
+      code: '',
+      steps: [],
+      unknown: ['No supported arm action could be identified in the video.'],
+      summary: 'The observed video did not match a supported arm action.',
+      observed_action_count: 0,
+    };
+  }
+  const request = [
+    ...observedActions.map(([, method, level]) => `${method.replaceAll('_', ' ')} ${level}`),
+    instruction.trim(),
+  ].filter(Boolean).join(' then ');
+  const result = compileLegacyApprovedMotionPrompt(request, sharedMotions);
+  return {
+    ...result,
+    observed_action_count: observedActions.length,
+  };
+}
+
 export function compileMotionPrompt(prompt = '') {
   const normalized = prompt.toLowerCase().replace(/[,.!?;:]/g, ' ');
   const steps = [];

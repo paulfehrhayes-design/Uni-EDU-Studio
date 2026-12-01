@@ -43,9 +43,10 @@ State_RLBase::State_RLBase(int state_mode, std::string state_string)
             }
             return measured;
         },
-        [this]() { return policy_thread_running.load() && !FSMState::lowstate->isTimeout(); },
+        [this]() { return FSMState::lowstate && !FSMState::lowstate->isTimeout(); },
         [this]() { return !arm_sub_->isTimeout(); }
     );
+    if (gateway_) gateway_->start();
 }
 
 void State_RLBase::run()

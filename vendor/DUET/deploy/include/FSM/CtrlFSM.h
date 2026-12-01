@@ -5,6 +5,7 @@
 
 #include <unitree/common/thread/recurrent_thread.hpp>
 #include "BaseState.h"
+#include "duet_command_gateway.h"
 #include <spdlog/spdlog.h>
 #include <yaml-cpp/yaml.h>
 
@@ -50,6 +51,7 @@ public:
         // Start From State_Passive
         currentState = states[0];
         currentState->enter();
+        duet_gateway::update_current_fsm_id(currentState->getState());
 
         fsm_thread_ = std::make_shared<unitree::common::RecurrentThread>(
             "FSM", 0, this->dt * 1e6, &CtrlFSM::run_, this);
@@ -106,6 +108,7 @@ private:
                     currentState->exit();
                     currentState = state;
                     currentState->enter();
+                    duet_gateway::update_current_fsm_id(currentState->getState());
                     break;
                 }
             }

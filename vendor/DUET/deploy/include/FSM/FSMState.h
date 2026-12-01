@@ -3,6 +3,7 @@
 #include "Types.h"
 #include "param.h"
 #include "FSM/BaseState.h"
+#include "duet_command_gateway.h"
 #include "isaaclab/devices/keyboard/keyboard.h"
 #include "unitree_joystick_dsl.hpp"
 
@@ -41,6 +42,17 @@ public:
                         fsm_id
                     )
                 );
+                const int source_fsm_id = getState();
+                if (duet_gateway::is_configured_fsm_transition(source_fsm_id, fsm_id)) {
+                    registered_checks.emplace_back(
+                        std::make_pair(
+                            [source_fsm_id, fsm_id]() {
+                                return duet_gateway::consume_fsm_transition(source_fsm_id, fsm_id);
+                            },
+                            fsm_id
+                        )
+                    );
+                }
             }
         }
 

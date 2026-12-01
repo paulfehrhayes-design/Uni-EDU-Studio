@@ -77,6 +77,23 @@ html, body, #root {
   background: #020817;
 }
 
+.arm-motion-planner {
+  color-scheme: light;
+}
+
+.arm-motion-planner input:not([type="range"]):not([type="checkbox"]),
+.arm-motion-planner select,
+.arm-motion-planner textarea {
+  background-color: #fff;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+.arm-motion-planner button:not([class*="bg-"]) {
+  background-color: #fff;
+  color: #1e293b;
+}
+
 .scene-shell {
   background:
     radial-gradient(circle at 50% 22%, rgba(59, 130, 246, 0.22), transparent 28%),

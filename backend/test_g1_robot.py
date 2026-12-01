@@ -18,6 +18,57 @@ except ImportError:
 
 
 class G1RobotProgramTests(unittest.TestCase):
+    def test_published_arm_motion_command_accepts_only_a_literal_workspace_id(self):
+        parsed = parse_robot_program('robot.arm_motion("arm-motion-id")')
+        self.assertEqual(parsed, [{"method": "arm_motion", "workspace_id": "arm-motion-id"}])
+        with self.assertRaisesRegex(CommandValidationError, "quoted string"):
+            parse_robot_program("robot.arm_motion(workspace_id)")
+        with self.assertRaisesRegex(HTTPException, "must run alone"):
+            g1_robot.execute_robot_program(
+                'robot.arm_motion("arm-motion-id")\nrobot.walk(1)',
+                arm_motion_provider=lambda _: {},
+            )
+
+    def test_approved_arm_workspace_obeys_timing_and_releases_control_on_success_or_stop(self):
+        class FakeController:
+            def __init__(self, fail_on_move=False):
+                self.fail_on_move = fail_on_move
+                self.moves = []
+                self.holds = []
+                self.released = False
+
+            def move_to(self, target, stop_requested, duration_seconds):
+                self.moves.append((target, duration_seconds))
+                if self.fail_on_move:
+                    raise g1_robot.G1ArmSdkError("Legacy arm motion stopped.")
+                return duration_seconds
+
+            def hold(self, target, duration, stop_requested):
+                self.holds.append((target, duration))
+
+            def release(self):
+                self.released = True
+
+        workspace = {
+            "keyframes": [{
+                "target_rad": [0.0] * 10,
+                "transition_seconds": 2.0,
+                "hold_seconds": 0.5,
+            }],
+            "ending": {"behavior": "release_in_final"},
+        }
+        controller = FakeController()
+        result = g1_robot.execute_approved_arm_workspace(workspace, controller)
+        self.assertEqual(result["movement_duration_seconds"], 2.0)
+        self.assertEqual(len(controller.moves), 1)
+        self.assertEqual(controller.holds, [(tuple([0.0] * 10), 0.5)])
+        self.assertTrue(controller.released)
+
+        stopped_controller = FakeController(fail_on_move=True)
+        with self.assertRaisesRegex(HTTPException, "stopped"):
+            g1_robot.execute_approved_arm_workspace(workspace, stopped_controller)
+        self.assertTrue(stopped_controller.released)
+
     def test_navigation_sdk_velocity_uses_a_short_bounded_lease_and_stopmove(self):
         class FakeLoco:
             def __init__(self):

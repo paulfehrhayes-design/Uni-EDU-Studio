@@ -35,6 +35,23 @@ test('DUET connection rejects legacy commands before sending a request', async (
   assert.deepEqual(requests, []);
 });
 
+test('DUET connection requests only the teacher-confirmed FSM transition payload', async () => {
+  const requests = [];
+  const connection = new DuetRobotConnection(async (...args) => {
+    requests.push(args);
+    return { status: 'accepted' };
+  });
+
+  await connection.transitionFsm('fixstand', 4);
+
+  assert.equal(requests[0][0], '/api/duet/fsm-transition');
+  assert.deepEqual(JSON.parse(requests[0][1].body), {
+    target: 'fixstand',
+    expected_fsm_id: 4,
+    operator_confirmed_stable: true,
+  });
+});
+
 test('DUET connection stores and deletes measured motion recordings', async () => {
   const requests = [];
   const connection = new DuetRobotConnection(async (...args) => {
