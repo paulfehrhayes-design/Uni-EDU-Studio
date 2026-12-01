@@ -59,6 +59,8 @@ _arm_client = None
 _arm_sdk_controller: G1ArmSdkController | None = None
 _audio_client = None
 _low_state_subscriber = None
+_low_state_subscriber_lock = threading.Lock()
+_low_state_subscription_attempted = False
 _low_state_cache = G1LowStateCache()
 _connected_interface = None
 _connection_log_path: Path | None = None
@@ -263,19 +265,44 @@ def _start_connection_log(interface: str, domain: int) -> None:
 
 
 def _start_low_state_subscriber() -> None:
-    global _low_state_subscriber
-    try:
-        from unitree_sdk2py.core.channel import ChannelSubscriber
-        from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_
+    global _low_state_subscriber, _low_state_subscription_attempted
+    if _client is None:
+        return
+    with _low_state_subscriber_lock:
+        if _low_state_subscriber is not None or _low_state_subscription_attempted:
+            return
+        _low_state_subscription_attempted = True
+        try:
+            from unitree_sdk2py.core.channel import ChannelSubscriber
+            from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_
 
-        subscriber = ChannelSubscriber("rt/lowstate", LowState_)
-        result = subscriber.Init(_low_state_cache.update, 10)
-        if result not in (None, 0):
-            raise RuntimeError(f"Unitree LowState subscriber initialization failed with code {result}.")
-        _low_state_subscriber = subscriber
-    except Exception as error:
-        _low_state_cache.mark_unavailable(f"Unitree rt/lowstate subscription is unavailable: {error}")
-        _log_event("low_state_subscription_failed", error=str(error))
+            subscriber = ChannelSubscriber("rt/lowstate", LowState_)
+            result = subscriber.Init(_low_state_cache.update, 10)
+            if result not in (None, 0):
+                raise RuntimeError(f"Unitree LowState subscriber initialization failed with code {result}.")
+            _low_state_subscriber = subscriber
+        except Exception as error:
+            _low_state_cache.mark_unavailable(f"Unitree rt/lowstate subscription is unavailable: {error}")
+            _log_event("low_state_subscription_failed", error=str(error))
+
+
+def stop_low_state_subscriber() -> None:
+    global _low_state_subscriber, _low_state_subscription_attempted
+    with _low_state_subscriber_lock:
+        subscriber = _low_state_subscriber
+        _low_state_subscriber = None
+        _low_state_subscription_attempted = False
+        if subscriber is not None:
+            try:
+                subscriber.Close()
+            except Exception as error:
+                _low_state_subscription_attempted = True
+                _low_state_cache.mark_unavailable(
+                    f"Unitree rt/lowstate subscription could not be stopped: {error}"
+                )
+                _log_event("low_state_subscription_close_failed", error=str(error))
+                raise RuntimeError(f"Could not stop Unitree rt/lowstate subscription: {error}") from error
+        _low_state_cache.mark_unavailable("Unitree rt/lowstate subscription is stopped.")
 
 
 def robot_low_state() -> dict[str, Any]:
@@ -286,6 +313,7 @@ def robot_low_state() -> dict[str, Any]:
             "reason": "Connect the Legacy SDK before reading Unitree LowState.",
             "motor_joint_mapping": mapping,
         }
+    _start_low_state_subscriber()
     return {
         **_low_state_cache.snapshot(),
         "motor_joint_mapping": mapping,
@@ -1067,6 +1095,7 @@ def connect_robot(interface: str) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail="UNITREE_DOMAIN_ID must be an integer.") from error
 
     _start_connection_log(interface, domain)
+    stop_low_state_subscriber()
     try:
         from unitree_sdk2py.core.channel import ChannelFactoryInitialize
         from unitree_sdk2py.g1.loco.g1_loco_client import LocoClient
@@ -1113,7 +1142,6 @@ def connect_robot(interface: str) -> dict[str, Any]:
     _arm_client = arm_client
     _audio_client = audio_client
     _connected_interface = interface
-    _start_low_state_subscriber()
     return {
         "status": "connected",
         "interface": interface,
@@ -1125,7 +1153,6 @@ def connect_robot(interface: str) -> dict[str, Any]:
             "armActionsReadOnly": False,
             "audio": True,
         },
-        "lowStateTelemetry": robot_low_state(),
         "logFile": str(_connection_log_path),
     }
 
@@ -1348,6 +1375,7 @@ def _require_locomotion_ready() -> None:
     if _client is None:
         raise HTTPException(status_code=409, detail="Connect the G1 SDK before running a robot program.")
     try:
+        stop_low_state_subscriber()
         for attempt in range(2):
             response = _client.GetFsmId()
             if not isinstance(response, tuple) or len(response) != 2:

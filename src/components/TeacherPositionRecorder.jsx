@@ -25,6 +25,8 @@ const MAX_CAPTURE_SECONDS = 300;
 const MAX_LOCOMOTION_SERIES_SECONDS = 1800;
 const MAX_CAPTURE_SAMPLES = 54001;
 const MAX_JOINT_SAMPLE_AGE_MS = 250;
+const MAX_LOW_STATE_SAMPLE_AGE_MS = 250;
+const LOW_STATE_CAPTURE_SOURCE = 'ros2:/uni_edu/low_state';
 const CALIBRATION_SENSOR_TIMEOUT_MS = 1500;
 const CALIBRATION_STOP_TIMEOUT_MS = 5000;
 const RATE_SWEEP_TARGETS_HZ = [10, 20, 30, 40, 50, 60, 80, 100, 150, 200];
@@ -72,14 +74,82 @@ function hasCompleteG1JointSample(sample) {
     && sample.age_ms <= MAX_JOINT_SAMPLE_AGE_MS;
 }
 
-async function readJointSample(connection) {
-  const sample = await connection.jointState();
+function normalizeLowStateSample(sample) {
+  const unavailable = (reason) => ({ lowState: null, lowStateMapping: null, lowStateReason: reason });
+  if (!sample || typeof sample !== 'object') {
+    return unavailable('ROS provider did not return LowState telemetry.');
+  }
+  if (sample.status !== 'available') {
+    return unavailable(
+      typeof sample.reason === 'string' && sample.reason
+        ? sample.reason
+        : 'ROS LowState telemetry is unavailable.',
+    );
+  }
+  const motorStates = sample.motor_state;
+  const imu = sample.imu_state;
+  const mapping = sample.motor_joint_mapping;
+  const validVector = (values) => Array.isArray(values)
+    && values.length === 3
+    && values.every(Number.isFinite);
+  if (
+    sample.source !== LOW_STATE_CAPTURE_SOURCE
+    || typeof sample.timestamp !== 'string'
+    || !Number.isFinite(Date.parse(sample.timestamp))
+    || !Number.isFinite(sample.age_ms)
+    || sample.age_ms < 0
+    || sample.age_ms > MAX_LOW_STATE_SAMPLE_AGE_MS
+    || !Number.isInteger(sample.motor_count)
+    || sample.motor_count < 27
+    || sample.motor_count > 64
+    || !Array.isArray(motorStates)
+    || motorStates.length !== sample.motor_count
+    || motorStates.some((motor, index) => (
+      !motor
+      || motor.index !== index
+      || !Number.isFinite(motor.q)
+      || !Number.isFinite(motor.dq)
+      || !Number.isFinite(motor.tau_est)
+    ))
+    || !imu
+    || !validVector(imu.rpy)
+    || !validVector(imu.gyroscope)
+    || !validVector(imu.accelerometer)
+    || !Array.isArray(mapping)
+    || mapping.length !== G1_MODEL_INFO.joints.length
+    || mapping.some((entry) => (
+      !entry
+      || typeof entry.joint_name !== 'string'
+      || !Number.isInteger(entry.motor_index)
+    ))
+  ) {
+    return unavailable('ROS provider returned invalid or stale LowState telemetry.');
+  }
+  return {
+    lowState: {
+      timestamp: sample.timestamp,
+      age_ms: sample.age_ms,
+      motor_count: sample.motor_count,
+      motor_state: motorStates,
+      imu_state: imu,
+    },
+    lowStateMapping: mapping,
+    lowStateReason: null,
+  };
+}
+
+async function readJointSample(connection, { includeLowState = false } = {}) {
+  const sample = await connection.jointState({ includeLowState });
   if (!hasCompleteG1JointSample(sample)) {
     throw new Error('Fresh, complete 23-joint ROS telemetry is unavailable; no recording was saved.');
   }
+  const lowState = includeLowState
+    ? normalizeLowStateSample(sample.low_state)
+    : { lowState: null, lowStateMapping: null, lowStateReason: null };
   return {
     jointNames: sample.joint_names,
     positions: sample.positions_rad,
+    ...lowState,
   };
 }
 
@@ -117,11 +187,12 @@ function withTimeout(promise, milliseconds, label) {
   ]).finally(() => window.clearTimeout(timeoutId));
 }
 
-function makePoseAndJointFrame({ time, pose, positions }) {
+function makePoseAndJointFrame({ time, pose, positions, lowState }) {
   return {
     time,
     joints: [...positions],
     pose,
+    ...(lowState ? { low_state: lowState } : {}),
   };
 }
 
@@ -213,6 +284,7 @@ export default function TeacherPositionRecorder({
   const [name, setName] = useState('');
   const [code, setCode] = useState(() => defaultCommand(controllerVersion));
   const [confirmClearArea, setConfirmClearArea] = useState(false);
+  const [captureLowState, setCaptureLowState] = useState(false);
   const useLocomotionSeries = controllerVersion === 'legacy';
   const [selectedCalibrationBatchIndex, setSelectedCalibrationBatchIndex] = useState(0);
   const [isStarting, setIsStarting] = useState(false);
@@ -234,6 +306,7 @@ export default function TeacherPositionRecorder({
   useEffect(() => {
     setCode(defaultCommand(controllerVersion));
     setConfirmClearArea(false);
+    setCaptureLowState(false);
   }, [controllerVersion]);
 
   useEffect(() => {
@@ -570,6 +643,7 @@ export default function TeacherPositionRecorder({
   const handleRunAndCapture = async (event) => {
     event.preventDefault();
     if (startingRef.current || isCapturing || isStopping || isMeasuringRates) return;
+    const includeLowStateCapture = controllerVersion === 'legacy' && captureLowState;
     setError('');
     setMessage('');
     setSampleCount(0);
@@ -632,7 +706,7 @@ export default function TeacherPositionRecorder({
       }
       const [poseSnapshot, jointSample] = await Promise.all([
         connection.pose(),
-        readJointSample(connection),
+        readJointSample(connection, { includeLowState: includeLowStateCapture }),
       ]);
       initialPose = selectPositionCapturePose(poseSnapshot);
       firstJointSample = jointSample;
@@ -652,12 +726,55 @@ export default function TeacherPositionRecorder({
       if (!useLocomotionSeries) return captureProgram.code;
       return `${captureProgram.code}\n\n# Calibration section: ${captureBatches[0].label}`;
     };
+    const lowStateCapture = includeLowStateCapture
+      ? {
+        sampleCount: 0,
+        failedPolls: 0,
+        reason: null,
+        lastTimestamp: null,
+        motorJointMapping: [],
+      }
+      : null;
+    const takeLowStateSample = (jointSample) => {
+      if (!lowStateCapture) return undefined;
+      if (!jointSample.lowState) {
+        lowStateCapture.failedPolls += 1;
+        lowStateCapture.reason = jointSample.lowStateReason
+          || 'No fresh ROS LowState sample was available.';
+        return undefined;
+      }
+      if (jointSample.lowState.timestamp === lowStateCapture.lastTimestamp) {
+        return undefined;
+      }
+      lowStateCapture.lastTimestamp = jointSample.lowState.timestamp;
+      lowStateCapture.sampleCount += 1;
+      lowStateCapture.motorJointMapping = jointSample.lowStateMapping;
+      return jointSample.lowState;
+    };
+    const buildLowStateMetadata = () => {
+      if (!lowStateCapture) return undefined;
+      return {
+        source: LOW_STATE_CAPTURE_SOURCE,
+        status: lowStateCapture.sampleCount === 0
+          ? 'unavailable'
+          : lowStateCapture.failedPolls > 0
+            ? 'partial'
+            : 'recorded',
+        sample_count: lowStateCapture.sampleCount,
+        failed_polls: lowStateCapture.failedPolls,
+        ...(lowStateCapture.reason ? { reason: lowStateCapture.reason.slice(0, 500) } : {}),
+        motor_joint_mapping: lowStateCapture.sampleCount > 0
+          ? lowStateCapture.motorJointMapping
+          : [],
+      };
+    };
     const frames = useLocomotionSeries
       ? []
       : [makePoseAndJointFrame({
-        time: 0,
-        pose: initialPose,
-        positions: firstJointSample.positions,
+          time: 0,
+          pose: initialPose,
+          positions: firstJointSample.positions,
+          lowState: takeLowStateSample(firstJointSample),
       })];
     let totalSampleCount = frames.length;
     setSampleCount(totalSampleCount);
@@ -682,7 +799,11 @@ export default function TeacherPositionRecorder({
       let section = seriesSectionsRef.current[batch.index];
       const [poseSnapshot, jointSample] = await Promise.all([
         withTimeout(connection.pose(), CALIBRATION_SENSOR_TIMEOUT_MS, 'Pose telemetry'),
-        withTimeout(readJointSample(connection), CALIBRATION_SENSOR_TIMEOUT_MS, 'Joint telemetry'),
+        withTimeout(
+          readJointSample(connection, { includeLowState: includeLowStateCapture }),
+          CALIBRATION_SENSOR_TIMEOUT_MS,
+          'Joint telemetry',
+        ),
       ]);
       const pose = selectPositionCapturePose(poseSnapshot, initialPose.frame_id);
       if (pose.base_frame !== initialPose.base_frame) {
@@ -713,6 +834,7 @@ export default function TeacherPositionRecorder({
         time: Number(section.runTimeOffset.toFixed(3)),
         pose,
         positions: jointSample.positions,
+        lowState: takeLowStateSample(jointSample),
       }));
       totalSampleCount += 1;
       setSampleCount(totalSampleCount);
@@ -750,6 +872,7 @@ export default function TeacherPositionRecorder({
           time: Number(sectionTime.toFixed(3)),
           pose,
           positions: jointSample.positions,
+          lowState: takeLowStateSample(jointSample),
         }));
       } else {
         const time = Math.max(
@@ -760,6 +883,7 @@ export default function TeacherPositionRecorder({
           time,
           pose,
           positions: jointSample.positions,
+          lowState: takeLowStateSample(jointSample),
         }));
       }
       totalSampleCount += 1;
@@ -776,7 +900,11 @@ export default function TeacherPositionRecorder({
       if (section.frames.length < 2) {
         const [poseSnapshot, jointSample] = await Promise.all([
           withTimeout(connection.pose(), CALIBRATION_SENSOR_TIMEOUT_MS, 'Pose telemetry'),
-          withTimeout(readJointSample(connection), CALIBRATION_SENSOR_TIMEOUT_MS, 'Joint telemetry'),
+          withTimeout(
+            readJointSample(connection, { includeLowState: includeLowStateCapture }),
+            CALIBRATION_SENSOR_TIMEOUT_MS,
+            'Joint telemetry',
+          ),
         ]);
         const pose = selectPositionCapturePose(poseSnapshot, initialPose.frame_id);
         if (pose.base_frame !== initialPose.base_frame) {
@@ -791,6 +919,7 @@ export default function TeacherPositionRecorder({
           time: Number(sectionTime.toFixed(3)),
           pose,
           positions: jointSample.positions,
+          lowState: takeLowStateSample(jointSample),
         }));
       }
       const sectionIndex = section.batch.index + 1;
@@ -809,6 +938,7 @@ export default function TeacherPositionRecorder({
         joint_names: firstJointSample.jointNames,
         captured_at: section.capturedAt,
         frames: section.frames,
+        ...(lowStateCapture ? { low_state_metadata: buildLowStateMetadata() } : {}),
       });
       section.saved = true;
       setRecordings((current) => [...current, saved.recording].sort(
@@ -845,6 +975,7 @@ export default function TeacherPositionRecorder({
         joint_names: firstJointSample.jointNames,
         captured_at: capturedAt,
         frames,
+        ...(lowStateCapture ? { low_state_metadata: buildLowStateMetadata() } : {}),
       });
       setRecordings((current) => [...current, saved.recording].sort(
         (left, right) => left.name.localeCompare(right.name),
@@ -892,7 +1023,9 @@ export default function TeacherPositionRecorder({
         nextSampleAt += SAMPLE_INTERVAL_MS;
         try {
           const poseRequest = connection.pose();
-          const jointRequest = readJointSample(connection);
+          const jointRequest = readJointSample(connection, {
+            includeLowState: includeLowStateCapture,
+          });
           const [poseSnapshot, jointSample] = useLocomotionSeries
             ? await Promise.all([
               withTimeout(poseRequest, CALIBRATION_SENSOR_TIMEOUT_MS, 'Pose telemetry'),
@@ -985,7 +1118,7 @@ export default function TeacherPositionRecorder({
         try {
           const [poseSnapshot, finalJointSample] = await Promise.all([
             connection.pose(),
-            readJointSample(connection),
+            readJointSample(connection, { includeLowState: includeLowStateCapture }),
           ]);
           const finalPose = selectPositionCapturePose(poseSnapshot, initialPose.frame_id);
           if (finalPose.base_frame !== initialPose.base_frame) {
@@ -1025,6 +1158,7 @@ export default function TeacherPositionRecorder({
         joint_names: firstJointSample.jointNames,
         captured_at: capturedAt,
         frames,
+        ...(lowStateCapture ? { low_state_metadata: buildLowStateMetadata() } : {}),
       });
       setRecordings((current) => [...current, saved.recording].sort(
         (left, right) => left.name.localeCompare(right.name),
@@ -1123,7 +1257,7 @@ export default function TeacherPositionRecorder({
       <h3 className="text-sm font-semibold text-cyan-950">Record movement for calibration</h3>
       <p className="mt-1 text-xs leading-5 text-cyan-900">
         Runs a validated command sequence on the selected {controllerLabel} while recording Humble TF/odometry pose and all 23 measured G1 joint positions.
-        Unitree LowState is not polled during movement capture. Use short, supervised walking, turning, and arm commands to measure the actual path and joint response.
+        Optional Legacy ROS LowState capture is off by default and never starts a Unitree SDK reader. Use short, supervised walking, turning, and arm commands to measure the actual path and joint response.
       </p>
       <p role="status" aria-live="polite" className="mt-2 text-xs font-medium text-slate-700">
         {readinessMessage}
@@ -1145,9 +1279,24 @@ export default function TeacherPositionRecorder({
         </span>
       </label>
       {controllerVersion === 'legacy' && (
-        <p className="mt-3 rounded-lg border border-cyan-200 bg-white p-3 text-xs leading-5 text-slate-800">
-          Legacy locomotion calibration always runs one selected section per press. Each section is measured and saved independently; there is no all-at-once run. Capture stores ROS pose and joint telemetry only.
-        </p>
+        <>
+          <p className="mt-3 rounded-lg border border-cyan-200 bg-white p-3 text-xs leading-5 text-slate-800">
+            Legacy locomotion calibration always runs one selected section per press. Each section is measured and saved independently; there is no all-at-once run.
+          </p>
+          <label className="mt-2 flex items-start gap-2 rounded-lg border border-cyan-200 bg-white p-3 text-xs leading-5 text-slate-800">
+            <input
+              type="checkbox"
+              aria-label="Include ROS LowState telemetry"
+              checked={captureLowState}
+              onChange={(event) => setCaptureLowState(event.target.checked)}
+              disabled={isStarting || isCapturing || isStopping || isMeasuringRates}
+              className="mt-1 h-4 w-4 shrink-0 accent-cyan-800"
+            />
+            <span>
+              Also record optional ROS LowState motor and IMU telemetry (up to 10 Hz). This uses the existing ROS LowState bridge, not a new Unitree SDK reader. Missing or stale LowState samples are marked partial and do not stop pose/joint recording.
+            </span>
+          </label>
+        </>
       )}
       {useLocomotionSeries && (
         <div className="mt-2 rounded-lg border border-cyan-200 bg-white p-3 text-[11px] leading-4 text-slate-600">
@@ -1289,7 +1438,7 @@ export default function TeacherPositionRecorder({
         Each calibration section runs independently with one API command and is saved as its own recording and JSON file. Select any section to run or rerun it; reruns receive unique names.
         Position captures target 30 Hz based on the completed sensor sweep. The temporary sweep tests 10, 20, 30, 40, 50, 60, 80, 100, 150, and 200 Hz with bounded forward/backward movement cycles.
         Selected sections use only existing Legacy SDK locomotion commands; fast-walk commands are forward-only in the current SDK. Legacy Stop stops locomotion but does not independently verify immobility.
-        Fresh odometry/localization and all 23 ROS joint values are required. A sensor/boundary failure or STOP offers the measured partial section when at least two valid samples exist.
+        Fresh odometry/localization and all 23 ROS joint values are required. Optional LowState data is relayed from the existing ROS reader at up to 10 Hz; missing LowState samples never interrupt pose/joint capture. A required sensor/boundary failure or STOP offers the measured partial section when at least two valid samples exist.
       </p>
       {message && <p role="status" className="mt-2 text-xs text-emerald-800">{message}</p>}
       <div className="mt-4 border-t border-cyan-200 pt-3">

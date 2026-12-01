@@ -23,6 +23,32 @@ function freshJointState() {
   };
 }
 
+function freshLowState() {
+  const mapping = G1_JOINT_NAMES.map((joint_name, index) => ({
+    joint_name,
+    motor_index: index < 13 ? index : index < 18 ? index + 2 : index + 4,
+  }));
+  return {
+    status: 'available',
+    source: 'ros2:/uni_edu/low_state',
+    timestamp: '2026-11-12T00:00:00Z',
+    age_ms: 10,
+    motor_count: 27,
+    motor_state: Array.from({ length: 27 }, (_, index) => ({
+      index,
+      q: index / 100,
+      dq: index / 50,
+      tau_est: index / 25,
+    })),
+    imu_state: {
+      rpy: [0.1, 0.2, 0.3],
+      gyroscope: [0.4, 0.5, 0.6],
+      accelerometer: [0.7, 0.8, 0.9],
+    },
+    motor_joint_mapping: mapping,
+  };
+}
+
 function freshPoseSnapshot() {
   return {
     ready: true,
@@ -626,6 +652,9 @@ test('teacher can select and run calibration sections independently', async ({ p
       };
     } else if (path === '/api/robot/joint-state') {
       body = freshJointState();
+      if (new URL(request.url()).searchParams.get('include_low_state') === 'true') {
+        body.low_state = freshLowState();
+      }
     } else if (path === '/api/robot/pose') {
       body = freshPoseSnapshot();
       if (simulateDisplacement) body.poses[0].x = 4;
@@ -702,13 +731,24 @@ test('teacher can select and run calibration sections independently', async ({ p
   expect(savedPayloads[0]).not.toHaveProperty('low_state_metadata');
   expect(savedPayloads[0].frames.every((frame) => !Object.hasOwn(frame, 'low_state'))).toBe(true);
   expect(apiRequests).not.toContain('GET /api/robot/low-state');
+  const lowStateCheckbox = page.getByRole('checkbox', { name: 'Include ROS LowState telemetry' });
+  await expect(lowStateCheckbox).not.toBeChecked();
 
   await sectionSelect.selectOption('4');
+  await lowStateCheckbox.check();
   await page.getByRole('checkbox', { name: 'Confirm robot workspace is clear' }).check();
   await runSelectedSection.click();
   await expect.poll(() => savedPayloads.length, { timeout: 8000 }).toBe(2);
   expect(runPrograms).toEqual([batches[8].code, batches[4].code]);
   expect(savedPayloads[1].name).toBe('Classroom calibration - 05 Isolated');
+  expect(savedPayloads[1].low_state_metadata).toMatchObject({
+    source: 'ros2:/uni_edu/low_state',
+    status: 'recorded',
+    sample_count: 1,
+  });
+  expect(savedPayloads[1].frames.some((frame) => frame.low_state?.motor_count === 27)).toBe(true);
+  expect(apiRequests).not.toContain('GET /api/robot/low-state');
+  await lowStateCheckbox.uncheck();
   expect(savedPayloads).toHaveLength(2);
   expect(apiRequests.filter((request) => request === 'POST /api/run')).toHaveLength(2);
 

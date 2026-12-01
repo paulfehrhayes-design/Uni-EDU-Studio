@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictFloat
+from pydantic import BaseModel, Field, StrictFloat, ValidationError
 try:
     from .g1_robot import (
         CommandValidationError,
@@ -41,6 +41,7 @@ try:
         probe_locomotion_fsm,
         robot_low_state,
         robot_status,
+        stop_low_state_subscriber,
         stop_navigation_velocity,
         stop_robot,
         test_legacy_arm_targets,
@@ -104,6 +105,7 @@ except ImportError:
         probe_locomotion_fsm,
         robot_low_state,
         robot_status,
+        stop_low_state_subscriber,
         stop_navigation_velocity,
         stop_robot,
         test_legacy_arm_targets,
@@ -255,7 +257,7 @@ class G1LowStateJointMapping(BaseModel):
 
 
 class G1LowStateCaptureMetadata(BaseModel):
-    source: Literal["unitree_sdk2py:rt/lowstate"]
+    source: Literal["unitree_sdk2py:rt/lowstate", "ros2:/uni_edu/low_state"]
     status: Literal["recorded", "partial", "unavailable"]
     sample_count: int = Field(ge=0, le=54001)
     failed_polls: int = Field(ge=0, le=54001)
@@ -4284,7 +4286,10 @@ def run_code(request: CodeRequest, user: dict = Depends(auth_required)):
             safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
         )
     finally:
-        _MOTION_START_LOCK.release()
+        try:
+            stop_low_state_subscriber()
+        finally:
+            _MOTION_START_LOCK.release()
 
 
 def _checkpoint_localization() -> dict:
@@ -4491,7 +4496,12 @@ def get_robot_status(response: Response, user: dict = Depends(auth_required)):
 def get_robot_low_state(response: Response, user: dict = Depends(auth_required)):
     _require_teacher(user)
     response.headers["Cache-Control"] = "no-store, no-cache, max-age=0"
-    return robot_low_state()
+    if not _MOTION_START_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="LowState telemetry is paused during a robot operation.")
+    try:
+        return robot_low_state()
+    finally:
+        _MOTION_START_LOCK.release()
 
 
 @app.post("/api/robot/calibration-load-test")
@@ -4629,7 +4639,10 @@ def calibration_load_test(
             "fsm_probe_under_load": under_load_probe,
         }
     finally:
-        _MOTION_START_LOCK.release()
+        try:
+            stop_low_state_subscriber()
+        finally:
+            _MOTION_START_LOCK.release()
 
 
 @app.post("/api/robot/arm-target-test")
@@ -4669,18 +4682,25 @@ def run_legacy_arm_target_test(
             }
 
         capture_arm_test_pose()
-        return test_legacy_arm_targets(
-            targets,
-            candidate_id=request.candidate_id,
-            hold_seconds=request.hold_seconds,
-            confirm_robot_stationary=request.confirm_robot_stationary,
-            confirm_arm_area_clear=request.confirm_arm_area_clear,
-            pose_provider=capture_arm_test_pose,
-        )
+        try:
+            return test_legacy_arm_targets(
+                targets,
+                candidate_id=request.candidate_id,
+                hold_seconds=request.hold_seconds,
+                confirm_robot_stationary=request.confirm_robot_stationary,
+                confirm_arm_area_clear=request.confirm_arm_area_clear,
+                pose_provider=capture_arm_test_pose,
+            )
+        finally:
+            stop_low_state_subscriber()
 
 
 @app.get("/api/robot/joint-state")
-def get_robot_joint_state(response: Response, user: dict = Depends(auth_required)):
+def get_robot_joint_state(
+    response: Response,
+    include_low_state: bool = Query(default=False),
+    user: dict = Depends(auth_required),
+):
     _require_teacher(user)
     response.headers["Cache-Control"] = "no-store, no-cache, max-age=0"
     provider_url = os.getenv("G1_DISTANCE_PROVIDER_URL", "").strip()
@@ -4706,7 +4726,13 @@ def get_robot_joint_state(response: Response, user: dict = Depends(auth_required
     else:
         raise HTTPException(status_code=503, detail="ROS joint-state provider URL has an unsupported path.")
     joint_state_url = urlunsplit(
-        (parsed_provider.scheme, parsed_provider.netloc, f"{provider_path}/joint_state", "", "")
+        (
+            parsed_provider.scheme,
+            parsed_provider.netloc,
+            f"{provider_path}/joint_state",
+            "include_low_state=true" if include_low_state else "",
+            "",
+        )
     )
     try:
         provider_response = httpx.get(
@@ -4746,12 +4772,67 @@ def get_robot_joint_state(response: Response, user: dict = Depends(auth_required
         or not 0 <= payload["age_ms"] <= 250
     ):
         raise HTTPException(status_code=502, detail="ROS joint-state provider returned invalid or stale data.")
-    return {
+    result = {
         "joint_names": payload["joint_names"],
         "positions_rad": payload["positions_rad"],
         "received_at": payload.get("received_at"),
         "age_ms": payload["age_ms"],
     }
+    if include_low_state:
+        low_state = payload.get("low_state")
+        if not isinstance(low_state, dict):
+            low_state_result = {
+                "status": "unavailable",
+                "reason": "ROS provider did not return LowState telemetry.",
+            }
+        elif low_state.get("status") != "available":
+            reason = low_state.get("reason")
+            low_state_result = {
+                "status": "unavailable",
+                "reason": (
+                    reason[:500]
+                    if isinstance(reason, str) and reason
+                    else "ROS LowState telemetry is unavailable."
+                ),
+            }
+        else:
+            expected_mapping = [
+                {"joint_name": name, "motor_index": index}
+                for name, index in JOINT_MOTOR_INDICES
+            ]
+            motors = low_state.get("motor_state")
+            try:
+                sample = G1LowStateSample.model_validate(low_state)
+            except ValidationError:
+                sample = None
+            valid_motor_indices = (
+                isinstance(motors, list)
+                and len(motors) == low_state.get("motor_count")
+                and all(
+                    isinstance(motor, dict) and type(motor.get("index")) is int
+                    for motor in motors
+                )
+                and [motor["index"] for motor in motors] == list(range(len(motors)))
+            )
+            if (
+                low_state.get("source") != "ros2:/uni_edu/low_state"
+                or low_state.get("motor_joint_mapping") != expected_mapping
+                or not valid_motor_indices
+                or sample is None
+            ):
+                low_state_result = {
+                    "status": "unavailable",
+                    "reason": "ROS provider returned invalid LowState telemetry or motor mapping.",
+                }
+            else:
+                low_state_result = {
+                    "status": "available",
+                    "source": "ros2:/uni_edu/low_state",
+                    **sample.model_dump(mode="json"),
+                    "motor_joint_mapping": expected_mapping,
+                }
+        result["low_state"] = low_state_result
+    return result
 
 
 @app.get("/api/robot/pose")

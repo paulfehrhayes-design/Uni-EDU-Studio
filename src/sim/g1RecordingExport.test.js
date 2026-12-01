@@ -126,7 +126,7 @@ test('legacy position export preserves timestamped LowState motor and IMU measur
     capture_type: 'position_calibration',
     joint_names: [...G1_MODEL_INFO.joints],
     low_state_metadata: {
-      source: 'unitree_sdk2py:rt/lowstate',
+      source: 'ros2:/uni_edu/low_state',
       status: 'recorded',
       sample_count: 1,
       failed_polls: 0,

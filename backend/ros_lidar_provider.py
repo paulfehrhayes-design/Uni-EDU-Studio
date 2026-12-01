@@ -22,6 +22,8 @@ except ImportError:
 
 MAX_SAMPLE_AGE_SECONDS = 0.5
 MAX_JOINT_STATE_AGE_SECONDS = 0.25
+MAX_LOW_STATE_AGE_SECONDS = 0.25
+LOW_STATE_RELAY_SOURCE = "ros2:/uni_edu/low_state"
 MAX_POSE_AGE_SECONDS = 1.0
 POSE_CAPTURE_UPDATE_INTERVAL_SECONDS = 0.01
 MAX_FUTURE_SKEW_SECONDS = 0.1
@@ -338,6 +340,126 @@ class JointStateCache:
             "positions_rad": list(sample["positions_rad"]),
             "received_at": sample["received_at"],
             "age_ms": round(age_seconds * 1000, 1),
+        }
+
+
+class LowStateCache:
+    def __init__(self, maximum_age_seconds: float = MAX_LOW_STATE_AGE_SECONDS):
+        self._maximum_age_seconds = maximum_age_seconds
+        self._sample: dict[str, object] | None = None
+        self._received_monotonic: float | None = None
+        self._error: str | None = None
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _finite_number(value: object, label: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"G1 LowState {label} must be finite.")
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"G1 LowState {label} must be finite.")
+        return number
+
+    def update(self, payload: object) -> None:
+        if not isinstance(payload, dict):
+            raise ValueError("G1 LowState relay payload must be an object.")
+        timestamp = payload.get("timestamp")
+        if not isinstance(timestamp, str):
+            raise ValueError("G1 LowState timestamp must be an ISO timestamp.")
+        try:
+            parsed_timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except ValueError as error:
+            raise ValueError("G1 LowState timestamp must be an ISO timestamp.") from error
+        if parsed_timestamp.tzinfo is None:
+            raise ValueError("G1 LowState timestamp must include a timezone.")
+
+        motors = payload.get("motor_state")
+        motor_count = payload.get("motor_count")
+        if (
+            isinstance(motor_count, bool)
+            or not isinstance(motor_count, int)
+            or not 27 <= motor_count <= 64
+            or not isinstance(motors, list)
+            or len(motors) != motor_count
+        ):
+            raise ValueError("G1 LowState must contain 27 to 64 motor measurements.")
+        validated_motors = []
+        for index, motor in enumerate(motors):
+            if (
+                not isinstance(motor, dict)
+                or type(motor.get("index")) is not int
+                or motor["index"] != index
+            ):
+                raise ValueError("G1 LowState motor indices must be complete and ordered.")
+            validated_motors.append({
+                "index": index,
+                "q": self._finite_number(motor.get("q"), f"motor {index} position"),
+                "dq": self._finite_number(motor.get("dq"), f"motor {index} velocity"),
+                "tau_est": self._finite_number(motor.get("tau_est"), f"motor {index} torque"),
+            })
+
+        imu = payload.get("imu_state")
+        if not isinstance(imu, dict):
+            raise ValueError("G1 LowState IMU measurements are missing.")
+        validated_imu = {}
+        for field in ("rpy", "gyroscope", "accelerometer"):
+            vector = imu.get(field)
+            if not isinstance(vector, list) or len(vector) != 3:
+                raise ValueError(f"G1 LowState IMU {field} must contain three values.")
+            validated_imu[field] = [
+                self._finite_number(value, f"IMU {field}")
+                for value in vector
+            ]
+
+        sample = {
+            "timestamp": parsed_timestamp.isoformat(),
+            "motor_count": motor_count,
+            "motor_state": validated_motors,
+            "imu_state": validated_imu,
+        }
+        with self._lock:
+            self._sample = sample
+            self._received_monotonic = time.monotonic()
+            self._error = None
+
+    def mark_unavailable(self, reason: str) -> None:
+        with self._lock:
+            self._error = reason
+
+    def current_sample(self) -> dict[str, object]:
+        with self._lock:
+            sample = self._sample
+            received_monotonic = self._received_monotonic
+            error = self._error
+        if error:
+            return {"status": "unavailable", "reason": error}
+        if sample is None or received_monotonic is None:
+            return {
+                "status": "unavailable",
+                "reason": "Waiting for the first ROS LowState relay sample.",
+            }
+        age_seconds = time.monotonic() - received_monotonic
+        if age_seconds < 0:
+            return {
+                "status": "unavailable",
+                "reason": "ROS LowState relay receipt time is invalid.",
+            }
+        age_ms = round(age_seconds * 1000, 1)
+        if age_seconds > self._maximum_age_seconds:
+            return {
+                "status": "unavailable",
+                "reason": f"Latest ROS LowState sample is stale ({age_ms} ms old).",
+                "age_ms": age_ms,
+            }
+        return {
+            "status": "available",
+            "source": LOW_STATE_RELAY_SOURCE,
+            "age_ms": age_ms,
+            "motor_joint_mapping": [
+                {"joint_name": name, "motor_index": index}
+                for name, index in JOINT_MOTOR_INDICES
+            ],
+            **sample,
         }
 
 
@@ -1326,6 +1448,7 @@ def serve_http(
     joint_state_cache: JointStateCache | None = None,
     pose_capture_cache: PoseCaptureCache | None = None,
     odometry_pose_caches: list[PoseCaptureCache] | None = None,
+    low_state_cache: LowStateCache | None = None,
 ) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -1381,6 +1504,31 @@ def serve_http(
                     body = json.dumps({"error": str(error)}, separators=(",", ":")).encode("utf-8")
                     self.send_response(503, "Joint state unavailable")
                 else:
+                    query = parse_qs(parsed_path.query, strict_parsing=True)
+                    include_values = query.get("include_low_state", [])
+                    if len(include_values) > 1 or any(
+                        value not in {"true", "false"} for value in include_values
+                    ) or any(key != "include_low_state" for key in query):
+                        body = json.dumps(
+                            {"error": "Invalid joint-state query parameters."},
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Cache-Control", "no-store, max-age=0")
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if include_values == ["true"]:
+                        payload["low_state"] = (
+                            low_state_cache.current_sample()
+                            if low_state_cache is not None
+                            else {
+                                "status": "unavailable",
+                                "reason": "ROS LowState relay is unavailable.",
+                            }
+                        )
                     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
                     self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1456,6 +1604,7 @@ def main() -> None:
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs_py import point_cloud2
     from sensor_msgs.msg import Image, JointState, PointCloud2
+    from std_msgs.msg import String
     from nav_msgs.msg import Odometry
     from rclpy.duration import Duration
     from rclpy.time import Time
@@ -1556,6 +1705,7 @@ def main() -> None:
             )
             self.camera_cache = CameraFrameCache(camera_source_specs)
             self.joint_state_cache = JointStateCache()
+            self.low_state_cache = LowStateCache()
             self.pose_capture_cache = PoseCaptureCache(
                 pose_frame_ids,
                 base_frame_id or "unconfigured_base_frame",
@@ -1633,6 +1783,12 @@ def main() -> None:
                 JointState,
                 os.environ.get("G1_JOINT_STATE_TOPIC", "/joint_states"),
                 self.on_joint_state,
+                qos_profile_sensor_data,
+            )
+            self.create_subscription(
+                String,
+                os.environ.get("G1_LOWSTATE_RELAY_TOPIC", "/uni_edu/low_state"),
+                self.on_low_state,
                 qos_profile_sensor_data,
             )
             for odometry_topic in odometry_topics:
@@ -1771,6 +1927,17 @@ def main() -> None:
                 self.joint_state_cache.update(list(message.name), list(message.position))
             except (TypeError, ValueError) as error:
                 self.get_logger().warning(f"Ignoring invalid G1 joint-state sample: {error}")
+
+        def on_low_state(self, message: String) -> None:
+            try:
+                payload = json.loads(message.data)
+                self.low_state_cache.update(payload)
+            except (TypeError, ValueError) as error:
+                self.low_state_cache.mark_unavailable(str(error))
+                self.get_logger().warning(
+                    f"Ignoring invalid ROS LowState relay sample: {error}",
+                    throttle_duration_sec=5,
+                )
 
         def on_cloud(
             self,
@@ -2118,6 +2285,7 @@ def main() -> None:
             node.odometry_pose_caches[odometry_topic]
             for odometry_topic in odometry_topics
         ],
+        node.low_state_cache,
     )
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()

@@ -1435,9 +1435,13 @@ class G1RobotProgramTests(unittest.TestCase):
                 self.topic = topic
                 self.message_type = message_type
                 self.init_args = None
+                self.closed = False
 
             def Init(self, *args):
                 self.init_args = args
+
+            def Close(self):
+                self.closed = True
 
         package_names = (
             "unitree_sdk2py",
@@ -1459,16 +1463,136 @@ class G1RobotProgramTests(unittest.TestCase):
             channel_module.__name__: channel_module,
             low_state_module.__name__: low_state_module,
         })
-        original_subscriber = g1_robot._low_state_subscriber
+        original_state = (
+            g1_robot._client,
+            g1_robot._low_state_subscriber,
+            g1_robot._low_state_subscription_attempted,
+        )
         try:
+            g1_robot._client = object()
+            g1_robot._low_state_subscriber = None
+            g1_robot._low_state_subscription_attempted = False
             with patch.dict(sys.modules, modules):
-                g1_robot._start_low_state_subscriber()
+                g1_robot.robot_low_state()
             subscriber = g1_robot._low_state_subscriber
             self.assertEqual(subscriber.topic, "rt/lowstate")
             self.assertEqual(subscriber.message_type, object)
             self.assertEqual(subscriber.init_args, (g1_robot._low_state_cache.update, 10))
+            g1_robot.stop_low_state_subscriber()
+            self.assertTrue(subscriber.closed)
         finally:
-            g1_robot._low_state_subscriber = original_subscriber
+            (
+                g1_robot._client,
+                g1_robot._low_state_subscriber,
+                g1_robot._low_state_subscription_attempted,
+            ) = original_state
+
+    def test_locomotion_closes_low_state_subscriber_before_fsm_and_velocity(self):
+        events = []
+
+        class FakeSubscriber:
+            def Close(self):
+                events.append("subscriber_closed")
+
+        class FakeLocoClient:
+            def GetFsmId(self):
+                events.append("fsm_probe")
+                return 0, 500
+
+            def SetVelocity(self, *velocity):
+                events.append("velocity")
+                return 0
+
+        original_state = (
+            g1_robot._client,
+            g1_robot._low_state_subscriber,
+            g1_robot._low_state_subscription_attempted,
+        )
+        try:
+            g1_robot._client = FakeLocoClient()
+            g1_robot._low_state_subscriber = FakeSubscriber()
+            g1_robot._low_state_subscription_attempted = True
+            g1_robot._require_locomotion_ready()
+            g1_robot._move(0.0, 0.0, 0.0, 0.0)
+            self.assertEqual(events, ["subscriber_closed", "fsm_probe", "velocity"])
+        finally:
+            (
+                g1_robot._client,
+                g1_robot._low_state_subscriber,
+                g1_robot._low_state_subscription_attempted,
+            ) = original_state
+
+    def test_connect_does_not_start_low_state_subscriber(self):
+        class FakeLocoClient:
+            def SetTimeout(self, timeout):
+                pass
+
+            def Init(self):
+                return 0
+
+            def GetFsmId(self):
+                return 0, 500
+
+        class FakeClient:
+            def SetTimeout(self, timeout):
+                pass
+
+            def Init(self):
+                return 0
+
+        package_names = (
+            "unitree_sdk2py",
+            "unitree_sdk2py.core",
+            "unitree_sdk2py.g1",
+            "unitree_sdk2py.g1.loco",
+            "unitree_sdk2py.g1.arm",
+            "unitree_sdk2py.g1.audio",
+        )
+        modules = {}
+        for name in package_names:
+            module = types.ModuleType(name)
+            module.__path__ = []
+            modules[name] = module
+        channel_module = types.ModuleType("unitree_sdk2py.core.channel")
+        channel_module.ChannelFactoryInitialize = lambda domain, interface: None
+        loco_module = types.ModuleType("unitree_sdk2py.g1.loco.g1_loco_client")
+        loco_module.LocoClient = FakeLocoClient
+        arm_module = types.ModuleType("unitree_sdk2py.g1.arm.g1_arm_action_client")
+        arm_module.G1ArmActionClient = FakeClient
+        audio_module = types.ModuleType("unitree_sdk2py.g1.audio.g1_audio_client")
+        audio_module.AudioClient = FakeClient
+        modules.update({
+            channel_module.__name__: channel_module,
+            loco_module.__name__: loco_module,
+            arm_module.__name__: arm_module,
+            audio_module.__name__: audio_module,
+        })
+        original_state = (
+            g1_robot._client,
+            g1_robot._arm_client,
+            g1_robot._audio_client,
+            g1_robot._connected_interface,
+            g1_robot._connection_log_path,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+                os.environ, {"G1_DATA_DIR": temp_dir}
+            ), patch.dict(sys.modules, modules), patch.object(
+                g1_robot, "distance_sensor_status", return_value={}
+            ), patch.object(
+                g1_robot, "_start_low_state_subscriber", side_effect=AssertionError("unexpected LowState startup")
+            ):
+                result = g1_robot.connect_robot("eth0")
+            self.assertEqual(result["status"], "connected")
+            self.assertNotIn("lowStateTelemetry", result)
+        finally:
+            (
+                g1_robot._client,
+                g1_robot._arm_client,
+                g1_robot._audio_client,
+                g1_robot._connected_interface,
+                g1_robot._connection_log_path,
+            ) = original_state
 
     def test_sdk_probe_3102_keeps_connection_closed_before_motion_dispatch(self):
         class FakeLocoClient:

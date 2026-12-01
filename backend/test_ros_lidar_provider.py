@@ -12,6 +12,7 @@ try:
     from .ros_lidar_provider import (
         SampleCache,
         JointStateCache,
+        LowStateCache,
         PoseCaptureCache,
         PointCloudClockNormalizer,
         PoseClockNormalizer,
@@ -32,6 +33,7 @@ except ImportError:
     from ros_lidar_provider import (
         SampleCache,
         JointStateCache,
+        LowStateCache,
         PoseCaptureCache,
         PointCloudClockNormalizer,
         PoseClockNormalizer,
@@ -55,6 +57,22 @@ except ImportError:
 
 
 class RosLidarProviderTests(unittest.TestCase):
+    @staticmethod
+    def low_state_payload():
+        return {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "motor_count": 27,
+            "motor_state": [
+                {"index": index, "q": 0.1, "dq": 0.2, "tau_est": 0.3}
+                for index in range(27)
+            ],
+            "imu_state": {
+                "rpy": [0.1, 0.2, 0.3],
+                "gyroscope": [0.4, 0.5, 0.6],
+                "accelerometer": [0.7, 0.8, 0.9],
+            },
+        }
+
     def test_calibration_failure_status_reports_specific_reason(self):
         reason = "No transform from pelvis to torso_link at the point-cloud timestamp."
 
@@ -220,18 +238,47 @@ class RosLidarProviderTests(unittest.TestCase):
             with self.assertRaisesRegex(LookupError, "stale"):
                 stale_cache.current_sample()
 
+    def test_low_state_cache_validates_complete_samples_and_marks_stale_data_unavailable(self):
+        cache = LowStateCache()
+        cache.update(self.low_state_payload())
+
+        sample = cache.current_sample()
+
+        self.assertEqual(sample["status"], "available")
+        self.assertEqual(sample["source"], ros_lidar_provider.LOW_STATE_RELAY_SOURCE)
+        self.assertEqual(sample["motor_count"], 27)
+        self.assertEqual(sample["motor_joint_mapping"], [
+            {"joint_name": name, "motor_index": index}
+            for name, index in ros_lidar_provider.JOINT_MOTOR_INDICES
+        ])
+        self.assertEqual(sample["imu_state"]["accelerometer"], [0.7, 0.8, 0.9])
+
+        invalid_payload = self.low_state_payload()
+        invalid_payload["motor_state"][0]["dq"] = float("nan")
+        with self.assertRaisesRegex(ValueError, "finite"):
+            cache.update(invalid_payload)
+
+        with cache._lock:
+            cache._received_monotonic -= 1
+        stale = cache.current_sample()
+        self.assertEqual(stale["status"], "unavailable")
+        self.assertIn("stale", stale["reason"])
+
     def test_joint_state_http_endpoint_requires_token_and_disables_caching(self):
         from threading import Thread
 
         names = [name for name, _ in ros_lidar_provider.JOINT_MOTOR_INDICES]
         joint_state_cache = JointStateCache()
         joint_state_cache.update(names, [0.1] * 23)
+        low_state_cache = LowStateCache()
+        low_state_cache.update(self.low_state_payload())
         server = ros_lidar_provider.serve_http(
             SampleCache("mid360-front", "pelvis"),
             "127.0.0.1",
             0,
             "provider-secret",
             joint_state_cache=joint_state_cache,
+            low_state_cache=low_state_cache,
         )
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -249,6 +296,19 @@ class RosLidarProviderTests(unittest.TestCase):
             self.assertEqual(response.headers["Cache-Control"], "no-store, max-age=0")
         self.assertEqual(payload["joint_names"], names)
         self.assertEqual(payload["positions_rad"], [0.1] * 23)
+        self.assertNotIn("low_state", payload)
+
+        opt_in_request = Request(
+            f"{url}?include_low_state=true",
+            headers={"Authorization": "Bearer provider-secret"},
+        )
+        with urlopen(opt_in_request, timeout=2) as response:
+            opt_in_payload = json.load(response)
+        self.assertEqual(opt_in_payload["low_state"]["status"], "available")
+        self.assertEqual(
+            opt_in_payload["low_state"]["source"],
+            ros_lidar_provider.LOW_STATE_RELAY_SOURCE,
+        )
 
     def test_pose_capture_cache_prefers_fresh_odometry_and_marks_stale_frames_unavailable(self):
         cache = PoseCaptureCache(["odom", "map"], "pelvis")

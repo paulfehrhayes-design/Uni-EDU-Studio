@@ -92,7 +92,7 @@ function exportLowStateSample(sample, frameIndex) {
     || !validVector(sample.imu_state?.gyroscope)
     || !validVector(sample.imu_state?.accelerometer)
   ) {
-    throw new Error(`Recorded Unitree LowState sample ${frameIndex + 1} is invalid.`);
+    throw new Error(`Recorded G1 LowState sample ${frameIndex + 1} is invalid.`);
   }
   return {
     timestamp: normalizeCaptureTime(sample.timestamp),

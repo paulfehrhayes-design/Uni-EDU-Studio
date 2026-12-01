@@ -1435,6 +1435,79 @@ class ServerClassroomTests(unittest.TestCase):
             stale = client.get('/api/robot/pose', headers=teacher_headers)
         self.assertEqual(stale.status_code, 502)
 
+    def test_robot_joint_state_opt_in_relays_ros_lowstate_without_breaking_joint_samples(self):
+        client = TestClient(app)
+        teacher = client.post(
+            '/api/classroom/login',
+            json={'username': 'teacher', 'password': 'teacher'},
+        ).json()
+        headers = {'Authorization': f"Bearer {teacher['token']}"}
+        low_state = {
+            'status': 'available',
+            'source': 'ros2:/uni_edu/low_state',
+            'timestamp': '2026-03-01T10:00:00Z',
+            'age_ms': 20,
+            'motor_count': 27,
+            'motor_state': [
+                {'index': index, 'q': 0.1, 'dq': 0.2, 'tau_est': 0.3}
+                for index in range(27)
+            ],
+            'imu_state': {
+                'rpy': [0.1, 0.2, 0.3],
+                'gyroscope': [0.4, 0.5, 0.6],
+                'accelerometer': [0.7, 0.8, 0.9],
+            },
+            'motor_joint_mapping': [
+                {'joint_name': name, 'motor_index': index}
+                for name, index in server.JOINT_MOTOR_INDICES
+            ],
+        }
+        provider_payload = {
+            'joint_names': list(server.G1_JOINT_NAMES),
+            'positions_rad': [0.1] * 23,
+            'received_at': '2026-03-01T10:00:00Z',
+            'age_ms': 20,
+            'low_state': low_state,
+        }
+        provider_response = Mock(status_code=200)
+        provider_response.json.return_value = provider_payload
+        with patch.dict(
+            os.environ,
+            {
+                'G1_DISTANCE_PROVIDER_URL': 'http://127.0.0.1:8181/distance/front',
+                'G1_DISTANCE_PROVIDER_TOKEN': 'provider-token',
+            },
+        ), patch.object(server.httpx, 'get', return_value=provider_response) as provider_get:
+            baseline = client.get('/api/robot/joint-state', headers=headers)
+            opted_in = client.get(
+                '/api/robot/joint-state?include_low_state=true',
+                headers=headers,
+            )
+
+        self.assertEqual(baseline.status_code, 200)
+        self.assertNotIn('low_state', baseline.json())
+        self.assertEqual(provider_get.call_args_list[0].args[0], 'http://127.0.0.1:8181/joint_state')
+        self.assertEqual(provider_get.call_args_list[1].args[0], 'http://127.0.0.1:8181/joint_state?include_low_state=true')
+        self.assertEqual(opted_in.status_code, 200)
+        self.assertEqual(opted_in.json()['low_state']['source'], 'ros2:/uni_edu/low_state')
+        self.assertEqual(opted_in.json()['low_state']['motor_count'], 27)
+
+        provider_payload['low_state']['motor_joint_mapping'] = []
+        with patch.dict(
+            os.environ,
+            {
+                'G1_DISTANCE_PROVIDER_URL': 'http://127.0.0.1:8181/distance/front',
+                'G1_DISTANCE_PROVIDER_TOKEN': 'provider-token',
+            },
+        ), patch.object(server.httpx, 'get', return_value=provider_response):
+            invalid_low_state = client.get(
+                '/api/robot/joint-state?include_low_state=true',
+                headers=headers,
+            )
+        self.assertEqual(invalid_low_state.status_code, 200)
+        self.assertEqual(invalid_low_state.json()['positions_rad'], [0.1] * 23)
+        self.assertEqual(invalid_low_state.json()['low_state']['status'], 'unavailable')
+
     def test_position_calibration_recording_persists_pose_and_requires_every_sample(self):
         with tempfile.TemporaryDirectory() as temp_dir, patch.object(
             server, 'DB_PATH', os.path.join(temp_dir, 'classroom.db')
@@ -1604,7 +1677,7 @@ class ServerClassroomTests(unittest.TestCase):
                 ),
             ]
             metadata = server.G1LowStateCaptureMetadata(
-                source='unitree_sdk2py:rt/lowstate',
+                source='ros2:/uni_edu/low_state',
                 status='recorded',
                 sample_count=1,
                 failed_polls=0,

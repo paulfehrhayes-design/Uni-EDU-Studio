@@ -62,8 +62,9 @@ export class SdkRobotConnection {
     return this.request('/api/robot/status', { cache: 'no-store' });
   }
 
-  async jointState() {
-    return this.request('/api/robot/joint-state', { cache: 'no-store' });
+  async jointState({ includeLowState = false } = {}) {
+    const query = includeLowState ? '?include_low_state=true' : '';
+    return this.request(`/api/robot/joint-state${query}`, { cache: 'no-store' });
   }
 
   async lowState() {
