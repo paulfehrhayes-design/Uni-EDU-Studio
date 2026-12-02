@@ -218,6 +218,14 @@ class RosLidarProviderTests(unittest.TestCase):
         self.assertEqual(payload["topic"], topic)
         self.assertEqual(base64.b64decode(payload["data_base64"]), b"rgb")
 
+        empty_fields_request = Request(
+            f"http://127.0.0.1:{server.server_address[1]}/camera/frame?&topic={topic}&",
+            headers={"Authorization": "Bearer provider-secret"},
+        )
+        with urlopen(empty_fields_request, timeout=2) as response:
+            empty_fields_payload = json.load(response)
+        self.assertEqual(empty_fields_payload["topic"], topic)
+
     def test_joint_state_cache_orders_names_validates_values_and_rejects_stale_samples(self):
         names = [name for name, _ in ros_lidar_provider.JOINT_MOTOR_INDICES]
         cache = JointStateCache()

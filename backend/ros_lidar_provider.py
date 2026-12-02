@@ -1479,7 +1479,7 @@ def serve_http(
                     self.send_error(503, "Camera frame relay is unavailable")
                     return
                 try:
-                    query = parse_qs(parsed_path.query, strict_parsing=True)
+                    query = _parse_nonempty_query_fields(parsed_path.query)
                     topics = query.get("topic", [])
                     if len(topics) != 1:
                         raise ValueError("Exactly one configured camera topic is required.")
