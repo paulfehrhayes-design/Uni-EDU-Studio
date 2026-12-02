@@ -165,3 +165,45 @@ export function solveG1ArmHandTarget(side, handTarget, seed, jointWorkspace) {
   }
   return best;
 }
+
+export function mirrorG1ArmTarget(target, sourceSide) {
+  if (!Array.isArray(target) || target.length !== 10 || target.some((value) => !Number.isFinite(value))) {
+    throw new Error('Arm target must contain ten finite joint values before mirroring.');
+  }
+  if (sourceSide !== 'left' && sourceSide !== 'right') {
+    throw new Error('Arm mirroring source must be left or right.');
+  }
+
+  const sourceOffset = sourceSide === 'left' ? 0 : 5;
+  const destinationOffset = sourceSide === 'left' ? 5 : 0;
+  const mirrored = [...target];
+  const signs = [1, -1, -1, 1, -1];
+  signs.forEach((sign, index) => {
+    mirrored[destinationOffset + index] = target[sourceOffset + index] * sign;
+  });
+  return mirrored;
+}
+
+export function isG1ArmTargetCollisionFree(target) {
+  if (!Array.isArray(target) || target.length !== 10 || target.some((value) => !Number.isFinite(value))) {
+    return false;
+  }
+
+  for (const side of ['left', 'right']) {
+    const offset = side === 'left' ? 0 : 5;
+    const arm = target.slice(offset, offset + 5);
+    if (arm[3] < 0.25 || arm[3] > 1.6) return false;
+    const shoulder = new THREE.Vector3(0, side === 'left' ? 0.10 : -0.10, 0.25);
+    const hand = getG1ArmHandPosition(side, arm);
+    const elbow = shoulder.clone().lerp(hand, 0.55);
+    const insideCore = (point) => (
+      ((point.x * point.x) / (0.20 * 0.20))
+      + ((point.y * point.y) / (0.16 * 0.16))
+      + (((point.z - 0.25) * (point.z - 0.25)) / (0.38 * 0.38))
+      < 1
+    );
+    if (insideCore(elbow) && elbow.distanceTo(shoulder) > 0.06) return false;
+    if (insideCore(hand) && hand.distanceTo(shoulder) > 0.06) return false;
+  }
+  return true;
+}

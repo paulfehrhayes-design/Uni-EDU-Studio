@@ -1,8 +1,10 @@
 import { G1_ARM_JOINT_LIMITS } from './g1ArmJointLimits.js';
+import { isG1ArmTargetCollisionFree } from './g1ArmKinematics.js';
 
-export const ARM_TRAJECTORY_SCHEMA_VERSION = 1;
+export const ARM_TRAJECTORY_SCHEMA_VERSION = 2;
 export const ARM_SDK_TARGET_RATE_HZ = 50;
 export const ARM_MAX_JOINT_SPEED_RAD_PER_SECOND = 0.5;
+export const ARM_CONTROL_PERIOD_SECONDS = 1 / ARM_SDK_TARGET_RATE_HZ;
 export const ARM_PREVIEW_SAMPLE_RATES_HZ = Object.freeze([5, 10, 15, 20, 30, 60]);
 export const ARM_MAX_KEYFRAMES = 128;
 
@@ -30,7 +32,8 @@ function isValidTarget(target) {
     && target.every((position, index) => {
       const [minimum, maximum] = G1_ARM_JOINT_LIMITS[index];
       return Number.isFinite(position) && position >= minimum && position <= maximum;
-    });
+    })
+    && isG1ArmTargetCollisionFree(target);
 }
 
 export function minimumArmTransitionSeconds(from, to) {
@@ -40,7 +43,119 @@ export function minimumArmTransitionSeconds(from, to) {
   const maximumJointDelta = Math.max(...from.map((position, index) => (
     Math.abs(to[index] - position)
   )));
-  return maximumJointDelta / ARM_MAX_JOINT_SPEED_RAD_PER_SECOND;
+  return Math.max(
+    ARM_CONTROL_PERIOD_SECONDS,
+    maximumJointDelta / ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+  );
+}
+
+export function maximumArmJointDelta(from, to) {
+  if (!isValidTarget(from) || !isValidTarget(to)) {
+    throw new Error('Both arm poses must contain ten joint angles within the G1 limits.');
+  }
+  return Math.max(...from.map((position, index) => Math.abs(to[index] - position)));
+}
+
+export function armTransitionDurationForSpeed(from, to, speed) {
+  if (!Number.isFinite(speed) || speed <= 0 || speed > ARM_MAX_JOINT_SPEED_RAD_PER_SECOND) {
+    throw new Error(`Arm transition speed must be above 0 and no greater than ${ARM_MAX_JOINT_SPEED_RAD_PER_SECOND} rad/s.`);
+  }
+  const duration = Math.max(
+    ARM_CONTROL_PERIOD_SECONDS,
+    maximumArmJointDelta(from, to) / speed,
+  );
+  if (duration > 3600) {
+    throw new Error('That speed would require a transition longer than 3600 seconds.');
+  }
+  return duration;
+}
+
+export function armTransitionSpeedForDuration(from, to, duration) {
+  if (!Number.isFinite(duration) || duration <= 0) {
+    throw new Error('Arm transition duration must be positive.');
+  }
+  const maximumJointDelta = maximumArmJointDelta(from, to);
+  return maximumJointDelta === 0
+    ? 0
+    : Math.min(ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, maximumJointDelta / duration);
+}
+
+function createTransitions(keyframes, durations) {
+  return keyframes.map((keyframe, index) => ({
+    id: `transition-${globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${index}`}`,
+    from_keyframe_id: index === 0 ? null : keyframes[index - 1].id,
+    to_keyframe_id: keyframe.id,
+    duration_seconds: durations[index],
+  }));
+}
+
+export function getArmMotionTimeline(workspace) {
+  let time = 0;
+  const transitions = [];
+  const keyframes = workspace.keyframes.map((frame, index) => {
+    const transition = workspace.transitions[index];
+    const transitionStart = time;
+    const arrival = transitionStart + transition.duration_seconds;
+    const holdEnd = arrival + frame.hold_seconds;
+    transitions.push({
+      ...transition,
+      index,
+      start_time_seconds: transitionStart,
+      end_time_seconds: arrival,
+    });
+    time = holdEnd;
+    return {
+      id: frame.id,
+      arrival_time_seconds: arrival,
+      hold_end_time_seconds: holdEnd,
+    };
+  });
+  return { transitions, keyframes, duration_seconds: time };
+}
+
+export function getArmMotionFrameAtTime(workspace, time) {
+  const timeline = getArmMotionTimeline(workspace);
+  const playbackTime = Math.max(0, Math.min(time, timeline.duration_seconds));
+  for (const [index, frame] of workspace.keyframes.entries()) {
+    const transition = timeline.transitions[index];
+    if (playbackTime <= transition.end_time_seconds + 1e-9) {
+      const previousTarget = index > 0
+        ? workspace.keyframes[index - 1].target_rad
+        : DEFAULT_ARM_POSE_RAD;
+      const duration = transition.duration_seconds;
+      const amount = duration > 0
+        ? Math.max(0, Math.min(1, (playbackTime - transition.start_time_seconds) / duration))
+        : 1;
+      const isKeyframe = amount >= 1 - 1e-9;
+      return {
+        time: playbackTime,
+        joints_rad: previousTarget.map((position, jointIndex) => (
+          position + (frame.target_rad[jointIndex] - position) * amount
+        )),
+        keyframe_id: frame.id,
+        transition_id: transition.id,
+        kind: 'transition',
+        is_keyframe: isKeyframe,
+      };
+    }
+    if (playbackTime < timeline.keyframes[index].hold_end_time_seconds - 1e-9) {
+      return {
+        time: playbackTime,
+        joints_rad: [...frame.target_rad],
+        keyframe_id: frame.id,
+        kind: 'hold',
+        hold_start_time_seconds: timeline.keyframes[index].arrival_time_seconds,
+      };
+    }
+  }
+  const last = workspace.keyframes.at(-1);
+  return {
+    time: playbackTime,
+    joints_rad: [...last.target_rad],
+    keyframe_id: last.id,
+    kind: 'keyframe',
+    is_keyframe: true,
+  };
 }
 
 export function createArmMotionWorkspace(
@@ -56,18 +171,19 @@ export function createArmMotionWorkspace(
     throw new Error(`Arm motion must contain between one and ${ARM_MAX_KEYFRAMES} targets.`);
   }
   let previousTarget = DEFAULT_ARM_POSE_RAD;
+  const transitionDurations = [];
   const keyframes = initialTargets.map((target, index) => {
     if (!isValidTarget(target)) {
       throw new Error(`Arm target ${index + 1} has invalid joint values.`);
     }
     const transitionSeconds = targets === null && index === 0
-      ? 0
+      ? ARM_CONTROL_PERIOD_SECONDS
       : Math.max(0.5, minimumArmTransitionSeconds(previousTarget, target));
     previousTarget = target;
+    transitionDurations.push(transitionSeconds);
     return {
       id: `keyframe-${globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${index}`}`,
       target_rad: [...target],
-      transition_seconds: transitionSeconds,
       hold_seconds: holdSecondsByTarget[index] ?? 1,
     };
   });
@@ -77,6 +193,7 @@ export function createArmMotionWorkspace(
     name,
     ...(catalogSource ? { catalog_source: { ...catalogSource } } : {}),
     keyframes,
+    transitions: createTransitions(keyframes, transitionDurations),
     preview_sample_hz: 15,
     ending: {
       behavior: 'release_in_final',
@@ -96,7 +213,37 @@ export function createArmMotionWorkspace(
 }
 
 export function normalizeArmMotionWorkspace(workspace) {
-  const keyframes = workspace.keyframes.map((frame) => ({ ...frame }));
+  const keyframes = workspace.keyframes.map((frame) => {
+    const pose = { ...frame };
+    delete pose.transition_seconds;
+    return { ...pose };
+  });
+  let transitions;
+  if (workspace.schema_version === 1) {
+    let previousTarget = DEFAULT_ARM_POSE_RAD;
+    const durations = keyframes.map((frame, index) => {
+      const duration = Math.max(
+        workspace.keyframes[index].transition_seconds,
+        minimumArmTransitionSeconds(previousTarget, frame.target_rad),
+      );
+      previousTarget = frame.target_rad;
+      return duration;
+    });
+    transitions = createTransitions(keyframes, durations);
+  } else {
+    transitions = workspace.transitions?.map((transition) => ({ ...transition }));
+    if (transitions) {
+      let previousTarget = DEFAULT_ARM_POSE_RAD;
+      transitions = transitions.map((transition, index) => {
+        const duration = Math.max(
+          transition.duration_seconds,
+          minimumArmTransitionSeconds(previousTarget, keyframes[index].target_rad),
+        );
+        previousTarget = keyframes[index].target_rad;
+        return { ...transition, duration_seconds: duration };
+      });
+    }
+  }
   const legacyReturnSeconds = workspace.ending?.behavior === 'return_to_start'
     ? Number(workspace.ending.return_seconds) || 0
     : 0;
@@ -109,7 +256,9 @@ export function normalizeArmMotionWorkspace(workspace) {
   }
   return {
     ...workspace,
+    schema_version: ARM_TRAJECTORY_SCHEMA_VERSION,
     keyframes,
+    transitions,
     ending: { behavior: 'release_in_final' },
   };
 }
@@ -125,22 +274,40 @@ export function validateArmMotionWorkspace(workspace) {
       || workspace.keyframes.length > ARM_MAX_KEYFRAMES) {
     throw new Error(`Arm motion must contain between one and ${ARM_MAX_KEYFRAMES} keyframes.`);
   }
+  if (!Array.isArray(workspace.transitions) || workspace.transitions.length !== workspace.keyframes.length) {
+    throw new Error('Arm motion requires one incoming transition for every pose.');
+  }
   let previousTarget = DEFAULT_ARM_POSE_RAD;
+  let previousFrameId = null;
+  const keyframeIds = new Set();
+  const transitionIds = new Set();
   for (const [index, frame] of workspace.keyframes.entries()) {
-    if (typeof frame.id !== 'string' || !frame.id || !isValidTarget(frame.target_rad)) {
+    if (typeof frame.id !== 'string' || !frame.id || keyframeIds.has(frame.id)
+        || !isValidTarget(frame.target_rad)) {
       throw new Error(`Keyframe ${index + 1} has invalid joint values.`);
     }
+    keyframeIds.add(frame.id);
     if (!Number.isFinite(frame.hold_seconds) || frame.hold_seconds < 0 || frame.hold_seconds > 3600) {
       throw new Error(`Keyframe ${index + 1} hold must be between 0 and 3600 seconds.`);
     }
-    if (!Number.isFinite(frame.transition_seconds) || frame.transition_seconds < 0 || frame.transition_seconds > 3600) {
-      throw new Error(`Keyframe ${index + 1} transition must be between 0 and 3600 seconds.`);
+    const transition = workspace.transitions[index];
+    if (!transition || typeof transition.id !== 'string' || !transition.id || transitionIds.has(transition.id)) {
+      throw new Error(`Transition ${index + 1} has an invalid or duplicate ID.`);
+    }
+    transitionIds.add(transition.id);
+    if (transition.from_keyframe_id !== previousFrameId || transition.to_keyframe_id !== frame.id) {
+      throw new Error(`Transition ${index + 1} must connect the preceding pose to pose ${index + 1}.`);
+    }
+    if (!Number.isFinite(transition.duration_seconds)
+        || transition.duration_seconds < 0 || transition.duration_seconds > 3600) {
+      throw new Error(`Transition ${index + 1} duration must be between 0 and 3600 seconds.`);
     }
     const minimum = minimumArmTransitionSeconds(previousTarget, frame.target_rad);
-    if (frame.transition_seconds + 1e-9 < minimum) {
-      throw new Error(`Keyframe ${index + 1} transition is too short; minimum is ${minimum.toFixed(2)} seconds.`);
+    if (transition.duration_seconds + 1e-9 < minimum) {
+      throw new Error(`Transition ${index + 1} is too short; minimum is ${minimum.toFixed(2)} seconds.`);
     }
     previousTarget = frame.target_rad;
+    previousFrameId = frame.id;
   }
   if (!ARM_PREVIEW_SAMPLE_RATES_HZ.includes(workspace.preview_sample_hz)) {
     throw new Error('Arm preview sample density is unsupported.');
@@ -158,7 +325,7 @@ export function buildArmMotionFrames(workspace) {
   let previousTarget = [...DEFAULT_ARM_POSE_RAD];
   const samplesPerSecond = workspace.preview_sample_hz;
 
-  const appendTransition = (target, duration, keyframeId, kind) => {
+  const appendTransition = (target, duration, keyframeId, transitionId, kind) => {
     const steps = Math.max(1, Math.ceil(duration * samplesPerSecond));
     for (let step = 1; step <= steps; step += 1) {
       const amount = step / steps;
@@ -168,8 +335,10 @@ export function buildArmMotionFrames(workspace) {
           position + (target[index] - position) * amount
         )),
         keyframe_id: keyframeId,
+        transition_id: transitionId,
         kind,
         editable: step === steps,
+        is_keyframe: step === steps,
       });
     }
     time += duration;
@@ -177,25 +346,21 @@ export function buildArmMotionFrames(workspace) {
   };
 
   workspace.keyframes.forEach((keyframe, index) => {
-    if (keyframe.transition_seconds > 0) {
-      appendTransition(keyframe.target_rad, keyframe.transition_seconds, keyframe.id, 'transition');
-    } else if (index === 0) {
-      frames.push({
-        time,
-        joints_rad: [...keyframe.target_rad],
-        keyframe_id: keyframe.id,
-        kind: 'keyframe',
-        editable: true,
-      });
-      previousTarget = [...keyframe.target_rad];
-    }
+    const transition = workspace.transitions[index];
+    appendTransition(
+      keyframe.target_rad,
+      transition.duration_seconds,
+      keyframe.id,
+      transition.id,
+      'transition',
+    );
     if (keyframe.hold_seconds > 0) {
       frames.push({
         time: Number((time + keyframe.hold_seconds).toFixed(4)),
         joints_rad: [...keyframe.target_rad],
         keyframe_id: keyframe.id,
         kind: 'hold',
-        editable: false,
+        hold_start_time_seconds: time,
       });
     }
     time += keyframe.hold_seconds;
@@ -211,36 +376,97 @@ export function promoteArmMotionFrame(workspace, frame) {
   if (workspace.keyframes.length >= ARM_MAX_KEYFRAMES) {
     throw new Error(`Arm motion cannot exceed ${ARM_MAX_KEYFRAMES} keyframes.`);
   }
-  const index = workspace.keyframes.findIndex(({ id }) => id === frame.keyframe_id);
-  const insertAt = index < 0 ? workspace.keyframes.length : index + 1;
-  const previous = workspace.keyframes[Math.max(0, insertAt - 1)];
+  const targetIndex = workspace.keyframes.findIndex(({ id }) => id === frame.keyframe_id);
+  let insertAt;
+  let durations = workspace.transitions.map((transition) => transition.duration_seconds);
+  let keyframes = workspace.keyframes.map((item) => ({ ...item, target_rad: [...item.target_rad] }));
+  let targetDuration = Math.max(0.02, minimumArmTransitionSeconds(DEFAULT_ARM_POSE_RAD, frame.joints_rad));
+
+  if (frame.kind === 'hold' && targetIndex >= 0) {
+    insertAt = targetIndex + 1;
+    const source = keyframes[targetIndex];
+    const timeline = getArmMotionTimeline(workspace);
+    const holdStart = timeline.keyframes[targetIndex].arrival_time_seconds;
+    const elapsed = Number.isFinite(frame.time)
+      ? Math.min(source.hold_seconds, Math.max(0, frame.time - holdStart))
+      : source.hold_seconds / 2;
+    const splitTime = Math.min(
+      source.hold_seconds,
+      Math.max(ARM_CONTROL_PERIOD_SECONDS, elapsed),
+    );
+    const remaining = source.hold_seconds - splitTime;
+    keyframes[targetIndex] = {
+      ...source,
+      hold_seconds: Math.max(0, splitTime - ARM_CONTROL_PERIOD_SECONDS),
+    };
+    targetDuration = ARM_CONTROL_PERIOD_SECONDS;
+    durations.splice(insertAt, 0, targetDuration);
+    if (insertAt < keyframes.length) {
+      keyframes.splice(insertAt, 0, {
+        id: `keyframe-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
+        target_rad: [...frame.joints_rad],
+        hold_seconds: remaining,
+      });
+    } else {
+      keyframes.push({
+        id: `keyframe-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
+        target_rad: [...frame.joints_rad],
+        hold_seconds: remaining,
+      });
+    }
+  } else {
+    const transitionIndex = workspace.transitions.findIndex((transition) => (
+      transition.id === frame.transition_id
+    ));
+    insertAt = transitionIndex >= 0
+      ? transitionIndex
+      : targetIndex < 0 ? keyframes.length : targetIndex + 1;
+    const previous = insertAt === 0
+      ? { target_rad: DEFAULT_ARM_POSE_RAD }
+      : keyframes[insertAt - 1];
+    const destination = keyframes[insertAt];
+    const minimumIncoming = minimumArmTransitionSeconds(previous.target_rad, frame.joints_rad);
+    const minimumOutgoing = destination
+      ? minimumArmTransitionSeconds(frame.joints_rad, destination.target_rad)
+      : 0;
+    const originalDuration = durations[insertAt] ?? 0;
+    if (transitionIndex >= 0 && Number.isFinite(frame.time)) {
+      const timeline = getArmMotionTimeline(workspace);
+      const transition = timeline.transitions[transitionIndex];
+      const elapsed = frame.time - transition.start_time_seconds;
+      targetDuration = Math.max(
+        minimumIncoming,
+        Math.min(
+          workspace.transitions[transitionIndex].duration_seconds - minimumOutgoing,
+          elapsed,
+        ),
+      );
+    } else {
+      targetDuration = Math.max(minimumIncoming, 0.02);
+    }
+    const newFrame = {
+      id: `keyframe-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
+      target_rad: [...frame.joints_rad],
+      hold_seconds: 1,
+    };
+    keyframes.splice(insertAt, 0, newFrame);
+    durations.splice(insertAt, 0, targetDuration);
+    if (insertAt + 1 < keyframes.length) {
+      durations[insertAt + 1] = Math.max(minimumOutgoing, originalDuration - targetDuration);
+    }
+  }
+
   const keyframe = {
-    id: `keyframe-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
-    target_rad: [...frame.joints_rad],
-    transition_seconds: Math.max(
-      minimumArmTransitionSeconds(previous.target_rad, frame.joints_rad),
-      0.02,
-    ),
-    hold_seconds: 1,
+    ...keyframes[insertAt],
   };
+  keyframes[insertAt] = keyframe;
   const next = {
     ...workspace,
-    keyframes: [
-      ...workspace.keyframes.slice(0, insertAt),
-      keyframe,
-      ...workspace.keyframes.slice(insertAt),
-    ],
+    keyframes,
+    transitions: createTransitions(keyframes, durations),
     lifecycle: { test_status: 'untested', test_evidence: null, approved: false, published_command: null },
     editor: { ...workspace.editor, selected_keyframe_id: keyframe.id, is_playing: false },
   };
-  if (insertAt + 1 < next.keyframes.length) {
-    const following = next.keyframes[insertAt + 1];
-    const minFollowing = minimumArmTransitionSeconds(keyframe.target_rad, following.target_rad);
-    next.keyframes[insertAt + 1] = {
-      ...following,
-      transition_seconds: Math.max(following.transition_seconds, minFollowing),
-    };
-  }
   return next;
 }
 
@@ -248,16 +474,18 @@ export function createRobotTrajectoryTargets(workspace) {
   validateArmMotionWorkspace(workspace);
   const targets = [];
   let previousTarget = [...DEFAULT_ARM_POSE_RAD];
-  for (const keyframe of workspace.keyframes) {
+  for (const [index, keyframe] of workspace.keyframes.entries()) {
     const minimum = minimumArmTransitionSeconds(previousTarget, keyframe.target_rad);
-    if (keyframe.transition_seconds + 1e-9 < minimum) {
+    const transition = workspace.transitions[index];
+    if (transition.duration_seconds + 1e-9 < minimum) {
       throw new Error(`Keyframe ${keyframe.id} transition is below the safe minimum.`);
     }
     targets.push({
       target_rad: [...keyframe.target_rad],
-      transition_seconds: keyframe.transition_seconds,
+      transition_seconds: transition.duration_seconds,
       hold_seconds: keyframe.hold_seconds,
       keyframe_id: keyframe.id,
+      transition_id: transition.id,
     });
     previousTarget = keyframe.target_rad;
   }

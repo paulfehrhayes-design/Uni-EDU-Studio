@@ -1,21 +1,35 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, Check, Copy, Download, Pause, Play, Plus, Save, Trash2, Upload, X,
 } from 'lucide-react';
 import ArmUpperBodyPreview3D from './ArmUpperBodyPreview3D.jsx';
 import {
   ARM_MAX_KEYFRAMES,
+  ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
   ARM_PREVIEW_SAMPLE_RATES_HZ,
   DEFAULT_ARM_POSE_RAD,
   G1_ARM_JOINT_NAMES,
+  armTransitionDurationForSpeed,
+  armTransitionSpeedForDuration,
   buildArmMotionFrames,
   createArmMotionWorkspace,
   createRobotTrajectoryTargets,
+  getArmMotionFrameAtTime,
+  getArmMotionTimeline,
+  maximumArmJointDelta,
   minimumArmTransitionSeconds,
   normalizeArmMotionWorkspace,
   promoteArmMotionFrame,
 } from '../sim/g1ArmTrajectory.js';
-import { clampG1ArmJointPosition, G1_ARM_JOINT_LIMITS } from '../sim/g1ArmJointLimits.js';
+import {
+  clampG1ArmJointPosition,
+  G1_ARM_JOINT_LIMITS,
+  roundG1ArmJointPosition,
+} from '../sim/g1ArmJointLimits.js';
+import {
+  isG1ArmTargetCollisionFree,
+  mirrorG1ArmTarget,
+} from '../sim/g1ArmKinematics.js';
 
 const JOINT_LABELS = [
   'Left shoulder pitch', 'Left shoulder roll', 'Left shoulder yaw', 'Left elbow', 'Left wrist roll',
@@ -29,8 +43,8 @@ function resetLifecycle() {
 function updateWorkspace(setWorkspace, updater) {
   setWorkspace((current) => {
     const updated = updater(current);
-    const sameTrajectory = JSON.stringify([current.keyframes, current.ending])
-      === JSON.stringify([updated.keyframes, updated.ending]);
+    const sameTrajectory = JSON.stringify([current.keyframes, current.transitions, current.ending])
+      === JSON.stringify([updated.keyframes, updated.transitions, updated.ending]);
     return {
       ...updated,
       lifecycle: sameTrajectory ? current.lifecycle : resetLifecycle(),
@@ -39,17 +53,38 @@ function updateWorkspace(setWorkspace, updater) {
   });
 }
 
-function ensureSafeTiming(keyframes, ending) {
+function ensureSafeTiming(keyframes, transitions, ending) {
   let previous = DEFAULT_ARM_POSE_RAD;
-  const adjusted = keyframes.map((frame) => {
-    const transition = Math.max(
-      frame.transition_seconds,
+  const durationByFrameId = new Map(
+    transitions.map((transition) => [transition.to_keyframe_id, transition]),
+  );
+  const adjusted = keyframes.map((frame, index) => {
+    const oldTransition = durationByFrameId.get(frame.id);
+    const duration = Math.max(
+      oldTransition?.duration_seconds ?? 0,
       minimumArmTransitionSeconds(previous, frame.target_rad),
     );
     previous = frame.target_rad;
-    return { ...frame, transition_seconds: transition };
+    return {
+      ...frame,
+      transition: {
+        id: oldTransition?.id || `transition-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}-${index}`,
+        from_keyframe_id: index === 0 ? null : keyframes[index - 1].id,
+        to_keyframe_id: frame.id,
+        duration_seconds: duration,
+      },
+    };
   });
-  return { keyframes: adjusted, ending };
+  const safeFrames = adjusted.map((frame) => {
+    const cleanFrame = { ...frame };
+    delete cleanFrame.transition;
+    return cleanFrame;
+  });
+  return {
+    keyframes: safeFrames,
+    transitions: adjusted.map(({ transition }) => transition),
+    ending,
+  };
 }
 
 function saveJsonFile(filename, payload) {
@@ -73,6 +108,7 @@ export default function ArmMotionPlanner({
   fullPage = false,
 }) {
   const [workspace, setWorkspace] = useState(() => createArmMotionWorkspace());
+  const [numericDrafts, setNumericDrafts] = useState({});
   const [savedWorkspaces, setSavedWorkspaces] = useState([]);
   const [selectedId, setSelectedId] = useState(workspace.keyframes[0].id);
   const [playbackTime, setPlaybackTime] = useState(0);
@@ -94,11 +130,42 @@ export default function ArmMotionPlanner({
   const selectedFrame = workspace.keyframes[safeSelectedIndex];
   const previewFrames = useMemo(() => buildArmMotionFrames(workspace), [workspace]);
   const robotTrajectory = useMemo(() => createRobotTrajectoryTargets(workspace), [workspace]);
+  const timeline = useMemo(() => getArmMotionTimeline(workspace), [workspace]);
   const duration = previewFrames.at(-1)?.time || 0;
-  const currentPreviewFrame = previewFrames.reduce((nearest, frame) => (
+  const nearestPreviewFrame = previewFrames.reduce((nearest, frame) => (
     Math.abs(frame.time - playbackTime) < Math.abs(nearest.time - playbackTime) ? frame : nearest
   ), previewFrames[0]);
+  const currentPreviewFrame = getArmMotionFrameAtTime(workspace, playbackTime) || nearestPreviewFrame;
   const canTest = connected && !blocked && !busy && confirmStationary && confirmClear;
+  const setNumericDraft = (key, value) => {
+    setNumericDrafts((current) => ({ ...current, [key]: value }));
+  };
+  const discardNumericDraft = (key) => {
+    setNumericDrafts((current) => {
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+  };
+  const commitNumericDraft = (key, normalize, commit) => {
+    const raw = numericDrafts[key];
+    if (raw === undefined) return;
+    if (raw.trim() === '' || !Number.isFinite(Number(raw))) {
+      setMessage('Enter a valid number before leaving this field.');
+      discardNumericDraft(key);
+      return;
+    }
+    commit(normalize(Number(raw)));
+    discardNumericDraft(key);
+  };
+  const numericInputValue = (key, fallback) => numericDrafts[key] ?? String(fallback);
+  const handleNumericKeyDown = (event, key) => {
+    if (event.key === 'Enter') event.currentTarget.blur();
+    if (event.key === 'Escape') {
+      discardNumericDraft(key);
+      event.currentTarget.blur();
+    }
+  };
 
   useEffect(() => {
     if (!open) return undefined;
@@ -152,36 +219,117 @@ export default function ArmMotionPlanner({
 
   const changePoseJoint = (jointIndex, value) => {
     if (!Number.isFinite(value)) return;
+    const requestedPosition = roundG1ArmJointPosition(jointIndex, value);
     const target = selectedFrame.target_rad.map((position, index) => (
-      index === jointIndex ? clampG1ArmJointPosition(index, value) : position
+      index === jointIndex ? clampG1ArmJointPosition(index, requestedPosition) : position
     ));
+    if (!isG1ArmTargetCollisionFree(target)) {
+      const currentPosition = selectedFrame.target_rad[jointIndex];
+      let safePosition = currentPosition;
+      let unsafePosition = target[jointIndex];
+      for (let attempt = 0; attempt < 24; attempt += 1) {
+        const midpoint = (safePosition + unsafePosition) / 2;
+        const candidate = [...selectedFrame.target_rad];
+        candidate[jointIndex] = midpoint;
+        if (isG1ArmTargetCollisionFree(candidate)) safePosition = midpoint;
+        else unsafePosition = midpoint;
+      }
+      let candidatePosition = roundG1ArmJointPosition(jointIndex, safePosition);
+      const direction = Math.sign(candidatePosition - currentPosition);
+      for (let attempt = 0; attempt < 600 && direction !== 0; attempt += 1) {
+        const candidate = [...selectedFrame.target_rad];
+        candidate[jointIndex] = candidatePosition;
+        if (isG1ArmTargetCollisionFree(candidate)) break;
+        candidatePosition = roundG1ArmJointPosition(
+          jointIndex,
+          candidatePosition - direction * 0.01,
+        );
+      }
+      target[jointIndex] = candidatePosition;
+      if (target[jointIndex] === currentPosition || !isG1ArmTargetCollisionFree(target)) {
+        setMessage('That joint cannot move farther in that direction without a collision.');
+        return;
+      }
+      setMessage('Joint value limited to the nearest collision-free position.');
+    }
     updateWorkspace(setWorkspace, (current) => {
       const frames = current.keyframes.map((frame, index) => (
         index === safeSelectedIndex ? { ...frame, target_rad: target } : frame
       ));
-      const safe = ensureSafeTiming(frames, current.ending);
+      const safe = ensureSafeTiming(frames, current.transitions, current.ending);
       return { ...current, ...safe };
     });
   };
 
+  const mirrorSelectedArm = (sourceSide) => {
+    const target = mirrorG1ArmTarget(selectedFrame.target_rad, sourceSide);
+    if (!isG1ArmTargetCollisionFree(target)) {
+      setMessage('That mirrored pose would move an arm through the robot. The pose was not changed.');
+      return;
+    }
+    updateWorkspace(setWorkspace, (current) => {
+      const frames = current.keyframes.map((frame) => (
+        frame.id === selectedFrame.id ? { ...frame, target_rad: target } : frame
+      ));
+      return { ...current, ...ensureSafeTiming(frames, current.transitions, current.ending) };
+    });
+    setMessage(`Mirrored ${sourceSide} arm to ${sourceSide === 'left' ? 'right' : 'left'} arm in this pose.`);
+  };
+
   const updateFrame = (key, value) => {
-    if (!Number.isFinite(value) || value < 0 || value > 3600) return;
+    if (!Number.isFinite(value)) return;
+    const boundedValue = Math.min(3600, Math.max(0, value));
     updateWorkspace(setWorkspace, (current) => ({
       ...current,
       keyframes: current.keyframes.map((frame, index) => (
         index === safeSelectedIndex
-          ? {
-            ...frame,
-            [key]: key === 'transition_seconds'
-              ? Math.max(value, minimumArmTransitionSeconds(
-                safeSelectedIndex > 0
-                  ? current.keyframes[safeSelectedIndex - 1].target_rad
-                  : DEFAULT_ARM_POSE_RAD,
-                frame.target_rad,
-              ))
-              : value,
-          }
+          ? { ...frame, [key]: boundedValue }
           : frame
+      )),
+    }));
+  };
+
+  const updateTransition = (index, value) => {
+    if (!Number.isFinite(value)) return;
+    updateWorkspace(setWorkspace, (current) => {
+      const previousTarget = index > 0
+        ? current.keyframes[index - 1].target_rad
+        : DEFAULT_ARM_POSE_RAD;
+      const minimum = minimumArmTransitionSeconds(previousTarget, current.keyframes[index].target_rad);
+      const boundedValue = Math.min(3600, Math.max(minimum, value));
+      const transitions = current.transitions.map((item, transitionIndex) => (
+        transitionIndex === index
+          ? { ...item, duration_seconds: boundedValue }
+          : item
+      ));
+      return { ...current, transitions };
+    });
+  };
+
+  const updateTransitionSpeed = (index, speed) => {
+    if (!Number.isFinite(speed)) return;
+    const from = index > 0
+      ? workspace.keyframes[index - 1].target_rad
+      : DEFAULT_ARM_POSE_RAD;
+    const minimumSpeed = Math.max(
+      Number.EPSILON,
+      maximumArmJointDelta(from, workspace.keyframes[index].target_rad) / 3600,
+    );
+    const boundedSpeed = Math.min(
+      ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+      Math.max(minimumSpeed, speed),
+    );
+    const duration = armTransitionDurationForSpeed(
+      from,
+      workspace.keyframes[index].target_rad,
+      boundedSpeed,
+    );
+    updateWorkspace(setWorkspace, (current) => ({
+      ...current,
+      transitions: current.transitions.map((transition, transitionIndex) => (
+        transitionIndex === index
+          ? { ...transition, duration_seconds: duration }
+          : transition
       )),
     }));
   };
@@ -192,20 +340,21 @@ export default function ArmMotionPlanner({
     const newFrame = {
       id: `keyframe-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
       target_rad: duplicate ? [...source.target_rad] : [...DEFAULT_ARM_POSE_RAD],
-      transition_seconds: duplicate ? 1 : 0,
       hold_seconds: 1,
     };
     const frames = [...workspace.keyframes];
     const nextIndex = safeSelectedIndex + 1;
     frames.splice(nextIndex, 0, newFrame);
-    const previous = nextIndex > 0 ? frames[nextIndex - 1].target_rad : DEFAULT_ARM_POSE_RAD;
-    newFrame.transition_seconds = Math.max(
-      newFrame.transition_seconds,
-      minimumArmTransitionSeconds(previous, newFrame.target_rad),
-    );
+    const transitions = [...workspace.transitions];
+    transitions.splice(nextIndex, 0, {
+      id: `transition-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
+      from_keyframe_id: null,
+      to_keyframe_id: newFrame.id,
+      duration_seconds: duplicate ? 1 : 0,
+    });
     updateWorkspace(setWorkspace, (current) => ({
       ...current,
-      ...ensureSafeTiming(frames, current.ending),
+      ...ensureSafeTiming(frames, transitions, current.ending),
     }));
     setSelectedId(newFrame.id);
   };
@@ -216,17 +365,18 @@ export default function ArmMotionPlanner({
     updateWorkspace(setWorkspace, (current) => {
       const frames = [...current.keyframes];
       [frames[safeSelectedIndex], frames[nextIndex]] = [frames[nextIndex], frames[safeSelectedIndex]];
-      return { ...current, ...ensureSafeTiming(frames, current.ending) };
+      return { ...current, ...ensureSafeTiming(frames, current.transitions, current.ending) };
     });
   };
 
   const removeFrame = () => {
     if (workspace.keyframes.length <= 1) return;
     const frames = workspace.keyframes.filter((frame) => frame.id !== selectedId);
+    const transitions = workspace.transitions.filter((transition) => transition.to_keyframe_id !== selectedId);
     const next = frames[Math.min(safeSelectedIndex, frames.length - 1)];
     updateWorkspace(setWorkspace, (current) => ({
       ...current,
-      ...ensureSafeTiming(frames, current.ending),
+      ...ensureSafeTiming(frames, transitions, current.ending),
     }));
     setSelectedId(next.id);
   };
@@ -280,7 +430,7 @@ export default function ArmMotionPlanner({
         body: JSON.stringify({
           targets_rad: robotTrajectory.targets
             .map((target) => target.target_rad),
-          transition_seconds: workspace.keyframes.map((frame) => frame.transition_seconds),
+          transition_seconds: workspace.transitions.map((transition) => transition.duration_seconds),
           hold_seconds_by_target: workspace.keyframes.map((frame) => frame.hold_seconds),
           candidate_id: workspace.id,
           catalog_id: workspace.catalog_source?.id || null,
@@ -445,9 +595,10 @@ export default function ArmMotionPlanner({
             ? clampG1ArmJointPosition(index, position + delta)
             : position
         ));
+        if (!isG1ArmTargetCollisionFree(target)) return frame;
         return { ...frame, target_rad: target };
       });
-      return { ...current, ...ensureSafeTiming(frames, current.ending) };
+      return { ...current, ...ensureSafeTiming(frames, current.transitions, current.ending) };
     });
   };
 
@@ -580,7 +731,7 @@ export default function ArmMotionPlanner({
                   {playing ? 'Pause' : 'Play'}
                 </button>
                 <span className="text-[11px] text-slate-300">
-                  Sample {previewFrames.indexOf(currentPreviewFrame) + 1} of {previewFrames.length}
+                  Sample {previewFrames.indexOf(nearestPreviewFrame) + 1} of {previewFrames.length}
                 </span>
                 <button
                   type="button"
@@ -590,7 +741,7 @@ export default function ArmMotionPlanner({
                     setSelectedId(promoted.editor.selected_keyframe_id);
                     setMessage('Generated sample promoted to an editable keyframe.');
                   }}
-                  disabled={workspace.keyframes.length >= ARM_MAX_KEYFRAMES}
+                  disabled={workspace.keyframes.length >= ARM_MAX_KEYFRAMES || currentPreviewFrame.is_keyframe}
                   className="ml-auto rounded border border-cyan-300/50 px-2 py-1 text-[11px] disabled:opacity-40"
                 >
                   Edit this generated sample
@@ -604,36 +755,50 @@ export default function ArmMotionPlanner({
               <h2 className="text-sm font-bold text-slate-900">Pose controls</h2>
               <span className="text-xs text-slate-500">Pose {safeSelectedIndex + 1} of {workspace.keyframes.length}</span>
             </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => mirrorSelectedArm('left')}
+                disabled={busy}
+                aria-label={`Mirror left arm to right in pose ${safeSelectedIndex + 1}`}
+                className="rounded border border-cyan-700 px-2.5 py-1.5 text-xs font-medium text-cyan-900 hover:bg-cyan-50 disabled:opacity-50"
+              >
+                Left → right
+              </button>
+              <button
+                type="button"
+                onClick={() => mirrorSelectedArm('right')}
+                disabled={busy}
+                aria-label={`Mirror right arm to left in pose ${safeSelectedIndex + 1}`}
+                className="rounded border border-cyan-700 px-2.5 py-1.5 text-xs font-medium text-cyan-900 hover:bg-cyan-50 disabled:opacity-50"
+              >
+                Right → left
+              </button>
+            </div>
             <div className="grid grid-cols-2 gap-2">
-              <label className="text-xs font-medium text-slate-700">
-                Transition (seconds)
-                <input
-                  type="number" min={minimumArmTransitionSeconds(
-                    safeSelectedIndex > 0 ? workspace.keyframes[safeSelectedIndex - 1].target_rad : DEFAULT_ARM_POSE_RAD,
-                    selectedFrame.target_rad,
-                  ).toFixed(2)}
-                  max="3600" step="0.1" value={selectedFrame.transition_seconds}
-                  onChange={(event) => updateFrame('transition_seconds', event.target.valueAsNumber)}
-                  className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-slate-900"
-                />
-              </label>
+              <p className="self-center text-xs text-slate-600">
+                Arrives at {timeline.keyframes[safeSelectedIndex].arrival_time_seconds.toFixed(2)}s.
+                Edit its incoming transition in the timeline.
+              </p>
               <label className="text-xs font-medium text-slate-700">
                 {safeSelectedIndex === workspace.keyframes.length - 1
                   ? 'Hold final pose before release (seconds)'
                   : 'Hold pose (seconds)'}
                 <input
-                  type="number" min="0" max="3600" step="0.1" value={selectedFrame.hold_seconds}
-                  onChange={(event) => updateFrame('hold_seconds', event.target.valueAsNumber)}
+                  type="text" inputMode="decimal" min="0" max="3600" step="0.1"
+                  value={numericInputValue(`hold-${selectedFrame.id}`, selectedFrame.hold_seconds)}
+                  onFocus={(event) => event.currentTarget.select()}
+                  onChange={(event) => setNumericDraft(`hold-${selectedFrame.id}`, event.target.value)}
+                  onBlur={() => commitNumericDraft(
+                    `hold-${selectedFrame.id}`,
+                    (value) => Math.min(3600, Math.max(0, value)),
+                    (value) => updateFrame('hold_seconds', value),
+                  )}
+                  onKeyDown={(event) => handleNumericKeyDown(event, `hold-${selectedFrame.id}`)}
                   className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-slate-900"
                 />
               </label>
             </div>
-            <p className="text-[11px] text-slate-500">
-              Minimum safe transition: {minimumArmTransitionSeconds(
-                safeSelectedIndex > 0 ? workspace.keyframes[safeSelectedIndex - 1].target_rad : DEFAULT_ARM_POSE_RAD,
-                selectedFrame.target_rad,
-              ).toFixed(2)} seconds (0.5 rad/s joint-speed ceiling).
-            </p>
 
             <div className="grid grid-cols-2 gap-x-3 gap-y-2">
               {JOINT_LABELS.map((label, jointIndex) => {
@@ -649,8 +814,25 @@ export default function ArmMotionPlanner({
                       className="w-full accent-cyan-700"
                     />
                     <input
-                      type="number" min={minimum} max={maximum} step="0.01" value={value}
-                      onChange={(event) => changePoseJoint(jointIndex, event.target.valueAsNumber)}
+                      type="text" inputMode="decimal" min={minimum} max={maximum} step="0.01"
+                      value={numericInputValue(`joint-${selectedFrame.id}-${jointIndex}`, value.toFixed(2))}
+                      onFocus={(event) => event.currentTarget.select()}
+                      onChange={(event) => setNumericDraft(
+                        `joint-${selectedFrame.id}-${jointIndex}`,
+                        event.target.value,
+                      )}
+                      onBlur={() => commitNumericDraft(
+                        `joint-${selectedFrame.id}-${jointIndex}`,
+                        (nextValue) => roundG1ArmJointPosition(jointIndex, nextValue),
+                        (nextValue) => changePoseJoint(
+                          jointIndex,
+                          nextValue,
+                        ),
+                      )}
+                      onKeyDown={(event) => handleNumericKeyDown(
+                        event,
+                        `joint-${selectedFrame.id}-${jointIndex}`,
+                      )}
                       className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-slate-900"
                     />
                   </label>
@@ -685,19 +867,119 @@ export default function ArmMotionPlanner({
               <button type="button" onClick={() => moveFrame(1)} disabled={safeSelectedIndex === workspace.keyframes.length - 1} aria-label="Move pose later" className="rounded-md border border-slate-300 bg-white p-1.5 text-slate-800 hover:bg-slate-100 disabled:opacity-40"><ArrowDown size={14} /></button>
               <button type="button" onClick={removeFrame} disabled={workspace.keyframes.length <= 1} className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-white px-2.5 py-1.5 text-xs text-rose-700 hover:bg-rose-50 disabled:opacity-40"><Trash2 size={13} /> Delete</button>
             </div>
+            <p className="mt-2 text-[11px] text-slate-600">
+              Set movement time on each transition segment; set pauses on poses. Arrival times are calculated from both.
+              Set either transition duration or peak joint speed. Speed is capped at 0.5 rad/s by the arm SDK.
+            </p>
             <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
-              {workspace.keyframes.map((frame, index) => (
-                <button
-                  type="button"
-                  key={frame.id}
-                  onClick={() => selectKeyframe(frame)}
-                  aria-pressed={frame.id === selectedId}
-                  className={`min-w-36 rounded-lg border px-3 py-2 text-left text-xs shadow-sm transition-colors ${frame.id === selectedId ? 'border-cyan-700 bg-cyan-50 ring-1 ring-cyan-700/20' : 'border-slate-200 bg-white hover:border-slate-400'}`}
-                >
-                  <span className="block font-semibold text-slate-900">Pose {index + 1}</span>
-                  <span className="mt-1 block text-[10px] text-slate-600">{frame.transition_seconds.toFixed(1)}s move <span aria-hidden="true">·</span> {frame.hold_seconds.toFixed(1)}s hold</span>
-                </button>
-              ))}
+              {workspace.keyframes.map((frame, index) => {
+                const fromTarget = index > 0
+                  ? workspace.keyframes[index - 1].target_rad
+                  : DEFAULT_ARM_POSE_RAD;
+                const maximumJointDelta = maximumArmJointDelta(fromTarget, frame.target_rad);
+                const transitionSpeed = armTransitionSpeedForDuration(
+                  fromTarget,
+                  frame.target_rad,
+                  workspace.transitions[index].duration_seconds,
+                );
+                return (
+                  <Fragment key={frame.id}>
+                  <div className="min-w-56 rounded-lg border border-cyan-200 bg-cyan-50 p-2 text-xs">
+                    <span className="block font-semibold text-cyan-950">
+                      {index === 0 ? 'Start' : `Pose ${index}`} → Pose {index + 1}
+                    </span>
+                    <div className="mt-1 grid grid-cols-2 gap-1">
+                      <label className="block text-[10px] text-slate-700">
+                        Move (seconds)
+                        <input
+                          type="text" inputMode="decimal" min={minimumArmTransitionSeconds(
+                            fromTarget,
+                            frame.target_rad,
+                          ).toFixed(2)}
+                          max="3600" step="0.01"
+                          value={numericInputValue(
+                            `duration-${workspace.transitions[index].id}`,
+                            workspace.transitions[index].duration_seconds.toFixed(2),
+                          )}
+                          onFocus={(event) => event.currentTarget.select()}
+                          onChange={(event) => setNumericDraft(
+                            `duration-${workspace.transitions[index].id}`,
+                            event.target.value,
+                          )}
+                          onBlur={() => commitNumericDraft(
+                            `duration-${workspace.transitions[index].id}`,
+                            (value) => Math.min(
+                              3600,
+                              Math.max(
+                                minimumArmTransitionSeconds(fromTarget, frame.target_rad),
+                                value,
+                              ),
+                            ),
+                            (value) => updateTransition(index, value),
+                          )}
+                          onKeyDown={(event) => handleNumericKeyDown(
+                            event,
+                            `duration-${workspace.transitions[index].id}`,
+                          )}
+                          aria-label={`Transition to pose ${index + 1} duration in seconds`}
+                          className="mt-0.5 w-full rounded border border-cyan-200 bg-white px-2 py-1 text-slate-900"
+                        />
+                      </label>
+                      <label className="block text-[10px] text-slate-700">
+                        Peak rate (rad/s)
+                        <input
+                          type="text" inputMode="decimal"
+                          min={maximumJointDelta > 0 ? Math.max(0.000001, maximumJointDelta / 3600) : 0}
+                          max={ARM_MAX_JOINT_SPEED_RAD_PER_SECOND}
+                          step="any"
+                          value={numericInputValue(
+                            `speed-${workspace.transitions[index].id}`,
+                            transitionSpeed === 0 ? '0' : String(Number(transitionSpeed.toPrecision(4))),
+                          )}
+                          disabled={maximumJointDelta === 0}
+                          onFocus={(event) => event.currentTarget.select()}
+                          onChange={(event) => setNumericDraft(
+                            `speed-${workspace.transitions[index].id}`,
+                            event.target.value,
+                          )}
+                          onBlur={() => commitNumericDraft(
+                            `speed-${workspace.transitions[index].id}`,
+                            (speed) => Math.min(
+                              ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+                              Math.max(
+                                maximumJointDelta / 3600,
+                                speed,
+                              ),
+                            ),
+                            (speed) => updateTransitionSpeed(index, speed),
+                          )}
+                          onKeyDown={(event) => handleNumericKeyDown(
+                            event,
+                            `speed-${workspace.transitions[index].id}`,
+                          )}
+                          aria-label={`Transition to pose ${index + 1} peak joint speed in radians per second`}
+                          className="mt-0.5 w-full rounded border border-cyan-200 bg-white px-2 py-1 text-slate-900 disabled:bg-slate-100"
+                        />
+                      </label>
+                    </div>
+                    <span className="mt-1 block text-[10px] text-slate-600">
+                      Arrives {timeline.keyframes[index].arrival_time_seconds.toFixed(2)}s
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => selectKeyframe(frame)}
+                    aria-pressed={frame.id === selectedId}
+                    className={`min-w-36 rounded-lg border px-3 py-2 text-left text-xs shadow-sm transition-colors ${frame.id === selectedId ? 'border-cyan-700 bg-cyan-50 ring-1 ring-cyan-700/20' : 'border-slate-200 bg-white hover:border-slate-400'}`}
+                  >
+                    <span className="block font-semibold text-slate-900">Pose {index + 1}</span>
+                    <span className="mt-1 block text-[10px] text-slate-600">
+                      Hold {frame.hold_seconds.toFixed(1)}s · {timeline.keyframes[index].arrival_time_seconds.toFixed(2)}s
+                    </span>
+                  </button>
+                  </Fragment>
+                );
+              })}
             </div>
           </section>
         </div>

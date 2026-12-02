@@ -18,3 +18,38 @@ export function clampG1ArmJointPosition(jointIndex, position) {
   }
   return Math.min(maximum, Math.max(minimum, position));
 }
+
+export function roundG1ArmJointPosition(jointIndex, position) {
+  const [minimum, maximum] = G1_ARM_JOINT_LIMITS[jointIndex] || [];
+  if (!Number.isFinite(position) || !Number.isFinite(minimum) || !Number.isFinite(maximum)) {
+    return position;
+  }
+  const rounded = Math.round((position + Math.sign(position) * Number.EPSILON) * 100) / 100;
+  const minimumAtHundredth = Math.ceil(minimum * 100) / 100;
+  const maximumAtHundredth = Math.floor(maximum * 100) / 100;
+  return Math.min(maximumAtHundredth, Math.max(minimumAtHundredth, rounded));
+}
+
+export function normalizeG1ArmTarget(target) {
+  if (!Array.isArray(target) || target.length !== G1_ARM_JOINT_LIMITS.length) {
+    throw new Error(`Arm target must contain exactly ${G1_ARM_JOINT_LIMITS.length} joint positions.`);
+  }
+  return target.map((position, jointIndex) => {
+    if (!Number.isFinite(position)) {
+      throw new Error(`Arm target joint ${jointIndex + 1} must be finite.`);
+    }
+    return clampG1ArmJointPosition(jointIndex, position);
+  });
+}
+
+export function applyG1ArmJointDelta(target, jointIndex, delta) {
+  if (!Array.isArray(target) || target.length !== G1_ARM_JOINT_LIMITS.length) {
+    throw new Error('Arm target must contain exactly ten joint positions.');
+  }
+  const normalized = normalizeG1ArmTarget(target);
+  if (!G1_ARM_JOINT_LIMITS[jointIndex] || !Number.isFinite(delta)) {
+    return normalized;
+  }
+  normalized[jointIndex] = clampG1ArmJointPosition(jointIndex, normalized[jointIndex] + delta);
+  return normalized;
+}

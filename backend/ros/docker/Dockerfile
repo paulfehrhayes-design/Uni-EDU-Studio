@@ -56,6 +56,7 @@ COPY backend/ros/mid360_launch.py /opt/uni-edu/ros/mid360_launch.py
 COPY backend/ros/g1_sensor_runtime.launch.py /opt/uni-edu/ros/g1_sensor_runtime.launch.py
 COPY backend/ros/g1_joint_state_bridge.py /opt/uni-edu/ros/g1_joint_state_bridge.py
 COPY backend/ros/g1_joint_state.py /opt/uni-edu/ros/g1_joint_state.py
+COPY backend/g1_low_state.py /opt/uni-edu/g1_low_state.py
 COPY backend/ros_lidar_provider.py /opt/uni-edu/ros_lidar_provider.py
 COPY backend/sensor_calibration.py /opt/uni-edu/sensor_calibration.py
 COPY vendor/DUET/src/assets/robots/unitree_g1/xmls/g1_23dof.xml /opt/uni-edu/g1_23dof.xml

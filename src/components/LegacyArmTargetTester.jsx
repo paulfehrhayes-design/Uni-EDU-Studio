@@ -5,8 +5,13 @@ import {
 import {
   clampG1ArmJointPosition,
   G1_ARM_JOINT_LIMITS,
+  roundG1ArmJointPosition,
 } from '../sim/g1ArmJointLimits.js';
 import { createArmMotionWorkspace } from '../sim/g1ArmTrajectory.js';
+import {
+  isG1ArmTargetCollisionFree,
+  mirrorG1ArmTarget,
+} from '../sim/g1ArmKinematics.js';
 
 const JOINT_NAMES = [
   'Left shoulder pitch',
@@ -22,7 +27,7 @@ const JOINT_NAMES = [
 ];
 
 const candidates = getLegacyArmMotionCandidates();
-const candidateById = new Map(candidates.map((candidate) => [candidate.id, candidate]));
+const candidateById = new Map(candidates.map((candidate) => [candidate.catalog_id, candidate]));
 const firstCandidate = candidates[0];
 const MAX_TARGETS = 32;
 
@@ -32,7 +37,7 @@ export default function LegacyArmTargetTester({
   blocked = false,
   onOpenPlanner,
 }) {
-  const [candidateId, setCandidateId] = useState(firstCandidate.id);
+  const [candidateId, setCandidateId] = useState(firstCandidate.catalog_id);
   const [targets, setTargets] = useState(() => firstCandidate.targets.map((target) => [...target]));
   const [confirmRobotStationary, setConfirmRobotStationary] = useState(false);
   const [confirmArmAreaClear, setConfirmArmAreaClear] = useState(false);
@@ -53,25 +58,52 @@ export default function LegacyArmTargetTester({
   const chooseCandidate = (nextCandidateId) => {
     const candidate = candidateById.get(nextCandidateId);
     setCandidateId(nextCandidateId);
-    setTargets(candidate.targets.map((nextTarget) => [...nextTarget]));
+    if (candidate) {
+      setTargets(candidate.targets.map((nextTarget) => [...nextTarget]));
+    }
     setReport(null);
     setSaved(false);
     setMessage('');
   };
 
   const updateTarget = (targetIndex, jointIndex, value) => {
-    setTargets((current) => current.map((positions, index) => (
+    setTargets((current) => {
+      const next = current.map((positions, index) => (
       index !== targetIndex
         ? positions
         : positions.map((position, positionIndex) => (
           positionIndex === jointIndex
-            ? (value === '' ? '' : Number(value))
+          ? (value === '' ? '' : roundG1ArmJointPosition(jointIndex, Number(value)))
             : position
         ))
+      ));
+      if (isG1ArmTargetCollisionFree(next[targetIndex].map((position) => (
+        typeof position === 'number' ? position : 0
+      )))) {
+        setMessage('');
+        return next;
+      }
+      setMessage('That pose would move an arm through the robot. The joint was not changed.');
+      return current;
+    });
+    setCandidateId('custom:sequence');
+    setReport(null);
+    setSaved(false);
+  };
+
+  const mirrorArm = (targetIndex, sourceSide) => {
+    const target = mirrorG1ArmTarget(targets[targetIndex], sourceSide);
+    if (!isG1ArmTargetCollisionFree(target)) {
+      setMessage('That mirrored pose would move an arm through the robot. The waypoint was not changed.');
+      return;
+    }
+    setTargets((current) => current.map((positions, index) => (
+      index === targetIndex ? target : positions
     )));
     setCandidateId('custom:sequence');
     setReport(null);
     setSaved(false);
+    setMessage(`Mirrored ${sourceSide} arm to ${sourceSide === 'left' ? 'right' : 'left'} arm in waypoint ${targetIndex + 1}.`);
   };
 
   const addWaypoint = () => {
@@ -218,6 +250,7 @@ export default function LegacyArmTargetTester({
           disabled={busy}
           className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-2"
         >
+          <option value="custom:sequence">Custom arm sequence</option>
           {[
             ['DUET poses', candidates.filter(({ catalog_id: id }) => id.startsWith('duet:pose:'))],
             ['DUET gestures', candidates.filter(({ catalog_id: id }) => id.startsWith('duet:gesture:'))],
@@ -246,15 +279,35 @@ export default function LegacyArmTargetTester({
               <h4 id={`legacy-arm-waypoint-${targetIndex}`} className="text-xs font-semibold text-slate-800">
                 Waypoint {targetIndex + 1}
               </h4>
-              <button
-                type="button"
-                onClick={() => removeWaypoint(targetIndex)}
-                disabled={busy || targets.length <= 1}
-                aria-label={`Remove waypoint ${targetIndex + 1}`}
-                className="rounded border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 disabled:opacity-50"
-              >
-                Remove
-              </button>
+              <div className="flex flex-wrap justify-end gap-1">
+                <button
+                  type="button"
+                  onClick={() => mirrorArm(targetIndex, 'left')}
+                  disabled={busy}
+                  aria-label={`Mirror left arm to right in waypoint ${targetIndex + 1}`}
+                  className="rounded border border-cyan-700 px-2 py-1 text-[11px] font-medium text-cyan-900 disabled:opacity-50"
+                >
+                  Left → right
+                </button>
+                <button
+                  type="button"
+                  onClick={() => mirrorArm(targetIndex, 'right')}
+                  disabled={busy}
+                  aria-label={`Mirror right arm to left in waypoint ${targetIndex + 1}`}
+                  className="rounded border border-cyan-700 px-2 py-1 text-[11px] font-medium text-cyan-900 disabled:opacity-50"
+                >
+                  Right → left
+                </button>
+                <button
+                  type="button"
+                  onClick={() => removeWaypoint(targetIndex)}
+                  disabled={busy || targets.length <= 1}
+                  aria-label={`Remove waypoint ${targetIndex + 1}`}
+                  className="rounded border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 disabled:opacity-50"
+                >
+                  Remove
+                </button>
+              </div>
             </div>
             <div className="mt-2 grid gap-2 sm:grid-cols-2">
               {JOINT_NAMES.map((name, jointIndex) => (
@@ -265,7 +318,7 @@ export default function LegacyArmTargetTester({
                     step="0.01"
                     min={G1_ARM_JOINT_LIMITS[jointIndex][0]}
                     max={G1_ARM_JOINT_LIMITS[jointIndex][1]}
-                    value={target[jointIndex]}
+                    value={Number.isFinite(target[jointIndex]) ? target[jointIndex].toFixed(2) : target[jointIndex]}
                     onChange={(event) => updateTarget(targetIndex, jointIndex, event.target.value)}
                     onBlur={(event) => {
                       const value = event.currentTarget.valueAsNumber;

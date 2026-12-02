@@ -36,6 +36,14 @@ const INITIAL_VIEW = Object.freeze({
 });
 const INITIAL_POSE = Object.freeze([0.35, 0.18, 0, 0.87, 0, 0.35, -0.18, 0, 0.87, 0]);
 
+function getJointLabel(name) {
+  return name
+    .replace(/_joint$/, '')
+    .split('_')
+    .map((word) => word[0].toUpperCase() + word.slice(1))
+    .join(' ');
+}
+
 function visibleRobotBounds(robot) {
   const bounds = new THREE.Box3();
   robot.updateWorldMatrix(true, true);
@@ -66,6 +74,7 @@ function applyArmPose(joints, targets) {
   });
 }
 
+
 function addJointHandles(joints) {
   const handles = [];
   G1_ARM_JOINT_NAMES.forEach((name) => {
@@ -73,29 +82,53 @@ function addJointHandles(joints) {
     if (!joint) return;
     const color = name.startsWith('left_') ? 0x0284c7 : 0xdb2777;
     const handle = new THREE.Mesh(
-      new THREE.SphereGeometry(0.045, 18, 14),
+      new THREE.SphereGeometry(0.034, 24, 18),
       new THREE.MeshStandardMaterial({
         color,
         emissive: color,
-        emissiveIntensity: 0.14,
-        roughness: 0.28,
-        metalness: 0.08,
+        emissiveIntensity: 0.2,
+        roughness: 0.2,
+        metalness: 0.04,
       }),
     );
     handle.name = `arm-joint-handle-${name}`;
     handle.userData.armJointName = name;
+    handle.userData.label = getJointLabel(name);
     handle.userData.baseColor = color;
     handle.renderOrder = 5;
-    const side = name.startsWith('left_') ? -1 : 1;
+    const side = name.startsWith('left_') ? 1 : -1;
+    if (name.includes('shoulder_pitch')) handle.position.set(side * 0.075, 0, 0.015);
     if (name.includes('shoulder_roll')) handle.position.set(0, 0.075, 0.025);
-    if (name.includes('shoulder_yaw')) handle.position.set(0, -0.075, 0.025);
-    if (name.includes('elbow')) handle.position.set(0, -0.025, 0);
+    if (name.includes('shoulder_yaw')) handle.position.set(side * 0.012, 0.025, 0.015);
+    if (name.includes('elbow')) handle.position.set(side * 0.025, -0.035, 0.015);
     if (name.includes('wrist_roll')) handle.position.set(0, -0.075, 0);
-    handle.position.x += side * 0.012;
+    if (!name.includes('shoulder_yaw')) handle.position.x += side * 0.012;
     joint.add(handle);
     handles.push(handle);
   });
   return handles;
+}
+
+function getJointHandleAtPointer(handles, camera, canvas, event) {
+  const bounds = canvas.getBoundingClientRect();
+  const worldPosition = new THREE.Vector3();
+  let closestHandle = null;
+  let closestDistance = 28;
+
+  handles.forEach((handle) => {
+    handle.getWorldPosition(worldPosition);
+    worldPosition.project(camera);
+    if (worldPosition.z < -1 || worldPosition.z > 1) return;
+    const screenX = bounds.left + ((worldPosition.x + 1) / 2) * bounds.width;
+    const screenY = bounds.top + ((1 - worldPosition.y) / 2) * bounds.height;
+    const distance = Math.hypot(event.clientX - screenX, event.clientY - screenY);
+    if (distance < closestDistance) {
+      closestDistance = distance;
+      closestHandle = handle;
+    }
+  });
+
+  return closestHandle;
 }
 
 export default function ArmUpperBodyPreview3D({
@@ -103,6 +136,7 @@ export default function ArmUpperBodyPreview3D({
   onJointChange,
 }) {
   const [renderError, setRenderError] = useState('');
+  const [activeJointLabel, setActiveJointLabel] = useState('');
   const mountRef = useRef(null);
   const targetsRef = useRef(targets);
   const changeCallbackRef = useRef(onJointChange);
@@ -111,6 +145,8 @@ export default function ArmUpperBodyPreview3D({
   const cameraRef = useRef(null);
   const pointerStatesRef = useRef(new Map());
   const jointDragRef = useRef(null);
+  const hoveredHandleRef = useRef(null);
+  const selectedHandleRef = useRef(null);
 
   useEffect(() => {
     targetsRef.current = targets;
@@ -205,35 +241,31 @@ export default function ArmUpperBodyPreview3D({
       updateCamera();
     };
 
-    const raycaster = new THREE.Raycaster();
-    const pointer = new THREE.Vector2();
-
     const resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(mount);
     resize();
 
-    const setPointerRay = (event) => {
-      const rect = renderer.domElement.getBoundingClientRect();
-      pointer.set(
-        ((event.clientX - rect.left) / rect.width) * 2 - 1,
-        -((event.clientY - rect.top) / rect.height) * 2 + 1,
-      );
-      raycaster.setFromCamera(pointer, camera);
-    };
-
     const onPointerDown = (event) => {
       renderer.domElement.focus({ preventScroll: true });
-      setPointerRay(event);
-      const hit = raycaster.intersectObjects(handles, false)[0];
-      if (hit && event.button === 0) {
-        const handle = hit.object;
+      const handle = getJointHandleAtPointer(handles, camera, renderer.domElement, event);
+      if (handle && event.button === 0) {
+        const wasSelected = selectedHandleRef.current === handle;
+        if (selectedHandleRef.current && selectedHandleRef.current !== handle) {
+          selectedHandleRef.current.scale.setScalar(1);
+          selectedHandleRef.current.material.emissiveIntensity = 0.2;
+        }
+        selectedHandleRef.current = handle;
+        setActiveJointLabel(handle.userData.label);
         const material = handle.material;
-        material.emissiveIntensity = 0.6;
+        material.emissiveIntensity = 0.85;
+        handle.scale.setScalar(1.28);
         jointDragRef.current = {
           jointName: handle.userData.armJointName,
           pointerId: event.pointerId,
           lastX: event.clientX,
           lastY: event.clientY,
+          wasSelected,
+          moved: false,
           handle,
         };
         renderer.domElement.style.cursor = 'grabbing';
@@ -242,6 +274,13 @@ export default function ArmUpperBodyPreview3D({
         return;
       }
 
+      if (selectedHandleRef.current) {
+        selectedHandleRef.current.scale.setScalar(1);
+        selectedHandleRef.current.material.emissiveIntensity = 0.2;
+        selectedHandleRef.current = null;
+        hoveredHandleRef.current = null;
+        setActiveJointLabel('');
+      }
       pointerStatesRef.current.set(event.pointerId, {
         x: event.clientX,
         y: event.clientY,
@@ -257,13 +296,31 @@ export default function ArmUpperBodyPreview3D({
         const delta = ((jointDrag.lastY - event.clientY) + (event.clientX - jointDrag.lastX)) * 0.006;
         jointDrag.lastX = event.clientX;
         jointDrag.lastY = event.clientY;
-        if (delta) changeCallbackRef.current?.(jointDrag.jointName, delta);
+        if (delta) {
+          jointDrag.moved = true;
+          changeCallbackRef.current?.(jointDrag.jointName, delta);
+        }
         event.preventDefault();
         return;
       }
 
       const previous = pointerStatesRef.current.get(event.pointerId);
-      if (!previous) return;
+      if (!previous) {
+        const hoveredHandle = getJointHandleAtPointer(handles, camera, renderer.domElement, event);
+        const previousHandle = hoveredHandleRef.current;
+        if (previousHandle !== hoveredHandle) {
+          if (previousHandle) {
+            previousHandle.material.emissiveIntensity = selectedHandleRef.current === previousHandle ? 0.65 : 0.2;
+          }
+          if (hoveredHandle) hoveredHandle.material.emissiveIntensity = 0.55;
+          hoveredHandleRef.current = hoveredHandle;
+        }
+        setActiveJointLabel(
+          hoveredHandle?.userData.label || selectedHandleRef.current?.userData.label || '',
+        );
+        renderer.domElement.style.cursor = hoveredHandle ? 'pointer' : 'grab';
+        return;
+      }
       const deltaX = event.clientX - previous.x;
       const deltaY = event.clientY - previous.y;
       pointerStatesRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -276,11 +333,24 @@ export default function ArmUpperBodyPreview3D({
     const onPointerUp = (event) => {
       const jointDrag = jointDragRef.current;
       if (jointDrag?.pointerId === event.pointerId) {
-        jointDrag.handle.material.emissiveIntensity = 0.14;
+        if (jointDrag.wasSelected && !jointDrag.moved) {
+          jointDrag.handle.scale.setScalar(1);
+          jointDrag.handle.material.emissiveIntensity = 0.2;
+          selectedHandleRef.current = null;
+          setActiveJointLabel(
+            hoveredHandleRef.current === jointDrag.handle
+              ? ''
+              : hoveredHandleRef.current?.userData.label || '',
+          );
+        } else {
+          jointDrag.handle.material.emissiveIntensity = hoveredHandleRef.current === jointDrag.handle
+            ? 0.85
+            : 0.65;
+        }
         jointDragRef.current = null;
       }
       pointerStatesRef.current.delete(event.pointerId);
-      renderer.domElement.style.cursor = 'grab';
+      renderer.domElement.style.cursor = hoveredHandleRef.current ? 'pointer' : 'grab';
     };
 
     const onWheel = (event) => {
@@ -333,7 +403,10 @@ export default function ArmUpperBodyPreview3D({
 
     const animate = () => {
       if (disposed) return;
-      if (robot) applyArmPose(joints, targetsRef.current);
+      if (robot) {
+        applyArmPose(joints, targetsRef.current);
+        robot.updateWorldMatrix(true, true);
+      }
       renderer.render(scene, camera);
       animationFrame = requestAnimationFrame(animate);
     };
@@ -395,6 +468,11 @@ export default function ArmUpperBodyPreview3D({
       className="absolute inset-0 overflow-hidden rounded-xl bg-[radial-gradient(ellipse_at_50%_42%,#ffffff_0%,#e8eef5_100%)]"
       aria-label="Interactive G1 upper body arm motion preview"
     >
+      {activeJointLabel && (
+        <div className="pointer-events-none absolute left-1/2 top-3 z-10 -translate-x-1/2 rounded-full border border-white/80 bg-slate-950/85 px-3 py-1.5 text-xs font-semibold tracking-wide text-white shadow-lg">
+          {activeJointLabel}
+        </div>
+      )}
       {renderError && (
         <div role="alert" className="absolute inset-0 z-20 flex items-center justify-center bg-slate-100/95 p-6 text-center text-sm text-slate-700">
           {renderError}

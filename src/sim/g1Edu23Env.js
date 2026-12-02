@@ -637,8 +637,11 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     if (!workspace || !Array.isArray(workspace.keyframes)) {
       throw new Error(`Shared motion "${motion?.name || 'unknown'}" has no published Legacy arm trajectory to preview.`);
     }
+    const transitions = Array.isArray(workspace.transitions)
+      ? workspace.transitions
+      : workspace.keyframes.map((frame) => ({ duration_seconds: frame.transition_seconds }));
     const totalDuration = workspace.keyframes.reduce(
-      (total, frame) => total + frame.transition_seconds + frame.hold_seconds,
+      (total, frame, index) => total + transitions[index].duration_seconds + frame.hold_seconds,
       0,
     );
     const sampleScale = Math.min(1, 3000 / Math.max(1, totalDuration * 30));
@@ -669,7 +672,11 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     };
 
     workspace.keyframes.forEach((frame, index) => {
-      animateTransition(frame.target_rad, frame.transition_seconds, `${motion.name} · pose ${index + 1}`);
+      animateTransition(
+        frame.target_rad,
+        transitions[index].duration_seconds,
+        `${motion.name} · pose ${index + 1}`,
+      );
       holdPose(frame.hold_seconds, `${motion.name} pose ${index + 1}`);
     });
   };

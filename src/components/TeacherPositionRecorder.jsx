@@ -444,7 +444,9 @@ export default function TeacherPositionRecorder({
           let attemptError = null;
           let phaseTimeoutReached = false;
           let nextRequestAt = attemptStartedAt;
-          const runPromise = connection.run(captureProgram.code).then(
+          const runPromise = connection.run(captureProgram.code, {
+            prepareLocomotion: controllerVersion === 'legacy' && captureProgram.usesLocomotion,
+          }).then(
             (result) => {
               runResult = result;
             },
@@ -675,7 +677,7 @@ export default function TeacherPositionRecorder({
         }
         const batch = buildG1LocomotionCalibrationSeries().batches[selectedCalibrationBatchIndex];
         captureBatches = [{
-          ...validateLegacyPositionCapture(name, batch.code),
+          ...validateLegacyPositionCapture(name.trim() || 'G1 locomotion calibration', batch.code),
           label: batch.label,
           phase: batch.phase,
           code: batch.code,
@@ -786,8 +788,10 @@ export default function TeacherPositionRecorder({
       ? { current: selectedCalibrationBatchIndex + 1, total: buildG1LocomotionCalibrationSeries().batches.length }
       : null);
     setMessage(useLocomotionSeries
-      ? `Starting selected calibration section: ${captureBatches[0].label}.`
-      : `Running the approved ${controllerVersion === 'duet' ? 'DUET' : 'legacy SDK'} sequence while recording pose and all 23 joints.`);
+      ? `Preparing walking-ready posture, then starting selected calibration section: ${captureBatches[0].label}.`
+      : controllerVersion === 'legacy' && captureProgram.usesLocomotion
+        ? 'Preparing walking-ready posture if needed, then running the approved Legacy SDK sequence while recording pose and all 23 joints.'
+        : `Running the approved ${controllerVersion === 'duet' ? 'DUET' : 'legacy SDK'} sequence while recording pose and all 23 joints.`);
 
     let runSettled = false;
     let samplingError = null;
@@ -840,10 +844,14 @@ export default function TeacherPositionRecorder({
       setSampleCount(totalSampleCount);
     };
     const executeCaptureProgram = async () => {
-      if (!captureBatches) return connection.run(captureProgram.code);
+      if (!captureBatches) {
+        return connection.run(captureProgram.code, {
+          prepareLocomotion: controllerVersion === 'legacy' && captureProgram.usesLocomotion,
+        });
+      }
       const batch = captureBatches[0];
       await prepareCaptureSection(batch);
-      return connection.run(batch.code);
+      return connection.run(batch.code, { prepareLocomotion: true });
     };
     const addSample = (pose, jointSample) => {
       const elapsed = (performance.now() - startedAt) / 1000;
@@ -1421,6 +1429,15 @@ export default function TeacherPositionRecorder({
           >
             {isStarting ? 'Checking robot and sensors…' : isCapturing ? `Running & capturing · ${sampleCount} samples` : useLocomotionSeries ? 'Run selected calibration section' : 'Run & capture position'}
           </button>
+          {!confirmClearArea && (
+            <span className="text-[11px] text-amber-900">Confirm the clear workspace above to enable the run.</span>
+          )}
+          {!isReady && (
+            <span className="text-[11px] text-slate-600">{readinessMessage}</span>
+          )}
+          {isLoading && (
+            <span className="text-[11px] text-slate-600">Loading saved recordings…</span>
+          )}
           {(isCapturing || isMeasuringRates) && (
             <button
               type="button"
@@ -1437,7 +1454,7 @@ export default function TeacherPositionRecorder({
         Sequential commands and bounded loops are limited to 20 expanded commands and an estimated five minutes.
         Each calibration section runs independently with one API command and is saved as its own recording and JSON file. Select any section to run or rerun it; reruns receive unique names.
         Position captures target 30 Hz based on the completed sensor sweep. The temporary sweep tests 10, 20, 30, 40, 50, 60, 80, 100, 150, and 200 Hz with bounded forward/backward movement cycles.
-        Selected sections use only existing Legacy SDK locomotion commands; fast-walk commands are forward-only in the current SDK. Legacy Stop stops locomotion but does not independently verify immobility.
+        Selected sections request walking-ready FSM 500 before movement when needed and wait for confirmation; a timeout prevents movement commands. They use only existing Legacy SDK locomotion commands; fast-walk commands are forward-only in the current SDK. Legacy Stop stops locomotion but does not independently verify immobility.
         Fresh odometry/localization and all 23 ROS joint values are required. Optional LowState data is relayed from the existing ROS reader at up to 10 Hz; missing LowState samples never interrupt pose/joint capture. A required sensor/boundary failure or STOP offers the measured partial section when at least two valid samples exist.
       </p>
       {message && <p role="status" className="mt-2 text-xs text-emerald-800">{message}</p>}

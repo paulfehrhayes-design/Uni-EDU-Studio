@@ -32,6 +32,8 @@ ARM_JOINT_LIMITS = (
     (-1.972222054, 1.972222054),
 )
 
+ARM_SAFE_ELBOW_RANGE = (0.25, 1.6)
+
 CONTROL_PERIOD_SECONDS = 0.02
 MAX_JOINT_SPEED_RAD_PER_SECOND = 0.5
 ARM_KP = 60.0
@@ -55,6 +57,14 @@ def validate_arm_target(target: Sequence[float]) -> tuple[float, ...]:
         if not minimum <= value <= maximum:
             raise G1ArmSdkError(
                 f"Arm target for {name} must be between {minimum:g} and {maximum:g} radians."
+            )
+    for elbow_index in (3, 8):
+        elbow_value = values[elbow_index]
+        if not ARM_SAFE_ELBOW_RANGE[0] <= elbow_value <= ARM_SAFE_ELBOW_RANGE[1]:
+            raise G1ArmSdkError(
+                f"Arm target for {ARM_JOINT_NAMES[elbow_index]} must remain between "
+                f"{ARM_SAFE_ELBOW_RANGE[0]:g} and {ARM_SAFE_ELBOW_RANGE[1]:g} radians "
+                "to avoid robot self-collision."
             )
     return values
 

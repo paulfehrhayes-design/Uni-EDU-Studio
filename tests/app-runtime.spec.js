@@ -175,12 +175,73 @@ test('teacher robot controls expose one-click Legacy posture, movement, and gest
   await page.getByRole('button', { name: 'Robot Controls' }).click();
 
   const controls = page.getByTestId('teacher-robot-controls');
+  await expect(controls.getByRole('heading', { name: 'Legacy mode transitions · handheld inputs' })).toBeVisible();
+  await expect(controls.getByRole('button', { name: /Zero movement.*L2 \+ Y/ })).toBeDisabled();
+  await expect(controls.getByRole('button', { name: /Damping.*L2 \+ B/ })).toBeDisabled();
+  await expect(controls.getByRole('button', { name: /Locked standing.*L2 \+ ↑/ })).toBeDisabled();
+  await expect(controls.getByRole('button', { name: /Running.*R2 \+ A/ })).toBeDisabled();
   await expect(controls.getByRole('heading', { name: 'Posture / FSM' })).toBeVisible();
   await expect(controls.getByRole('button', { name: 'Stand / ready' })).toBeDisabled();
   await expect(controls.getByRole('button', { name: 'Squat → stand' })).toBeDisabled();
   await expect(controls.getByRole('button', { name: 'Forward · 1 step' })).toBeDisabled();
   await expect(controls.getByRole('button', { name: 'Hands up' })).toBeDisabled();
   await expect(controls.getByRole('button', { name: 'Stop robot motion' })).toBeDisabled();
+});
+
+test('Legacy mode controls send the selected confirmed handheld input', async ({ page }) => {
+  test.setTimeout(60_000);
+  let modeRequest;
+  const modeResponses = [];
+  page.on('response', (response) => {
+    if (new URL(response.url()).pathname === '/api/robot/mode-transition') {
+      modeResponses.push(response.status());
+    }
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem('edu-classroom-session', JSON.stringify({
+      token: 'teacher-legacy-mode-token',
+      user: { role: 'teacher', username: 'teacher-legacy-mode' },
+    }));
+  });
+  page.on('dialog', async (dialog) => {
+    expect(dialog.message()).toContain('Request Zero movement using L2 + Y?');
+    await dialog.accept();
+  });
+  await page.route('**/api/**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === '/api/robot/mode-transition') {
+      modeRequest = request.postDataJSON();
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'input_sent',
+          mode: 'zero_movement',
+          physical_state_verified: false,
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(path === '/api/robot/status'
+        ? { sdkAvailable: true, interface: 'eth0', distanceSensor: { ready: false } }
+        : {}),
+    });
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Robot Controls' }).click();
+  const controls = page.getByTestId('teacher-robot-controls');
+  await expect(controls.getByRole('button', { name: /Zero movement.*L2 \+ Y/ })).toBeEnabled();
+  await controls.getByRole('button', { name: /Zero movement.*L2 \+ Y/ }).click();
+  await expect.poll(() => modeRequest).toEqual({
+    mode: 'zero_movement',
+    operator_confirmed_stable: true,
+  });
+  await expect.poll(() => modeResponses).toEqual([200]);
+  await expect(controls.getByText(/Zero movement input sent \(L2 \+ Y\)/)).toBeVisible();
 });
 
 test('teacher confirms Passive before the app stops DUET and switches to legacy', async ({ page }) => {
@@ -811,13 +872,13 @@ test('teacher can select and run calibration sections independently', async ({ p
   await page.getByRole('button', { name: 'Log In' }).click();
   await page.getByRole('button', { name: 'Open app settings' }).click();
   await expect(page.getByText('Ready to capture odom → pelvis tf2 pose and all 23 measured joints.')).toBeVisible();
-  await page.getByRole('textbox', { name: 'Position capture name' }).fill('Classroom calibration');
   const sectionSelect = page.getByRole('combobox', { name: 'Calibration section to run' });
   const runSelectedSection = page.getByRole('button', { name: 'Run selected calibration section' });
   const batches = buildG1LocomotionCalibrationSeries().batches;
   await expect(sectionSelect).toBeVisible();
   await expect(page.getByRole('checkbox', { name: 'Enable independent locomotion calibration sections' })).toHaveCount(0);
   expect(await sectionSelect.locator('option').count()).toBe(14);
+  await page.getByRole('textbox', { name: 'Position capture name' }).fill('Classroom calibration');
   await sectionSelect.selectOption('8');
   await expect(page.getByText(batches[8].code.split('\n').join(' → '))).toBeVisible();
 

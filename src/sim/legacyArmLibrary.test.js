@@ -10,6 +10,11 @@ test('Legacy tester exposes every DUET pose, gesture, sequence, and pose macro',
   const ids = new Set(candidates.map(({ catalog_id }) => catalog_id));
   const catalog = getDuetArmCatalog();
 
+  candidates.forEach((candidate) => {
+    assert.equal(typeof candidate.catalog_id, 'string');
+    assert.ok(candidate.catalog_id.length > 0);
+  });
+
   getDuetArmPoseNames().forEach((name) => {
     assert.ok(ids.has(`duet:pose:${name}`));
     assert.deepEqual(getLegacyArmMotionCandidate(`duet:pose:${name}`).targets[0], getDuetArmPoseTarget(name));

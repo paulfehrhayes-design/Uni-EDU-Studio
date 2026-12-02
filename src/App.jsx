@@ -4821,6 +4821,54 @@ export default function App() {
     }
   };
 
+  const handleTeacherModeTransition = async (action) => {
+    if (session?.user?.role !== 'teacher' || controllerVersion !== 'legacy') {
+      setTeacherControlStatus('Legacy handheld mode inputs are available to teachers with Legacy selected.');
+      return;
+    }
+    if (!isRobotConnected) {
+      setTeacherControlStatus('Connect the Legacy SDK before requesting a mode transition.');
+      return;
+    }
+    if (
+      isRunning || isRobotConnecting || isTeacherControlBusy
+      || isPositionCaptureRecording || isDuetCommissioningBusy
+    ) {
+      setTeacherControlStatus('Finish the active robot operation before requesting a mode transition.');
+      return;
+    }
+    const confirmed = window.confirm(
+      `Request ${action.label} using ${action.input}?\n\n`
+      + 'Confirm onsite that the robot is stable, the movement area is clear, and the independent emergency stop is reachable. '
+      + 'The app sends a short button-input pulse but cannot verify the resulting mode. Do not retry if the state is uncertain.',
+    );
+    if (!confirmed) return;
+
+    setIsTeacherControlBusy(true);
+    setIsRunning(true);
+    setTeacherControlStatus(`Sending ${action.label} input (${action.input})…`);
+    try {
+      const result = await apiFetch('/api/robot/mode-transition', {
+        method: 'POST',
+        body: JSON.stringify({
+          mode: action.mode,
+          operator_confirmed_stable: true,
+        }),
+      });
+      if (result.status !== 'input_sent' || result.physical_state_verified !== false) {
+        throw new Error('The controller did not confirm the expected input-send response.');
+      }
+      setTeacherControlStatus(
+        `${action.label} input sent (${action.input}). The robot mode is not verified; check its state onsite before continuing.`,
+      );
+    } catch (error) {
+      setTeacherControlStatus(`Mode input failed: ${error.message}`);
+    } finally {
+      setIsRunning(false);
+      setIsTeacherControlBusy(false);
+    }
+  };
+
   const handleTeacherControlStop = async () => {
     if (session?.user?.role !== 'teacher' || !isRobotConnected || isRobotConnecting || isTeacherStopBusy) return;
     setIsTeacherStopBusy(true);
@@ -7995,6 +8043,7 @@ export default function App() {
                     transitionStatus={teacherControlStatus}
                     onRun={handleTeacherControlRun}
                     onStop={handleTeacherControlStop}
+                    onModeTransition={handleTeacherModeTransition}
                     onTransition={handleTeacherFsmTransition}
                   />
                 )}

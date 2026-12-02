@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { getDuetArmPoseNames, getDuetArmPoseTarget } from './duetArmCatalog.js';
-import { getG1ArmHandPosition } from './g1ArmKinematics.js';
+import {
+  getG1ArmHandPosition,
+  isG1ArmTargetCollisionFree,
+  mirrorG1ArmTarget,
+} from './g1ArmKinematics.js';
 
 function getPoseHand(poseName, side) {
   const pose = getDuetArmPoseTarget(poseName);
@@ -55,4 +59,29 @@ test('all approved arm poses produce finite hand positions with articulated elbo
       assert.ok(arm[3] >= 0.25 && arm[3] <= 1.6, `${poseName} keeps the ${side} elbow articulated`);
     }
   }
+});
+
+test('approved catalog poses are collision-free while a torso-crossing target is rejected', () => {
+  for (const poseName of getDuetArmPoseNames()) {
+    assert.equal(
+      isG1ArmTargetCollisionFree(getDuetArmPoseTarget(poseName)),
+      true,
+      poseName,
+    );
+  }
+  const throughTorso = [0, 0, 0, -1, 0, 0.35, -0.18, 0, 0.87, 0];
+  assert.equal(isG1ArmTargetCollisionFree(throughTorso), false);
+});
+
+test('arm mirroring copies either source arm with the correct left-right sign changes', () => {
+  const target = [0.2, 0.3, 0.4, 0.5, 0.6, -0.3, -0.4, -0.5, 0.8, 0.9];
+  assert.deepEqual(
+    mirrorG1ArmTarget(target, 'left'),
+    [0.2, 0.3, 0.4, 0.5, 0.6, 0.2, -0.3, -0.4, 0.5, -0.6],
+  );
+  assert.deepEqual(
+    mirrorG1ArmTarget(target, 'right'),
+    [-0.3, 0.4, 0.5, 0.8, -0.9, -0.3, -0.4, -0.5, 0.8, 0.9],
+  );
+  assert.throws(() => mirrorG1ArmTarget(target, 'both'), /left or right/);
 });

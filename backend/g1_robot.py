@@ -20,6 +20,7 @@ try:
     from .g1_arm_sdk import (
         ARM_JOINT_NAMES,
         ARM_MOTOR_INDICES,
+        CONTROL_PERIOD_SECONDS,
         G1ArmSdkController,
         G1ArmSdkError,
         create_unitree_g1_arm_sdk,
@@ -39,6 +40,7 @@ except ImportError:
     from g1_arm_sdk import (
         ARM_JOINT_NAMES,
         ARM_MOTOR_INDICES,
+        CONTROL_PERIOD_SECONDS,
         G1ArmSdkController,
         G1ArmSdkError,
         create_unitree_g1_arm_sdk,
@@ -109,6 +111,14 @@ _POSTURE_TRANSITION_FSM_IDS = {
     "lie_to_stand": 702,
     "stand_to_squat": 706,
 }
+_LEGACY_MODE_INPUTS = {
+    "zero_movement": (1 << 5) | (1 << 11),
+    "damping": (1 << 5) | (1 << 9),
+    "locked_standing": (1 << 5) | (1 << 12),
+    "running": (1 << 4) | (1 << 8),
+}
+_WIRELESS_CONTROLLER_PULSE_FRAMES = 15
+_WIRELESS_CONTROLLER_PUBLISH_PERIOD_SECONDS = 0.01
 _ARM_ACTION_IDS = {
     "release arm": 99,
     "two-hand kiss": 11,
@@ -460,7 +470,7 @@ def test_legacy_arm_targets(
                 movement_duration = controller.move_to(
                     checked_target,
                     _stop_requested.is_set,
-                    duration_seconds=float(requested_transition),
+                    duration_seconds=max(CONTROL_PERIOD_SECONDS, float(requested_transition)),
                 )
             movement_durations.append(movement_duration)
             target_frames = []
@@ -699,12 +709,18 @@ def execute_approved_arm_workspace(
     operation_error: Exception | None = None
     release_error: Exception | None = None
     try:
-        for keyframe in workspace["keyframes"]:
+        transitions = workspace.get("transitions")
+        for index, keyframe in enumerate(workspace["keyframes"]):
             target = validate_arm_target(keyframe["target_rad"])
+            transition_seconds = (
+                transitions[index]["duration_seconds"]
+                if isinstance(transitions, list)
+                else keyframe["transition_seconds"]
+            )
             movement_seconds += controller.move_to(
                 target,
                 stop_requested,
-                duration_seconds=float(keyframe["transition_seconds"]),
+                duration_seconds=max(CONTROL_PERIOD_SECONDS, float(transition_seconds)),
             )
             hold_seconds = float(keyframe["hold_seconds"])
             if hold_seconds > 0:
@@ -1383,6 +1399,62 @@ def probe_locomotion_fsm() -> dict[str, Any]:
     }
 
 
+def send_legacy_mode_input(mode: str, operator_confirmed_stable: bool = False) -> dict[str, Any]:
+    if not isinstance(mode, str) or mode not in _LEGACY_MODE_INPUTS:
+        raise HTTPException(status_code=400, detail="Legacy robot mode is not supported.")
+    if operator_confirmed_stable is not True:
+        raise HTTPException(
+            status_code=400,
+            detail="Confirm the robot is stable, the movement area is clear, and the emergency stop is reachable.",
+        )
+    if _client is None:
+        raise HTTPException(status_code=409, detail="Connect the Legacy G1 SDK before requesting a mode transition.")
+    if not _run_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another robot operation is running.")
+
+    try:
+        try:
+            from unitree_sdk2py.core.channel import ChannelPublisher
+            from unitree_sdk2py.idl.unitree_go.msg.dds_ import WirelessController_
+            from unitree_sdk2py.idl.default import unitree_go_msg_dds__WirelessController_
+        except ImportError as error:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Unitree wireless-controller DDS support is unavailable: {error}",
+            ) from error
+
+        publisher = ChannelPublisher("rt/wirelesscontroller", WirelessController_)
+        publisher.Init()
+        try:
+            for _ in range(_WIRELESS_CONTROLLER_PULSE_FRAMES):
+                message = unitree_go_msg_dds__WirelessController_()
+                message.keys = _LEGACY_MODE_INPUTS[mode]
+                publisher.Write(message)
+                time.sleep(_WIRELESS_CONTROLLER_PUBLISH_PERIOD_SECONDS)
+        finally:
+            release_message = unitree_go_msg_dds__WirelessController_()
+            release_message.keys = 0
+            publisher.Write(release_message)
+    except HTTPException:
+        raise
+    except Exception as error:
+        _log_event("legacy_mode_input_failed", mode=mode, error=str(error))
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not send the Legacy handheld mode input: {error}",
+        ) from error
+    finally:
+        _run_lock.release()
+
+    _log_event("legacy_mode_input_sent", mode=mode, button_bits=_LEGACY_MODE_INPUTS[mode])
+    return {
+        "status": "input_sent",
+        "mode": mode,
+        "button_bits": _LEGACY_MODE_INPUTS[mode],
+        "physical_state_verified": False,
+    }
+
+
 def _sdk_result(result: Any, operation: str) -> None:
     if result not in (None, 0):
         raise RuntimeError(f"G1 SDK operation {operation} failed with code {result}.")
@@ -1575,6 +1647,62 @@ def _require_locomotion_ready() -> None:
         )
 
 
+def _prepare_locomotion_ready() -> None:
+    if _client is None:
+        raise HTTPException(status_code=409, detail="Connect the G1 SDK before preparing locomotion.")
+
+    def read_fsm_id() -> int | None:
+        response = _client.GetFsmId()
+        if not isinstance(response, tuple) or len(response) != 2:
+            raise RuntimeError("G1 GetFsmId returned an invalid response; locomotion was not started.")
+        result, fsm_id = response
+        if result == _RPC_CLIENT_API_TIMEOUT:
+            return None
+        _sdk_result(result, "GetFsmId")
+        if isinstance(fsm_id, bool) or not isinstance(fsm_id, int):
+            raise RuntimeError("G1 GetFsmId returned an invalid FSM ID; locomotion was not started.")
+        return fsm_id
+
+    try:
+        stop_low_state_subscriber()
+        fsm_id = read_fsm_id()
+        if fsm_id is None:
+            time.sleep(0.1)
+            fsm_id = read_fsm_id()
+        if fsm_id == 500:
+            return
+        if fsm_id is None:
+            raise HTTPException(
+                status_code=502,
+                detail="G1 GetFsmId timed out twice; automatic locomotion preparation was not started.",
+            )
+
+        _sdk_result(_client.SetFsmId(500), "Start")
+        deadline = time.monotonic() + 20
+        while True:
+            if _stop_requested.is_set():
+                raise HTTPException(
+                    status_code=409,
+                    detail="Locomotion preparation was stopped before the walking-ready state; no movement command was sent.",
+                )
+            fsm_id = read_fsm_id()
+            if fsm_id == 500:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The G1 did not reach walking-ready FSM 500 within 20 seconds; no movement command was sent.",
+                )
+            _stop_requested.wait(min(0.1, remaining))
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise RuntimeError(
+            f"Could not prepare the G1 for locomotion; no movement command was sent: {error}"
+        ) from error
+
+
 def navigation_set_velocity(vx: float, vyaw: float) -> dict[str, Any]:
     """Send one short, bounded SDK velocity lease for an owned Nav2 operation."""
     global _navigation_velocity, _navigation_velocity_updated_at
@@ -1681,6 +1809,7 @@ def execute_robot_program(
     clear_stop_request: bool = True,
     safe_mode: bool = False,
     safe_mode_stop_margin_m: float = SAFE_MODE_STOP_MARGIN_METERS,
+    prepare_locomotion: bool = False,
 ) -> dict[str, Any]:
     try:
         commands = parse_robot_program(code)
@@ -1741,6 +1870,24 @@ def execute_robot_program(
     pending_auto_release: dict[str, Any] | None = None
     locomotion_velocity = (0.0, 0.0, 0.0)
     try:
+        def contains_locomotion(nodes: list[dict[str, Any]]) -> bool:
+            for node in nodes:
+                if node.get("method") in {
+                    "walk", "backward", "slowwalk", "fastwalk",
+                    "walktime", "backwardtime", "slowwalktime", "fastwalktime",
+                    "sidestep", "turn", "turn_around_180",
+                }:
+                    return True
+                if node.get("type") == "repeat" and contains_locomotion(node["body"]):
+                    return True
+                if node.get("type") == "condition" and (
+                    contains_locomotion(node["then"]) or contains_locomotion(node["else"])
+                ):
+                    return True
+            return False
+
+        if prepare_locomotion and contains_locomotion(commands):
+            _prepare_locomotion_ready()
         _log_event("program_started", command_count=len(commands), commands=commands)
 
         def finish_pending_auto_release() -> None:

@@ -97,6 +97,9 @@ class G1ArmSdkTests(unittest.TestCase):
         target[1] = ARM_JOINT_LIMITS[1][1] + 0.1
         with self.assertRaisesRegex(G1ArmSdkError, "between"):
             validate_arm_target(target)
+        target = [0.0, 0.0, 0.0, -0.9, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0]
+        with self.assertRaisesRegex(G1ArmSdkError, "self-collision"):
+            validate_arm_target(target)
 
     def test_arm_sdk_limits_match_the_bundled_g1_23dof_urdf(self):
         urdf_path = Path(__file__).resolve().parent.parent / "g1_23dof.urdf.txt"

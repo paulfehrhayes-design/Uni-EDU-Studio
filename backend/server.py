@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field, StrictFloat, ValidationError
 try:
     from .g1_arm_sdk import (
         ARM_JOINT_NAMES,
+        CONTROL_PERIOD_SECONDS,
         G1ArmSdkError,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
         validate_arm_target,
@@ -49,6 +50,7 @@ try:
         probe_locomotion_fsm,
         robot_low_state,
         robot_status,
+        send_legacy_mode_input,
         stop_low_state_subscriber,
         stop_navigation_velocity,
         stop_robot,
@@ -106,6 +108,7 @@ try:
 except ImportError:
     from g1_arm_sdk import (
         ARM_JOINT_NAMES,
+        CONTROL_PERIOD_SECONDS,
         G1ArmSdkError,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
         validate_arm_target,
@@ -121,6 +124,7 @@ except ImportError:
         probe_locomotion_fsm,
         robot_low_state,
         robot_status,
+        send_legacy_mode_input,
         stop_low_state_subscriber,
         stop_navigation_velocity,
         stop_robot,
@@ -224,6 +228,12 @@ async def prevent_stale_frontend_index(request, call_next):
 
 class CodeRequest(BaseModel):
     code: str
+    prepare_locomotion: bool = False
+
+
+class LegacyModeTransitionRequest(BaseModel):
+    mode: Literal["zero_movement", "damping", "locked_standing", "running"]
+    operator_confirmed_stable: Literal[True]
 
 
 class DuetProgramRequest(BaseModel):
@@ -516,6 +526,7 @@ _NAVIGATION_MOTION_LOCK = threading.RLock()
 _NAVIGATION_COMMAND_LOCK = threading.Lock()
 _CALIBRATION_LOAD_TEST_DURATION_SECONDS = 10.0
 _CALIBRATION_LOAD_TEST_LOW_STATE_INTERVAL_SECONDS = 0.1
+_ARM_TEST_LOW_STATE_WAIT_SECONDS = 1.0
 _NAVIGATION_ACTIVE_STATES = ("accepted", "starting", "running", "cancel_requested", "uncertain")
 _WEBSOCKET_TICKETS: Dict[str, tuple[str, float]] = {}
 _WEBSOCKET_TICKET_LOCK = threading.Lock()
@@ -4387,6 +4398,7 @@ def run_code(request: CodeRequest, user: dict = Depends(auth_required)):
             arm_motion_provider=get_published_arm_workspace,
             safe_mode=teacher_safe_mode_enabled(user["username"]),
             safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
+            prepare_locomotion=request.prepare_locomotion,
         )
     finally:
         try:
@@ -4584,6 +4596,23 @@ def robot_connect(request: ConnectRobotRequest, user: dict = Depends(auth_requir
         ensure_sdk_motion_available()
         return connect_robot(request.interface or os.getenv("UNITREE_INTERFACE", "eth0"))
 
+
+@app.post("/api/robot/mode-transition")
+def robot_mode_transition(
+    request: LegacyModeTransitionRequest,
+    user: dict = Depends(auth_required),
+):
+    if user["role"] != "teacher":
+        raise HTTPException(status_code=403, detail="Teacher role required")
+    if not _MOTION_START_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another robot operation is active.")
+    try:
+        ensure_sdk_motion_available()
+        return send_legacy_mode_input(request.mode, request.operator_confirmed_stable)
+    finally:
+        _MOTION_START_LOCK.release()
+
+
 @app.get("/api/robot/status")
 def get_robot_status(response: Response, user: dict = Depends(auth_required)):
     if user["role"] != "teacher":
@@ -4775,8 +4804,9 @@ def _normalize_arm_workspace_ending(workspace: dict) -> None:
 
 
 def _validate_arm_workspace(workspace: dict) -> None:
-    if not isinstance(workspace, dict) or workspace.get("schema_version") != 1:
+    if not isinstance(workspace, dict) or workspace.get("schema_version") not in (1, 2):
         raise HTTPException(status_code=400, detail="Arm workspace version is unsupported.")
+    schema_version = workspace["schema_version"]
     workspace_id = workspace.get("id")
     name = workspace.get("name")
     if not isinstance(workspace_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", workspace_id):
@@ -4796,9 +4826,15 @@ def _validate_arm_workspace(workspace: dict) -> None:
     keyframes = workspace.get("keyframes")
     if not isinstance(keyframes, list) or not 1 <= len(keyframes) <= 128:
         raise HTTPException(status_code=400, detail="Arm workspace must contain between one and 128 keyframes.")
+    transitions = workspace.get("transitions") if schema_version == 2 else None
+    if schema_version == 2 and (
+        not isinstance(transitions, list) or len(transitions) != len(keyframes)
+    ):
+        raise HTTPException(status_code=400, detail="Arm workspace requires one transition for every pose.")
     starting_pose = (0.35, 0.18, 0.0, 0.87, 0.0, 0.35, -0.18, 0.0, 0.87, 0.0)
     previous_target = starting_pose
     seen_ids = set()
+    seen_transition_ids = set()
     for index, keyframe in enumerate(keyframes):
         if not isinstance(keyframe, dict):
             raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1} is invalid.")
@@ -4810,8 +4846,26 @@ def _validate_arm_workspace(workspace: dict) -> None:
             target = validate_arm_target(keyframe.get("target_rad"))
         except Exception as error:
             raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1}: {error}") from error
-        transition = keyframe.get("transition_seconds")
         hold = keyframe.get("hold_seconds")
+        if schema_version == 1:
+            transition = keyframe.get("transition_seconds")
+        else:
+            transition_frame = transitions[index]
+            expected_from_id = keyframes[index - 1]["id"] if index > 0 else None
+            if (
+                not isinstance(transition_frame, dict)
+                or not isinstance(transition_frame.get("id"), str)
+                or not transition_frame["id"]
+                or transition_frame["id"] in seen_transition_ids
+                or transition_frame.get("from_keyframe_id") != expected_from_id
+                or transition_frame.get("to_keyframe_id") != frame_id
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Arm transition {index + 1} must uniquely connect the preceding pose to this pose.",
+                )
+            seen_transition_ids.add(transition_frame["id"])
+            transition = transition_frame.get("duration_seconds")
         if (
             isinstance(transition, bool) or not isinstance(transition, (int, float))
             or not math.isfinite(float(transition)) or not 0 <= float(transition) <= 3600
@@ -4829,7 +4883,7 @@ def _validate_arm_workspace(workspace: dict) -> None:
         if float(transition) + 1e-9 < minimum:
             raise HTTPException(
                 status_code=400,
-                detail=f"Arm keyframe {index + 1} transition is too short; minimum is {minimum:.2f} seconds.",
+                detail=f"Arm transition {index + 1} is too short; minimum is {minimum:.2f} seconds.",
             )
         previous_target = target
     if workspace.get("preview_sample_hz") not in (5, 10, 15, 20, 30, 60):
@@ -4870,6 +4924,33 @@ def _validate_arm_workspace(workspace: dict) -> None:
         raise HTTPException(status_code=400, detail="Arm workspace must contain valid JSON values.") from error
     if len(encoded.encode("utf-8")) > 2_000_000:
         raise HTTPException(status_code=413, detail="Arm workspace exceeds the 2 MB storage limit.")
+
+
+def _arm_workspace_motion_signature(workspace: dict) -> tuple:
+    keyframes = workspace.get("keyframes", [])
+    transitions = workspace.get("transitions")
+    transition_durations = (
+        [max(CONTROL_PERIOD_SECONDS, float(transition.get("duration_seconds"))) for transition in transitions]
+        if isinstance(transitions, list)
+        else [
+            max(CONTROL_PERIOD_SECONDS, float(frame.get("transition_seconds")))
+            for frame in keyframes
+        ]
+    )
+    poses = tuple(
+        (
+            frame.get("id"),
+            tuple(frame.get("target_rad", [])),
+            frame.get("hold_seconds"),
+        )
+        for frame in keyframes
+    )
+    return (
+        poses,
+        tuple(transition_durations),
+        workspace.get("ending"),
+        workspace.get("catalog_source"),
+    )
 
 
 def _store_arm_workspace(
@@ -4920,9 +5001,8 @@ def _store_arm_workspace(
                 "published_command": None,
             }
         elif stored is not None and (
-            stored.get("keyframes") == workspace.get("keyframes")
-            and stored.get("ending") == workspace.get("ending")
-            and stored.get("catalog_source") == workspace.get("catalog_source")
+            _arm_workspace_motion_signature(stored)
+            == _arm_workspace_motion_signature(workspace)
         ):
             workspace["lifecycle"] = stored.get("lifecycle", {
                 "test_status": "untested", "test_evidence": None, "approved": False, "published_command": None,
@@ -5368,7 +5448,11 @@ def run_legacy_arm_target_test(
                 else None
             )
             expected_targets = [frame["target_rad"] for frame in trajectory["keyframes"]]
-            expected_transitions = [frame["transition_seconds"] for frame in trajectory["keyframes"]]
+            expected_transitions = (
+                [transition["duration_seconds"] for transition in trajectory["transitions"]]
+                if trajectory.get("schema_version") == 2
+                else [frame["transition_seconds"] for frame in trajectory["keyframes"]]
+            )
             expected_holds = [frame["hold_seconds"] for frame in trajectory["keyframes"]]
             if (
                 trajectory["id"] != request.candidate_id
@@ -5381,6 +5465,19 @@ def run_legacy_arm_target_test(
                 raise HTTPException(status_code=400, detail="The submitted arm test does not match the saved trajectory.")
 
         def capture_arm_test_readings():
+            deadline = time.monotonic() + _ARM_TEST_LOW_STATE_WAIT_SECONDS
+            low_state = robot_low_state()
+            while low_state.get("status") != "available" and time.monotonic() < deadline:
+                time.sleep(0.02)
+                low_state = robot_low_state()
+            if low_state.get("status") != "available":
+                reason = low_state.get("reason")
+                detail = (
+                    f"Fresh G1 LowState telemetry is required for arm calibration evidence: {reason}"
+                    if reason
+                    else "Fresh G1 LowState telemetry is required for arm calibration evidence."
+                )
+                raise HTTPException(status_code=503, detail=detail)
             pose_status = get_robot_pose(Response(), user)
             if not pose_status["ready"] or not pose_status.get("preferred_frame"):
                 raise HTTPException(
@@ -5398,12 +5495,6 @@ def run_legacy_arm_target_test(
                 raise HTTPException(
                     status_code=503,
                     detail="The preferred ROS pose is unavailable during arm calibration capture.",
-                )
-            low_state = robot_low_state()
-            if low_state.get("status") != "available":
-                raise HTTPException(
-                    status_code=503,
-                    detail="Fresh G1 LowState telemetry is required for arm calibration evidence.",
                 )
             joint_names = [entry["joint_name"] for entry in low_state["motor_joint_mapping"]]
             joint_state = {

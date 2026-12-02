@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  ARM_CONTROL_PERIOD_SECONDS,
   ARM_SDK_TARGET_RATE_HZ,
+  armTransitionDurationForSpeed,
+  armTransitionSpeedForDuration,
   buildArmMotionFrames,
   createArmMotionWorkspace,
   createRobotTrajectoryTargets,
+  getArmMotionFrameAtTime,
+  getArmMotionTimeline,
   minimumArmTransitionSeconds,
   normalizeArmMotionWorkspace,
   promoteArmMotionFrame,
@@ -18,8 +23,13 @@ function twoPoseWorkspace() {
   workspace.keyframes.push({
     id: 'keyframe-2',
     target_rad: target,
-    transition_seconds: 1,
     hold_seconds: 2,
+  });
+  workspace.transitions.push({
+    id: 'transition-2',
+    from_keyframe_id: workspace.keyframes[0].id,
+    to_keyframe_id: 'keyframe-2',
+    duration_seconds: 1,
   });
   return workspace;
 }
@@ -29,14 +39,26 @@ test('arm trajectory minimum duration follows the largest joint delta and safe s
   const target = [...workspace.keyframes[0].target_rad];
   target[0] += 0.5;
   assert.equal(minimumArmTransitionSeconds(workspace.keyframes[0].target_rad, target), 1);
+  assert.equal(minimumArmTransitionSeconds(target, target), ARM_CONTROL_PERIOD_SECONDS);
+});
+
+test('transition speed input maps to a duration within the SDK execution limit', () => {
+  const workspace = createArmMotionWorkspace();
+  const from = workspace.keyframes[0].target_rad;
+  const target = [...from];
+  target[0] += 0.5;
+  const duration = armTransitionDurationForSpeed(from, target, 0.25);
+  assert.equal(duration, 2);
+  assert.equal(armTransitionSpeedForDuration(from, target, duration), 0.25);
+  assert.throws(() => armTransitionDurationForSpeed(from, target, 0.51), /no greater than/);
 });
 
 test('arm motion preview interpolates transition and hold samples at the selected density', () => {
   const workspace = twoPoseWorkspace();
   workspace.preview_sample_hz = 5;
   const frames = buildArmMotionFrames(workspace);
-  assert.equal(frames[0].time, 0);
-  assert.equal(frames.at(-1).time, 4);
+  assert.equal(frames[0].time, ARM_CONTROL_PERIOD_SECONDS);
+  assert.equal(frames.at(-1).time, 4 + ARM_CONTROL_PERIOD_SECONDS);
   assert.equal(frames.at(-1).joints_rad[0], workspace.keyframes[1].target_rad[0]);
   assert.ok(frames.some((frame) => frame.kind === 'hold'));
 });
@@ -63,6 +85,29 @@ test('legacy return endings migrate to a final-pose hold and release', () => {
   assert.doesNotThrow(() => validateArmMotionWorkspace(normalized));
 });
 
+test('version-one poses migrate their incoming durations into separate transitions', () => {
+  const workspace = twoPoseWorkspace();
+  workspace.schema_version = 1;
+  workspace.keyframes.forEach((frame, index) => {
+    frame.transition_seconds = workspace.transitions[index].duration_seconds;
+  });
+  delete workspace.transitions;
+  const normalized = normalizeArmMotionWorkspace(workspace);
+  assert.equal(normalized.schema_version, 2);
+  assert.equal(normalized.transitions[0].duration_seconds, ARM_CONTROL_PERIOD_SECONDS);
+  assert.equal(normalized.transitions[1].duration_seconds, 1);
+  assert.ok(normalized.keyframes.every((frame) => !('transition_seconds' in frame)));
+  assert.doesNotThrow(() => validateArmMotionWorkspace(normalized));
+});
+
+test('normalizing an older version-two workspace gives zero-motion segments an SDK tick', () => {
+  const workspace = createArmMotionWorkspace();
+  workspace.transitions[0].duration_seconds = 0;
+  const normalized = normalizeArmMotionWorkspace(workspace);
+  assert.equal(normalized.transitions[0].duration_seconds, ARM_CONTROL_PERIOD_SECONDS);
+  assert.doesNotThrow(() => validateArmMotionWorkspace(normalized));
+});
+
 test('arm frame promotion creates a keyframe and invalidates prior test approval', () => {
   const workspace = twoPoseWorkspace();
   workspace.lifecycle = { test_status: 'passed', test_evidence: { id: 'test-1' }, approved: true };
@@ -79,12 +124,45 @@ test('arm frame promotion creates a keyframe and invalidates prior test approval
   assert.doesNotThrow(() => validateArmMotionWorkspace(next));
 });
 
+test('promoting an in-between splits its transition and preserves the sampled time', () => {
+  const workspace = twoPoseWorkspace();
+  const sample = buildArmMotionFrames(workspace).find((frame) => (
+    frame.kind === 'transition' && frame.transition_id === workspace.transitions[1].id
+      && frame.time > 1 && frame.time < 2 && Math.abs(frame.time - 1.42) < 0.01
+  ));
+  assert.ok(sample);
+  const next = promoteArmMotionFrame(workspace, sample);
+  assert.equal(next.transitions[1].duration_seconds + next.transitions[2].duration_seconds, 1);
+  assert.equal(next.keyframes[1].target_rad[0], sample.joints_rad[0]);
+  assert.doesNotThrow(() => validateArmMotionWorkspace(next));
+});
+
+test('hold scrubbing supports an exact editable time without generating hold-rate samples', () => {
+  const workspace = twoPoseWorkspace();
+  const before = getArmMotionTimeline(workspace);
+  const frames = buildArmMotionFrames(workspace);
+  const holdSample = getArmMotionFrameAtTime(workspace, 0.5);
+  assert.equal(holdSample.kind, 'hold');
+  assert.equal(holdSample.time, 0.5);
+  assert.ok(frames.length < 30);
+
+  const promoted = promoteArmMotionFrame(workspace, holdSample);
+  assert.equal(getArmMotionTimeline(promoted).duration_seconds, before.duration_seconds);
+  assert.doesNotThrow(() => validateArmMotionWorkspace(promoted));
+});
+
 test('arm trajectory rejects impossible transition times and out-of-range values', () => {
   const workspace = twoPoseWorkspace();
-  workspace.keyframes[1].transition_seconds = 0.1;
+  workspace.transitions[1].duration_seconds = 0.1;
   assert.throws(() => buildArmMotionFrames(workspace), /too short/);
-  workspace.keyframes[1].transition_seconds = 1;
+  workspace.transitions[1].duration_seconds = 1;
   workspace.keyframes[1].target_rad[0] = 4;
+  assert.throws(() => validateArmMotionWorkspace(workspace), /invalid joint values/);
+});
+
+test('arm trajectory rejects elbow poses that are within joint limits but unsafe for self-collision', () => {
+  const workspace = twoPoseWorkspace();
+  workspace.keyframes[1].target_rad[3] = -0.9;
   assert.throws(() => validateArmMotionWorkspace(workspace), /invalid joint values/);
 });
 
@@ -95,16 +173,26 @@ test('arm workspaces support more than 32 editable poses up to the configured ca
     workspace.keyframes.push({
       id: `keyframe-${index + 1}`,
       target_rad: [...initialTarget],
-      transition_seconds: 0,
       hold_seconds: 1,
+    });
+    workspace.transitions.push({
+      id: `transition-${index + 1}`,
+      from_keyframe_id: workspace.keyframes[index - 1].id,
+      to_keyframe_id: `keyframe-${index + 1}`,
+      duration_seconds: ARM_CONTROL_PERIOD_SECONDS,
     });
   }
   assert.doesNotThrow(() => validateArmMotionWorkspace(workspace));
   workspace.keyframes.push({
     id: 'keyframe-over-limit',
     target_rad: [...initialTarget],
-    transition_seconds: 0,
     hold_seconds: 1,
+  });
+  workspace.transitions.push({
+    id: 'transition-over-limit',
+    from_keyframe_id: workspace.keyframes.at(-2).id,
+    to_keyframe_id: 'keyframe-over-limit',
+    duration_seconds: ARM_CONTROL_PERIOD_SECONDS,
   });
   assert.throws(() => validateArmMotionWorkspace(workspace), /128 keyframes/);
 });

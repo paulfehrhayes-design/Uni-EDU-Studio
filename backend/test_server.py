@@ -17,6 +17,27 @@ app = server.app
 
 
 class ServerClassroomTests(unittest.TestCase):
+    def test_legacy_mode_transition_is_teacher_only_and_uses_the_checked_request(self):
+        request = server.LegacyModeTransitionRequest(
+            mode="zero_movement",
+            operator_confirmed_stable=True,
+        )
+        with patch.object(server, "send_legacy_mode_input") as send_input:
+            with self.assertRaises(HTTPException) as raised:
+                server.robot_mode_transition(request, {"role": "student"})
+        self.assertEqual(raised.exception.status_code, 403)
+        send_input.assert_not_called()
+
+        with patch.object(
+            server,
+            "send_legacy_mode_input",
+            return_value={"status": "input_sent", "mode": "zero_movement"},
+        ) as send_input:
+            result = server.robot_mode_transition(request, {"role": "teacher"})
+
+        self.assertEqual(result["status"], "input_sent")
+        send_input.assert_called_once_with("zero_movement", True)
+
     def test_duet_service_connect_is_teacher_only(self):
         with self.assertRaises(HTTPException) as raised:
             server.duet_connect({"role": "student"})
@@ -1312,6 +1333,18 @@ class ServerClassroomTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 409)
         self.assertIn("Another robot operation is active", raised.exception.detail)
+
+    def test_robot_run_can_prepare_locomotion_for_calibration(self):
+        with patch.object(server, "ensure_sdk_motion_available"), patch.object(
+            server, "execute_robot_program", return_value={"status": "completed"}
+        ) as execute, patch.object(server, "stop_low_state_subscriber"):
+            result = server.run_code(
+                server.CodeRequest(code="robot.walk(1)", prepare_locomotion=True),
+                {"role": "teacher", "username": "teacher"},
+            )
+
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(execute.call_args.kwargs["prepare_locomotion"])
 
     def test_robot_status_reports_distance_provider_only_to_teacher(self):
         client = TestClient(app)
@@ -3577,6 +3610,28 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
         self.db_patcher.stop()
         self.temp_dir.cleanup()
 
+    def test_arm_test_reports_the_low_state_unavailable_reason(self):
+        request = server.LegacyArmTargetTestRequest(
+            target_rad=[0.2, 0.3, 0.1, 0.9, 0.2, 0.2, -0.3, 0.1, 0.9, -0.2],
+            confirm_robot_stationary=True,
+            confirm_arm_area_clear=True,
+        )
+        with patch.object(server, "_ARM_TEST_LOW_STATE_WAIT_SECONDS", 0), patch.object(
+            server, "ensure_sdk_motion_available"
+        ), patch.object(
+            server,
+            "robot_low_state",
+            return_value={
+                "status": "unavailable",
+                "reason": "Unitree rt/lowstate subscription is unavailable.",
+            },
+        ), patch.object(server, "get_robot_pose") as get_pose:
+            with self.assertRaises(HTTPException) as raised:
+                server.run_legacy_arm_target_test(request, {"role": "teacher", "username": "teacher"})
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertIn("Unitree rt/lowstate subscription is unavailable", raised.exception.detail)
+        get_pose.assert_not_called()
+
     def workspace(self):
         evidence_id = f"armtest_{uuid.uuid4().hex}"
         workspace = {
@@ -3673,6 +3728,31 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
         ]
         server._validate_arm_workspace(workspace)
 
+    def test_schema_two_stores_transition_separately_and_invalidates_changed_timing(self):
+        workspace = self.workspace()
+        keyframe = workspace["keyframes"][0]
+        keyframe["target_rad"][0] = 0.5
+        keyframe.pop("transition_seconds")
+        workspace["schema_version"] = 2
+        workspace["transitions"] = [{
+            "id": "transition-1",
+            "from_keyframe_id": None,
+            "to_keyframe_id": keyframe["id"],
+            "duration_seconds": 0.3,
+        }]
+        server._validate_arm_workspace(workspace)
+        server._store_arm_workspace(workspace, "teacher", allow_stage_restore=True)
+
+        workspace["transitions"][0]["duration_seconds"] = 0.4
+        changed = server._store_arm_workspace(workspace, "teacher")
+        self.assertEqual(changed["lifecycle"]["test_status"], "untested")
+        self.assertFalse(changed["lifecycle"]["approved"])
+
+        workspace["transitions"][0]["from_keyframe_id"] = "missing-pose"
+        with self.assertRaises(HTTPException) as raised:
+            server._validate_arm_workspace(workspace)
+        self.assertIn("connect", raised.exception.detail)
+
     def test_explicit_approval_requires_passing_physical_evidence(self):
         workspace = self.workspace()
         workspace["lifecycle"]["test_status"] = "untested"
@@ -3724,31 +3804,18 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
                 "calibration_readings": [{"target_index": 0, "readings": {"pose": {"frame_id": "odom"}}}],
             },
         }
-        with patch.object(server, "ensure_sdk_motion_available"), patch.object(
-            server, "test_legacy_arm_targets", return_value=report
-        ) as test_target, patch.object(
-            server,
-            "get_robot_pose",
-            return_value={
-                "ready": True,
-                "preferred_frame": "odom",
-                "poses": [{
-                    "ready": True,
-                    "frame_id": "odom",
-                    "base_frame": "base_link",
-                    "x": 0.0,
-                    "y": 0.0,
-                    "z": 0.8,
-                    "yaw_rad": 0.0,
-                    "timestamp": "2025-01-01T00:00:00Z",
-                    "age_ms": 10.0,
-                    "source": "tf2",
-                }],
-            },
-        ), patch.object(
-            server,
-            "robot_low_state",
-            return_value={
+        capture_order = []
+        low_state_attempts = {"count": 0}
+
+        def capture_low_state():
+            capture_order.append("low_state")
+            low_state_attempts["count"] += 1
+            if low_state_attempts["count"] == 1:
+                return {
+                    "status": "unavailable",
+                    "reason": "Waiting for the first Unitree rt/lowstate message.",
+                }
+            return {
                 "status": "available",
                 "received_at": "2025-01-01T00:00:00Z",
                 "age_ms": 10.0,
@@ -3757,11 +3824,41 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
                     {"joint_name": name, "motor_index": index}
                     for name, index in server.JOINT_MOTOR_INDICES
                 ],
-            },
-        ):
+            }
+
+        with patch.object(server, "ensure_sdk_motion_available"), patch.object(
+            server, "test_legacy_arm_targets", return_value=report
+        ) as test_target, patch.object(
+            server,
+            "get_robot_pose",
+            side_effect=lambda *args: (
+                capture_order.append("pose"),
+                {
+                    "ready": True,
+                    "preferred_frame": "odom",
+                    "poses": [{
+                        "ready": True,
+                        "frame_id": "odom",
+                        "base_frame": "base_link",
+                        "x": 0.0,
+                        "y": 0.0,
+                        "z": 0.8,
+                        "yaw_rad": 0.0,
+                        "timestamp": "2025-01-01T00:00:00Z",
+                        "age_ms": 10.0,
+                        "source": "tf2",
+                    }],
+                },
+            )[1],
+        ), patch.object(
+            server,
+            "robot_low_state",
+            side_effect=capture_low_state,
+        ), patch.object(server.time, "sleep"):
             result = server.run_legacy_arm_target_test(request, {"role": "teacher", "username": "teacher"})
 
         test_target.assert_called_once()
+        self.assertEqual(capture_order, ["low_state", "low_state", "pose"])
         self.assertTrue(test_target.call_args.kwargs["include_recording"])
         self.assertEqual(result["workspace"]["lifecycle"]["test_status"], "passed")
         self.assertNotIn("recording", result)

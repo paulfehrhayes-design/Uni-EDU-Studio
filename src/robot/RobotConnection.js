@@ -92,11 +92,11 @@ export class SdkRobotConnection {
     });
   }
 
-  async run(code) {
+  async run(code, { prepareLocomotion = false } = {}) {
     getPhysicalCommands(code, 'SDK', (method) => commandDefinitions.get(method)?.adapters.sdk === true);
     return this.request('/api/run', {
       method: 'POST',
-      body: JSON.stringify({ code }),
+      body: JSON.stringify({ code, ...(prepareLocomotion ? { prepare_locomotion: true } : {}) }),
     });
   }
 

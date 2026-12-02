@@ -17,6 +17,13 @@ const LEGACY_ACTIONS = [
   { section: 'Arms / gestures', label: 'Wave', code: 'robot.arm_action("high wave")' },
 ];
 
+const LEGACY_MODE_ACTIONS = [
+  { mode: 'zero_movement', label: 'Zero movement', input: 'L2 + Y' },
+  { mode: 'damping', label: 'Damping', input: 'L2 + B' },
+  { mode: 'locked_standing', label: 'Locked standing', input: 'L2 + ↑' },
+  { mode: 'running', label: 'Running', input: 'R2 + A' },
+];
+
 const DUET_ACTIONS = [
   { section: 'Walk / turn', label: 'Forward · 0.6 s', code: 'duet.walk(0.6)' },
   { section: 'Walk / turn', label: 'Backward · 0.6 s', code: 'duet.backward(0.6)' },
@@ -55,6 +62,7 @@ export default function TeacherRobotControls({
   transitionStatus,
   onRun,
   onStop,
+  onModeTransition,
   onTransition,
 }) {
   const [operatorConfirmedStable, setOperatorConfirmedStable] = useState(false);
@@ -125,6 +133,32 @@ export default function TeacherRobotControls({
             {transitionStatus || 'Transitions are checked against the live FSM and configured state graph. Passive is damped, not zero torque.'}
             {' '}App confirmation does not verify the robot's physical posture.
           </p>
+        </section>
+      )}
+
+      {!isDuet && (
+        <section className="space-y-2 rounded-lg border border-cyan-500/40 bg-slate-900 p-3">
+          <h2 className="text-sm font-semibold text-cyan-100">Legacy mode transitions · handheld inputs</h2>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {LEGACY_MODE_ACTIONS.map((action) => (
+              <button
+                key={action.mode}
+                type="button"
+                disabled={!connected || busy || stopBusy}
+                onClick={() => onModeTransition(action)}
+                className="rounded-md border border-cyan-700 bg-cyan-950/60 px-3 py-2 text-left text-xs font-semibold text-cyan-100 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <span className="block">{action.label}</span>
+                <span className="mt-1 block font-normal text-cyan-200/80">{action.input}</span>
+              </button>
+            ))}
+          </div>
+          <p className="text-[11px] text-slate-400">
+            Sends a short wireless-controller input pulse. The app cannot verify the resulting robot mode; check the robot state onsite before continuing.
+          </p>
+          {transitionStatus && (
+            <p className="text-xs text-cyan-100" role="status" aria-live="polite">{transitionStatus}</p>
+          )}
         </section>
       )}
 

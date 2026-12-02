@@ -18,6 +18,80 @@ except ImportError:
 
 
 class G1RobotProgramTests(unittest.TestCase):
+    def test_legacy_mode_inputs_publish_handheld_bits_then_release_all_buttons(self):
+        publisher_instances = []
+
+        class FakePublisher:
+            def __init__(self, topic, message_type):
+                self.topic = topic
+                self.message_type = message_type
+                self.keys = []
+                publisher_instances.append(self)
+
+            def Init(self):
+                pass
+
+            def Write(self, message):
+                self.keys.append(message.keys)
+
+        class FakeMessage:
+            def __init__(self):
+                self.keys = 0
+
+        package = types.ModuleType("unitree_sdk2py")
+        core = types.ModuleType("unitree_sdk2py.core")
+        channel = types.ModuleType("unitree_sdk2py.core.channel")
+        channel.ChannelPublisher = FakePublisher
+        core.channel = channel
+        idl = types.ModuleType("unitree_sdk2py.idl")
+        unitree_go = types.ModuleType("unitree_sdk2py.idl.unitree_go")
+        msg = types.ModuleType("unitree_sdk2py.idl.unitree_go.msg")
+        dds = types.ModuleType("unitree_sdk2py.idl.unitree_go.msg.dds_")
+        dds.WirelessController_ = object
+        default = types.ModuleType("unitree_sdk2py.idl.default")
+        default.unitree_go_msg_dds__WirelessController_ = FakeMessage
+        package.core = core
+        package.idl = idl
+        idl.unitree_go = unitree_go
+        unitree_go.msg = msg
+        msg.dds_ = dds
+        idl.default = default
+        modules = {
+            "unitree_sdk2py": package,
+            "unitree_sdk2py.core": core,
+            "unitree_sdk2py.core.channel": channel,
+            "unitree_sdk2py.idl": idl,
+            "unitree_sdk2py.idl.default": default,
+            "unitree_sdk2py.idl.unitree_go": unitree_go,
+            "unitree_sdk2py.idl.unitree_go.msg": msg,
+            "unitree_sdk2py.idl.unitree_go.msg.dds_": dds,
+        }
+        expected = {
+            "zero_movement": (1 << 5) | (1 << 11),
+            "damping": (1 << 5) | (1 << 9),
+            "locked_standing": (1 << 5) | (1 << 12),
+            "running": (1 << 4) | (1 << 8),
+        }
+        with patch.dict(sys.modules, modules), patch.object(g1_robot, "_client", object()), \
+                patch.object(g1_robot.time, "sleep") as sleep:
+            for mode, button_bits in expected.items():
+                result = g1_robot.send_legacy_mode_input(mode, operator_confirmed_stable=True)
+                self.assertEqual(result["status"], "input_sent")
+                self.assertFalse(result["physical_state_verified"])
+                self.assertEqual(publisher_instances[-1].topic, "rt/wirelesscontroller")
+                self.assertEqual(
+                    publisher_instances[-1].keys,
+                    [button_bits] * g1_robot._WIRELESS_CONTROLLER_PULSE_FRAMES + [0],
+                )
+            self.assertEqual(sleep.call_count, len(expected) * g1_robot._WIRELESS_CONTROLLER_PULSE_FRAMES)
+
+    def test_legacy_mode_input_rejects_unconfirmed_or_unknown_requests(self):
+        with patch.object(g1_robot, "_client", object()):
+            with self.assertRaisesRegex(HTTPException, "Confirm the robot is stable"):
+                g1_robot.send_legacy_mode_input("zero_movement")
+            with self.assertRaisesRegex(HTTPException, "not supported"):
+                g1_robot.send_legacy_mode_input("unknown", operator_confirmed_stable=True)
+
     def test_published_arm_motion_command_accepts_only_a_literal_workspace_id(self):
         parsed = parse_robot_program('robot.arm_motion("arm-motion-id")')
         self.assertEqual(parsed, [{"method": "arm_motion", "workspace_id": "arm-motion-id"}])
@@ -51,7 +125,7 @@ class G1RobotProgramTests(unittest.TestCase):
 
         workspace = {
             "keyframes": [{
-                "target_rad": [0.0] * 10,
+                "target_rad": [0.0, 0.0, 0.0, 0.87, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0],
                 "transition_seconds": 2.0,
                 "hold_seconds": 0.5,
             }],
@@ -61,13 +135,61 @@ class G1RobotProgramTests(unittest.TestCase):
         result = g1_robot.execute_approved_arm_workspace(workspace, controller)
         self.assertEqual(result["movement_duration_seconds"], 2.0)
         self.assertEqual(len(controller.moves), 1)
-        self.assertEqual(controller.holds, [(tuple([0.0] * 10), 0.5)])
+        self.assertEqual(
+            controller.holds,
+            [(tuple([0.0, 0.0, 0.0, 0.87, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0]), 0.5)],
+        )
         self.assertTrue(controller.released)
 
         stopped_controller = FakeController(fail_on_move=True)
         with self.assertRaisesRegex(HTTPException, "stopped"):
             g1_robot.execute_approved_arm_workspace(workspace, stopped_controller)
         self.assertTrue(stopped_controller.released)
+
+    def test_approved_schema_two_workspace_executes_standalone_transition_durations(self):
+        class FakeController:
+            def __init__(self):
+                self.moves = []
+
+            def move_to(self, target, stop_requested, duration_seconds):
+                self.moves.append(duration_seconds)
+                return duration_seconds
+
+            def hold(self, target, duration, stop_requested):
+                pass
+
+            def release(self):
+                pass
+
+        workspace = {
+            "keyframes": [
+                {
+                    "id": "pose-1",
+                    "target_rad": [0.0, 0.0, 0.0, 0.87, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0],
+                    "hold_seconds": 0.0,
+                },
+                {
+                    "id": "pose-2",
+                    "target_rad": [0.1, 0.0, 0.0, 0.87, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0],
+                    "hold_seconds": 0.0,
+                },
+            ],
+            "transitions": [
+                {
+                    "id": "transition-1", "from_keyframe_id": None,
+                    "to_keyframe_id": "pose-1", "duration_seconds": 0.0,
+                },
+                {
+                    "id": "transition-2", "from_keyframe_id": "pose-1",
+                    "to_keyframe_id": "pose-2", "duration_seconds": 0.75,
+                },
+            ],
+            "ending": {"behavior": "release_in_final"},
+        }
+        controller = FakeController()
+        result = g1_robot.execute_approved_arm_workspace(workspace, controller)
+        self.assertEqual(controller.moves, [g1_robot.CONTROL_PERIOD_SECONDS, 0.75])
+        self.assertEqual(result["movement_duration_seconds"], 0.77)
 
     def test_navigation_sdk_velocity_uses_a_short_bounded_lease_and_stopmove(self):
         class FakeLoco:
@@ -1338,6 +1460,99 @@ class G1RobotProgramTests(unittest.TestCase):
             self.assertEqual(client.velocity_calls, [])
         finally:
             g1_robot._client, g1_robot._arm_client = original_clients
+
+    def test_calibration_preparation_stands_and_waits_for_walking_ready_fsm(self):
+        class FakeLocoClient:
+            def __init__(self):
+                self.responses = [(0, 706), (0, 706), (0, 500), (0, 500)]
+                self.fsm_requests = []
+
+            def GetFsmId(self):
+                return self.responses.pop(0)
+
+            def SetFsmId(self, fsm_id):
+                self.fsm_requests.append(fsm_id)
+                return 0
+
+        original_client = g1_robot._client
+        client = FakeLocoClient()
+        g1_robot._client = client
+        try:
+            with patch.object(g1_robot._stop_requested, "wait", return_value=False) as wait, patch.object(
+                g1_robot, "_move", return_value=(None, (0.0, 0.0, 0.0))
+            ) as move:
+                result = g1_robot.execute_robot_program(
+                    "robot.walktime(0.1)",
+                    prepare_locomotion=True,
+                )
+
+            self.assertEqual(client.fsm_requests, [500])
+            self.assertEqual(len(client.responses), 0)
+            self.assertEqual(result["commandsExecuted"], 1)
+            self.assertEqual(wait.call_args_list[0].args, (0.1,))
+            move.assert_called_once()
+        finally:
+            g1_robot._client = original_client
+
+    def test_calibration_preparation_stop_prevents_locomotion_command(self):
+        class FakeLocoClient:
+            def __init__(self):
+                self.fsm_requests = []
+
+            def GetFsmId(self):
+                return 0, 706
+
+            def SetFsmId(self, fsm_id):
+                self.fsm_requests.append(fsm_id)
+                return 0
+
+        original_client = g1_robot._client
+        client = FakeLocoClient()
+        g1_robot._client = client
+        try:
+            with patch.object(g1_robot._stop_requested, "wait", return_value=True), patch.object(
+                g1_robot._stop_requested, "is_set", side_effect=(False, True)
+            ), patch.object(g1_robot, "_move") as move:
+                with self.assertRaisesRegex(HTTPException, "stopped before the walking-ready state"):
+                    g1_robot.execute_robot_program(
+                        "robot.walktime(0.1)",
+                        prepare_locomotion=True,
+                    )
+
+            self.assertEqual(client.fsm_requests, [500])
+            move.assert_not_called()
+        finally:
+            g1_robot._client = original_client
+
+    def test_calibration_preparation_timeout_prevents_locomotion_command(self):
+        class FakeLocoClient:
+            def __init__(self):
+                self.fsm_requests = []
+
+            def GetFsmId(self):
+                return 0, 706
+
+            def SetFsmId(self, fsm_id):
+                self.fsm_requests.append(fsm_id)
+                return 0
+
+        original_client = g1_robot._client
+        client = FakeLocoClient()
+        g1_robot._client = client
+        try:
+            with patch.object(g1_robot.time, "monotonic", side_effect=(0, 21)), patch.object(
+                g1_robot._stop_requested, "wait", return_value=False
+            ), patch.object(g1_robot, "_move") as move:
+                with self.assertRaisesRegex(HTTPException, "did not reach walking-ready FSM 500"):
+                    g1_robot.execute_robot_program(
+                        "robot.walktime(0.1)",
+                        prepare_locomotion=True,
+                    )
+
+            self.assertEqual(client.fsm_requests, [500])
+            move.assert_not_called()
+        finally:
+            g1_robot._client = original_client
 
     def test_locomotion_fsm_probe_retries_one_sdk_timeout_before_allowing_motion(self):
         class FakeLocoClient:

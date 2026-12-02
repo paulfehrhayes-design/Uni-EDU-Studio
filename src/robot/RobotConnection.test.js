@@ -53,12 +53,14 @@ test('SDK adapter wraps the existing API and rejects unsupported commands before
     + 'else:\n'
     + '    robot.stand()',
   );
+  await connection.run('robot.walk(1)', { prepareLocomotion: true });
   await connection.stop();
   await assert.rejects(connection.run('robot.kickleft("mid")'), /not supported by the SDK connection/);
 
   assert.deepEqual(requests.map(([url]) => url), [
     '/api/robot/connect',
     '/api/robot/status',
+    '/api/run',
     '/api/run',
     '/api/run',
     '/api/run',
@@ -74,6 +76,10 @@ test('SDK adapter wraps the existing API and rejects unsupported commands before
     JSON.parse(requests[4][1].body).code,
     'obstacle_detected = True\nif obstacle_detected:\n    robot.walk(1)\nelse:\n    robot.stand()',
   );
+  assert.deepEqual(JSON.parse(requests[5][1].body), {
+    code: 'robot.walk(1)',
+    prepare_locomotion: true,
+  });
 });
 
 test('SDK status request can test LiDAR without running a robot command', async () => {
