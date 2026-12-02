@@ -1058,7 +1058,9 @@ def select_forward_distance(
 
 def _parse_nonempty_query_fields(query: str) -> dict[str, list[str]]:
     fields = [field for field in query.split("&") if field]
-    return parse_qs("&".join(fields), strict_parsing=True)
+    if any("=" not in field for field in fields):
+        raise ValueError("Invalid query parameter.")
+    return parse_qs("&".join(fields), strict_parsing=False)
 
 
 def select_sector_distances_array(
