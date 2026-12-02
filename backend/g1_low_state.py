@@ -16,9 +16,14 @@ LOW_STATE_CACHE_INTERVAL_SECONDS = 0.1
 
 
 def _finite_vector(values: Any, label: str) -> list[float]:
-    if not isinstance(values, (list, tuple)) or len(values) != 3:
+    if isinstance(values, (str, bytes)):
         raise ValueError(f"G1 LowState {label} must contain three values.")
-    vector = [float(value) for value in values]
+    try:
+        vector = [float(value) for value in values]
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"G1 LowState {label} must contain three values.") from error
+    if len(vector) != 3:
+        raise ValueError(f"G1 LowState {label} must contain three values.")
     if any(not math.isfinite(value) for value in vector):
         raise ValueError(f"G1 LowState {label} contains a non-finite value.")
     return vector

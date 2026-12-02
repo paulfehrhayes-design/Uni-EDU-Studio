@@ -310,6 +310,23 @@ class RosLidarProviderTests(unittest.TestCase):
             ros_lidar_provider.LOW_STATE_RELAY_SOURCE,
         )
 
+        empty_fields_request = Request(
+            f"{url}?&include_low_state=true&",
+            headers={"Authorization": "Bearer provider-secret"},
+        )
+        with urlopen(empty_fields_request, timeout=2) as response:
+            empty_fields_payload = json.load(response)
+        self.assertEqual(empty_fields_payload["low_state"]["status"], "available")
+
+        malformed_request = Request(
+            f"{url}?invalid",
+            headers={"Authorization": "Bearer provider-secret"},
+        )
+        with self.assertRaises(HTTPError) as malformed:
+            urlopen(malformed_request, timeout=2)
+        self.assertEqual(malformed.exception.code, 400)
+        malformed.exception.close()
+
     def test_pose_capture_cache_prefers_fresh_odometry_and_marks_stale_frames_unavailable(self):
         cache = PoseCaptureCache(["odom", "map"], "pelvis")
         timestamp = datetime.now(timezone.utc)

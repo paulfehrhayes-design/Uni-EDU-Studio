@@ -1056,6 +1056,11 @@ def select_forward_distance(
     )[0]
 
 
+def _parse_nonempty_query_fields(query: str) -> dict[str, list[str]]:
+    fields = [field for field in query.split("&") if field]
+    return parse_qs("&".join(fields), strict_parsing=True)
+
+
 def select_sector_distances_array(
     points: object,
     half_angle_degrees: float,
@@ -1504,13 +1509,16 @@ def serve_http(
                     body = json.dumps({"error": str(error)}, separators=(",", ":")).encode("utf-8")
                     self.send_response(503, "Joint state unavailable")
                 else:
-                    query = parse_qs(parsed_path.query, strict_parsing=True)
-                    include_values = query.get("include_low_state", [])
-                    if len(include_values) > 1 or any(
-                        value not in {"true", "false"} for value in include_values
-                    ) or any(key != "include_low_state" for key in query):
+                    try:
+                        query = _parse_nonempty_query_fields(parsed_path.query)
+                        include_values = query.get("include_low_state", [])
+                        if len(include_values) > 1 or any(
+                            value not in {"true", "false"} for value in include_values
+                        ) or any(key != "include_low_state" for key in query):
+                            raise ValueError("Invalid joint-state query parameters.")
+                    except ValueError as error:
                         body = json.dumps(
-                            {"error": "Invalid joint-state query parameters."},
+                            {"error": str(error) or "Invalid joint-state query parameters."},
                             separators=(",", ":"),
                         ).encode("utf-8")
                         self.send_response(400)
@@ -1521,16 +1529,22 @@ def serve_http(
                         self.wfile.write(body)
                         return
                     if include_values == ["true"]:
-                        payload["low_state"] = (
-                            low_state_cache.current_sample()
-                            if low_state_cache is not None
-                            else {
+                        try:
+                            payload["low_state"] = (
+                                low_state_cache.current_sample()
+                                if low_state_cache is not None
+                                else {
+                                    "status": "unavailable",
+                                    "reason": "ROS LowState relay is unavailable.",
+                                }
+                            )
+                        except (LookupError, ValueError) as error:
+                            payload["low_state"] = {
                                 "status": "unavailable",
-                                "reason": "ROS LowState relay is unavailable.",
+                                "reason": str(error),
                             }
-                        )
-                    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-                    self.send_response(200)
+                body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store, max-age=0")

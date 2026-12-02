@@ -1,4 +1,5 @@
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -31,7 +32,20 @@ class G1LowStateTests(unittest.TestCase):
             "dq": 27.0,
             "tau_est": 28.0,
         })
-        self.assertEqual(sample["imu_state"]["rpy"], [0.1, 0.2, 0.3])
+        self.assertAlmostEqual(sample["imu_state"]["rpy"][0], 0.1)
+        self.assertAlmostEqual(sample["imu_state"]["rpy"][1], 0.2)
+        self.assertAlmostEqual(sample["imu_state"]["rpy"][2], 0.3)
+
+    def test_extracts_ros_fixed_size_numeric_arrays(self):
+        message = low_state_message()
+        message.imu_state.rpy = array("f", [0.1, 0.2, 0.3])
+        message.imu_state.gyroscope = array("f", [0.4, 0.5, 0.6])
+        message.imu_state.accelerometer = array("f", [0.7, 0.8, 0.9])
+
+        sample = extract_g1_low_state(message)
+
+        for actual, expected in zip(sample["imu_state"]["rpy"], [0.1, 0.2, 0.3]):
+            self.assertAlmostEqual(actual, expected)
 
     def test_rejects_missing_motor_slots_and_non_finite_measurements(self):
         with self.assertRaisesRegex(ValueError, "too few motor"):
