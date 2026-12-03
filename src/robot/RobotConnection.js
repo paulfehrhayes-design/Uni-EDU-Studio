@@ -9,6 +9,7 @@ function getPhysicalCommands(code, adapter, isSupported) {
   const containsCondition = (nodes) => nodes.some((node) => (
     node.type === 'condition'
     || (node.type === 'repeat' && containsCondition(node.body))
+    || (node.type === 'concurrent' && containsCondition(node.actions))
   ));
   if (adapter !== 'SDK' && containsCondition(program)) {
     throw new Error(`Conditional programs require the authenticated G1 SDK backend; ${adapter} cannot evaluate sensor or Boolean branches.`);
@@ -26,6 +27,10 @@ function getPhysicalCommands(code, adapter, isSupported) {
       }
       if (node.type === 'condition') {
         pathCommandCount += Math.max(visit(node.then), visit(node.else));
+        continue;
+      }
+      if (node.type === 'concurrent') {
+        pathCommandCount += visit(node.actions);
         continue;
       }
       if (node.type === 'boolean_assignment') continue;
@@ -93,7 +98,10 @@ export class SdkRobotConnection {
   }
 
   async run(code, { prepareLocomotion = false } = {}) {
-    getPhysicalCommands(code, 'SDK', (method) => commandDefinitions.get(method)?.adapters.sdk === true);
+    getPhysicalCommands(code, 'SDK', (method) => (
+      method === 'shared_motion'
+      || commandDefinitions.get(method)?.adapters.sdk === true
+    ));
     return this.request('/api/run', {
       method: 'POST',
       body: JSON.stringify({ code, ...(prepareLocomotion ? { prepare_locomotion: true } : {}) }),

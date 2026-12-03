@@ -438,6 +438,7 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     if (node.type === 'command') return total + 1;
     if (node.type === 'boolean_assignment') return total;
     if (node.type === 'repeat') return total + node.times * countProgramCommands(node.body);
+    if (node.type === 'concurrent') return total + countProgramCommands(node.actions);
     return total + Math.max(countProgramCommands(node.then), countProgramCommands(node.else));
   }, 0);
   if (programNodes ? countProgramCommands(programNodes) === 0 : !commandMatches.length) {
@@ -1062,6 +1063,195 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
   };
   const booleanVariables = new Map();
 
+  const captureSimulatorState = () => ({
+    x,
+    y,
+    heading,
+    torsoPitch,
+    torsoRoll,
+    path: [...path],
+    actions: [...actions],
+    timeline: [...timeline],
+    jointState: { ...jointState },
+    collisionCount,
+    gaitPhase,
+    gaitWeight,
+    elapsedSeconds,
+    pendingLegacyArmReturn: pendingLegacyArmReturn
+      ? {
+        ...pendingLegacyArmReturn,
+        starts: pendingLegacyArmReturn.starts ? { ...pendingLegacyArmReturn.starts } : null,
+      }
+      : null,
+    poseTargets: { ...poseTargets },
+    booleanVariables: new Map(booleanVariables),
+  });
+
+  const replaceObject = (target, source) => {
+    Object.keys(target).forEach((key) => { delete target[key]; });
+    Object.assign(target, source);
+  };
+
+  const restoreSimulatorState = (state) => {
+    x = state.x;
+    y = state.y;
+    heading = state.heading;
+    torsoPitch = state.torsoPitch;
+    torsoRoll = state.torsoRoll;
+    path.splice(0, path.length, ...state.path);
+    actions.splice(0, actions.length, ...state.actions);
+    timeline.splice(0, timeline.length, ...state.timeline);
+    replaceObject(jointState, state.jointState);
+    collisionCount = state.collisionCount;
+    gaitPhase = state.gaitPhase;
+    gaitWeight = state.gaitWeight;
+    elapsedSeconds = state.elapsedSeconds;
+    pendingLegacyArmReturn = state.pendingLegacyArmReturn
+      ? {
+        ...state.pendingLegacyArmReturn,
+        starts: state.pendingLegacyArmReturn.starts
+          ? { ...state.pendingLegacyArmReturn.starts }
+          : null,
+      }
+      : null;
+    replaceObject(poseTargets, state.poseTargets);
+    booleanVariables.clear();
+    state.booleanVariables.forEach((value, name) => booleanVariables.set(name, value));
+  };
+
+  const getCommandResources = (node) => {
+    if (node.type !== 'command') return [];
+    if (node.method === 'shared_motion') {
+      return sharedMotions.some((motion) => motion.id === node.values[0]) ? ['arm'] : [];
+    }
+    if ([
+      'walk', 'walktime', 'backward', 'backwardtime', 'sidestep',
+      'slowwalk', 'slowwalktime', 'fastwalk', 'fastwalktime',
+      'turn', 'turn_around_180',
+    ].includes(node.method)) return ['locomotion'];
+    if (['arm_action', 'hold_arm', 'arm_motion'].includes(node.method)) return ['arm'];
+    return [];
+  };
+
+  const executeConcurrent = (node, sharedMotionStack) => {
+    const summary = {
+      label: 'Concurrent robot actions',
+      summary: `${node.actions[0].code} while ${node.actions[1].code}; the next command waits for both.`,
+    };
+    actions.push(summary);
+    timeline.push(summary);
+    addFrame();
+    const startState = captureSimulatorState();
+    const baseFrameCount = frames.length;
+
+    const captureBranch = (action) => {
+      try {
+        executeNodes([action], sharedMotionStack);
+      } catch (error) {
+        frames.splice(baseFrameCount);
+        restoreSimulatorState(startState);
+        throw error;
+      }
+      const branchFrames = frames.slice(baseFrameCount);
+      const state = captureSimulatorState();
+      frames.splice(baseFrameCount);
+      restoreSimulatorState(startState);
+      return {
+        frames: [frames[baseFrameCount - 1], ...branchFrames],
+        state,
+      };
+    };
+
+    const branches = node.actions.map(captureBranch);
+    const finalTime = Math.max(...branches.map((branch) => branch.state.elapsedSeconds));
+    branches.forEach((branch) => {
+      if (branch.state.elapsedSeconds >= finalTime) return;
+      restoreSimulatorState(branch.state);
+      const frameStart = frames.length;
+      while (elapsedSeconds < finalTime) {
+        elapsedSeconds = Math.min(finalTime, elapsedSeconds + 1 / 30);
+        addFrame();
+      }
+      branch.frames.push(...frames.slice(frameStart));
+      frames.splice(frameStart);
+      branch.state = captureSimulatorState();
+      restoreSimulatorState(startState);
+    });
+
+    const resourceSets = node.actions.map((action) => new Set(getCommandResources(action)));
+    const locomotionIndex = resourceSets.findIndex((resources) => resources.has('locomotion'));
+    const armIndex = resourceSets.findIndex((resources) => resources.has('arm'));
+    const baseIndex = locomotionIndex >= 0 ? locomotionIndex : armIndex >= 0 ? armIndex : 0;
+    const getFrameAt = (branch, time) => {
+      let selected = branch.frames[0];
+      for (const candidate of branch.frames) {
+        if (candidate.time > time) break;
+        selected = candidate;
+      }
+      return selected;
+    };
+    const eventKey = (event) => `${event.label}\n${event.summary}`;
+    const mergeEvents = (...eventLists) => [...new Map(
+      eventLists.flat().map((event) => [eventKey(event), event]),
+    ).values()];
+    const sampleTimes = [...new Set(
+      branches.flatMap((branch) => branch.frames.map((frame) => Number(frame.time.toFixed(3)))),
+    )].filter((time) => time > startState.elapsedSeconds).sort((left, right) => left - right);
+
+    const mergedFrames = sampleTimes.map((time) => {
+      const branchFrames = branches.map((branch) => getFrameAt(branch, time));
+      const baseFrame = branchFrames[baseIndex];
+      const armFrame = armIndex >= 0 ? branchFrames[armIndex] : baseFrame;
+      const joints = { ...baseFrame.joints };
+      if (armIndex >= 0) {
+        ARM_JOINTS.forEach((joint) => {
+          if (armFrame.joints[joint] !== undefined) joints[joint] = armFrame.joints[joint];
+        });
+      }
+      return {
+        ...baseFrame,
+        joints,
+        time,
+        actions: mergeEvents(...branchFrames.map((frame) => frame.actions)),
+        timeline: mergeEvents(...branchFrames.map((frame) => frame.timeline)),
+      };
+    });
+    frames.push(...mergedFrames);
+
+    const baseState = branches[baseIndex].state;
+    restoreSimulatorState(baseState);
+    if (armIndex >= 0 && armIndex !== baseIndex) {
+      const armState = branches[armIndex].state;
+      ARM_JOINTS.forEach((joint) => {
+        jointState[joint] = armState.jointState[joint];
+        if (armState.poseTargets[joint] !== undefined) poseTargets[joint] = armState.poseTargets[joint];
+        else delete poseTargets[joint];
+      });
+      pendingLegacyArmReturn = armState.pendingLegacyArmReturn
+        ? {
+          ...armState.pendingLegacyArmReturn,
+          starts: armState.pendingLegacyArmReturn.starts
+            ? { ...armState.pendingLegacyArmReturn.starts }
+            : null,
+        }
+        : null;
+    }
+    const finalFrame = mergedFrames.at(-1);
+    if (finalFrame) {
+      x = finalFrame.x;
+      y = finalFrame.y;
+      heading = finalFrame.heading;
+      torsoPitch = finalFrame.torsoPitch;
+      torsoRoll = finalFrame.torsoRoll;
+      path.splice(0, path.length, ...finalFrame.path);
+      replaceObject(jointState, finalFrame.joints);
+      actions.splice(0, actions.length, ...finalFrame.actions);
+      timeline.splice(0, timeline.length, ...finalFrame.timeline);
+      collisionCount = finalFrame.collisions;
+    }
+    elapsedSeconds = finalTime;
+  };
+
   const executeNodes = (nodes, sharedMotionStack = []) => {
     for (let index = 0; index < nodes.length; index += 1) {
       const node = nodes[index];
@@ -1080,6 +1270,13 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
           } else {
             executeNodes(parseG1Program(motion.code), [...sharedMotionStack, motionId]);
           }
+          continue;
+        }
+        if (node.method === 'say') {
+          const event = { label: 'Speak', summary: `Preview speech: ${node.values[0]}` };
+          actions.push(event);
+          timeline.push(event);
+          addFrame();
           continue;
         }
         if (node.method === 'arm_action') {
@@ -1115,6 +1312,10 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
         for (let iteration = 0; iteration < node.times; iteration += 1) {
           executeNodes(node.body, sharedMotionStack);
         }
+        continue;
+      }
+      if (node.type === 'concurrent') {
+        executeConcurrent(node, sharedMotionStack);
         continue;
       }
       let selectedThen;

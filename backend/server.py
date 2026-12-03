@@ -7699,9 +7699,13 @@ def find_available_port(start_port: int = 5179, max_tries: int = 20) -> int:
 
 # 托管前端静态文件 (构建后的 React 产物放在 backend/static 目录下)
 # 使用绝对路径，避免从项目根目录或其他目录启动时出现空白页
+@app.get("/", include_in_schema=False)
 @app.get("/arm-motion-planner", include_in_schema=False)
 def arm_motion_planner_page():
-    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+    return FileResponse(
+        os.path.join(STATIC_DIR, "index.html"),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")

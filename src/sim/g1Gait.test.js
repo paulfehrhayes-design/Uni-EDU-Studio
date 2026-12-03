@@ -78,6 +78,35 @@ test('legacy walking alternates both legs, swings articulated arms, and ends neu
   assert.equal(frames.at(-1).joints.right_elbow_joint, 0);
 });
 
+test('Legacy concurrent arm and locomotion branches preview together and fork-join at the longer duration', () => {
+  const motion = {
+    id: 'sm_0123456789abcdef0123456789abcdef',
+    name: 'Concurrent arm motion',
+    arm_workspace: {
+      keyframes: [{
+        target_rad: [0.2, 0.1, 0, 0.5, 0, 0.2, -0.1, 0, 0.5, 0],
+        transition_seconds: 1,
+        hold_seconds: 0.5,
+      }],
+      transitions: [{ duration_seconds: 1 }],
+    },
+  };
+  const frames = buildLegacyG1SimulationFrames(
+    'with robot.concurrent():\n'
+      + `    robot.shared_motion("${motion.id}")\n`
+      + '    robot.walktime(3)',
+    { sharedMotions: [motion] },
+  );
+  const finalFrame = frames.at(-1);
+
+  assert.equal(finalFrame.time, 3);
+  assert.ok(Math.abs(finalFrame.x - 1.2) < 0.01);
+  assert.ok(Math.abs(finalFrame.joints.left_shoulder_pitch_joint - 0.2 * 180 / Math.PI) < 0.01);
+  assert.ok(frames.some(({ joints }) => joints.left_knee_joint > 0));
+  assert.ok(frames.some(({ joints }) => joints.left_shoulder_pitch_joint !== frames[0].joints.left_shoulder_pitch_joint));
+  assert.match(finalFrame.actions[0].label, /Concurrent robot actions/);
+});
+
 test('legacy turns step in place while rotating the base without duplicating waist yaw', () => {
   const frames = buildLegacyG1SimulationFrames('robot.turn("left", 90)');
 

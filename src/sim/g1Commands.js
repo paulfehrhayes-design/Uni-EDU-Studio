@@ -240,7 +240,10 @@ const commandGroups = [
 export const G1_NOMINAL_STEP_METERS = 0.345;
 export const G1_COMMANDS = Object.freeze(commandGroups.flat());
 export const G1_EXECUTABLE_COMMANDS = Object.freeze(
-  G1_COMMANDS.filter((entry) => entry.physicalSupported && !['hold_arm', 'setvolume'].includes(entry.method)),
+  G1_COMMANDS.filter((entry) => (
+    entry.physicalSupported
+    && !['hold_arm', 'setvolume', 'squat_to_stand', 'lie_to_stand', 'stand_to_squat'].includes(entry.method)
+  )),
 );
 
 const COMMAND_BY_METHOD = new Map(G1_COMMANDS.map((entry) => [entry.method, entry]));
@@ -389,6 +392,29 @@ function uniqueArmFlowStates(states) {
 function advanceArmActionFlow(nodes, initialStates = [{ explicitHold: null, autoHoldRemaining: 0, heldGesture: null }]) {
   let states = initialStates;
   for (const node of nodes) {
+    if (node.type === 'concurrent') {
+      const armAction = node.actions.find((action) => (
+        action.type === 'command' && ['arm_action', 'hold_arm', 'arm_motion'].includes(action.method)
+      ));
+      const otherDuration = Math.max(
+        0,
+        ...node.actions
+          .filter((action) => action !== armAction)
+          .map(estimatedLegacyCommandDuration),
+      );
+      const armDuration = armAction ? estimatedLegacyCommandDuration(armAction) : 0;
+      const result = armAction
+        ? advanceArmActionFlow([armAction], states)
+        : { states, conflict: null };
+      if (result.conflict) return result;
+      const elapsedAfterArm = Math.max(0, Math.max(armDuration, otherDuration) - armDuration);
+      states = uniqueArmFlowStates(result.states.map((state) => ({
+        ...state,
+        autoHoldRemaining: Math.max(0, state.autoHoldRemaining - elapsedAfterArm),
+        heldGesture: state.autoHoldRemaining > elapsedAfterArm ? state.heldGesture : null,
+      })));
+      continue;
+    }
     if (node.type === 'repeat') {
       for (let iteration = 0; iteration < node.times; iteration += 1) {
         const result = advanceArmActionFlow(node.body, states);
@@ -409,7 +435,7 @@ function advanceArmActionFlow(nodes, initialStates = [{ explicitHold: null, auto
     }
     const nextStates = [];
     for (const state of states) {
-      if (node.type !== 'command' || !['arm_action', 'hold_arm'].includes(node.method)) {
+      if (node.type !== 'command' || !['arm_action', 'hold_arm', 'arm_motion'].includes(node.method)) {
         const duration = estimatedLegacyCommandDuration(node);
         nextStates.push({
           ...state,
@@ -506,6 +532,38 @@ function parseDistanceCondition(text, lineNumber) {
   };
 }
 
+const LEGACY_LOCOMOTION_METHODS = new Set([
+  'walk', 'walktime', 'backward', 'backwardtime', 'sidestep',
+  'slowwalk', 'slowwalktime', 'fastwalk', 'fastwalktime',
+  'turn', 'turn_around_180',
+]);
+const LEGACY_ARM_METHODS = new Set(['arm_action', 'hold_arm', 'arm_motion']);
+const LEGACY_POSTURE_METHODS = new Set(['stand', 'squat_to_stand', 'lie_to_stand', 'stand_to_squat']);
+
+function validateConcurrentActions(actions, lineNumber) {
+  const resources = actions.map(({ method }) => (
+    LEGACY_LOCOMOTION_METHODS.has(method)
+      ? 'locomotion'
+      : LEGACY_ARM_METHODS.has(method)
+        ? 'arm'
+        : LEGACY_POSTURE_METHODS.has(method)
+          ? 'posture'
+          : method === 'shared_motion' ? 'unknown' : 'other'
+  ));
+  if (resources.includes('posture')) {
+    throw new Error(`Concurrent actions on line ${lineNumber} cannot include posture commands.`);
+  }
+  if (resources.filter((resource) => resource === 'arm').length > 1) {
+    throw new Error(`Concurrent actions on line ${lineNumber} cannot run two arm commands at once.`);
+  }
+  if (resources.filter((resource) => resource === 'locomotion').length > 1) {
+    throw new Error(`Concurrent actions on line ${lineNumber} cannot run two locomotion commands at once.`);
+  }
+  if (!resources.some((resource) => ['arm', 'locomotion', 'unknown'].includes(resource))) {
+    throw new Error(`Concurrent actions on line ${lineNumber} must include an arm or locomotion command.`);
+  }
+}
+
 function parseLines(lines, startIndex, indentLevel, depth, booleanVariables = new Set()) {
   if (depth > 5) throw new Error('Programs may be nested at most five levels.');
   const nodes = [];
@@ -582,6 +640,23 @@ function parseLines(lines, startIndex, indentLevel, depth, booleanVariables = ne
       continue;
     }
 
+    if (text === 'with robot.concurrent():') {
+      const bodyStart = nextProgramLine(lines, index + 1);
+      if (bodyStart >= lines.length || lines[bodyStart].indent <= indentLevel) {
+        throw new Error(`Concurrent action on line ${lineNumber} needs one action in each slot.`);
+      }
+      const [actions, nextIndex] = parseLines(
+        lines, bodyStart, lines[bodyStart].indent, depth + 1, new Set(booleanVariables),
+      );
+      if (actions.length !== 2 || actions.some((node) => node.type !== 'command')) {
+        throw new Error(`Concurrent action on line ${lineNumber} must contain exactly two simple robot commands.`);
+      }
+      validateConcurrentActions(actions, lineNumber);
+      nodes.push({ type: 'concurrent', actions });
+      index = nextIndex;
+      continue;
+    }
+
     const loop = text.match(/^for\s+\w+\s+in\s+range\(\s*(?:0\s*,\s*)?(\d+)\s*\)\s*:\s*$/);
     if (loop) {
       const times = Number(loop[1]);
@@ -618,6 +693,7 @@ export function parseG1Program(code = '') {
     if (node.type === 'command') return total + 1;
     if (node.type === 'boolean_assignment') return total;
     if (node.type === 'repeat') return total + node.times * commandCount(node.body);
+    if (node.type === 'concurrent') return total + commandCount(node.actions);
     return total + Math.max(commandCount(node.then), commandCount(node.else));
   }, 0);
   if (commandCount(normalized) > 400) {
@@ -636,6 +712,9 @@ export function flattenG1Commands(nodes, result = []) {
     if (node.type === 'condition') {
       throw new Error('Programs with distance conditions cannot be flattened without sensor data.');
     }
+    if (node.type === 'concurrent') {
+      throw new Error('Concurrent programs cannot be flattened without losing their timing.');
+    }
     if (node.type === 'boolean_assignment') return;
     for (let count = 0; count < node.times; count += 1) flattenG1Commands(node.body, result);
   });
@@ -650,12 +729,33 @@ export function formatG1Program(nodes, indent = 0) {
     if (node.type === 'repeat') {
       return `${padding}for _ in range(${node.times}):\n${formatG1Program(node.body, indent + 4)}`;
     }
+    if (node.type === 'concurrent') {
+      return `${padding}with robot.concurrent():\n${node.actions
+        .map((action) => `${' '.repeat(indent + 4)}${action.code}`)
+        .join('\n')}`;
+    }
     const thenBody = formatG1Program(node.then, indent + 4);
     const elseBody = node.else.length
       ? `\n${padding}else:\n${formatG1Program(node.else, indent + 4)}`
       : '';
     return `${padding}if ${node.code}:\n${thenBody}${elseBody}`;
   }).join('\n');
+}
+
+export function getG1BlocklyConcurrentBlock() {
+  return {
+    type: 'g1_concurrent_action',
+    category: 'Concurrent actions',
+    message0: 'Do %1 while %2',
+    args0: [
+      { type: 'input_statement', name: 'DO' },
+      { type: 'input_statement', name: 'WHILE' },
+    ],
+    previousStatement: null,
+    nextStatement: null,
+    colour: 210,
+    tooltip: 'Start one arm or locomotion command alongside another. The next block starts when both commands finish.',
+  };
 }
 
 export function getG1BlocklyConditionBlocks() {

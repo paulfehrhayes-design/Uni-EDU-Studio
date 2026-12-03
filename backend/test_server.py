@@ -17,6 +17,14 @@ app = server.app
 
 
 class ServerClassroomTests(unittest.TestCase):
+    def test_frontend_entry_routes_serve_the_built_page_without_browser_caching(self):
+        with TestClient(server.app) as client:
+            for path in ("/", "/arm-motion-planner"):
+                response = client.get(path)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("no-store", response.headers["cache-control"])
+                self.assertIn('id="root"', response.text)
+
     def test_legacy_mode_transition_is_teacher_only_and_uses_the_checked_request(self):
         request = server.LegacyModeTransitionRequest(
             mode="zero_movement",

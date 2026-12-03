@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import * as Blockly from 'blockly';
 import { pythonGenerator } from 'blockly/python';
 import recordedMotions from '../../g1-recorded-motions.json' with { type: 'json' };
-import { flattenG1Commands, formatG1Program, G1_COMMANDS, G1_EXECUTABLE_COMMANDS, G1_NOMINAL_STEP_METERS, LEGACY_ARM_ACTIONS_THAT_HOLD, getG1BlocklyCommandBlocks, getG1BlocklyConditionBlocks, parseG1Program } from './g1Commands.js';
+import { flattenG1Commands, formatG1Program, G1_COMMANDS, G1_EXECUTABLE_COMMANDS, G1_NOMINAL_STEP_METERS, LEGACY_ARM_ACTIONS_THAT_HOLD, getG1BlocklyCommandBlocks, getG1BlocklyConcurrentBlock, getG1BlocklyConditionBlocks, parseG1Program } from './g1Commands.js';
 import {
   compileLegacyApprovedMotionPrompt,
   compileLegacyVisionMotion,
@@ -26,9 +26,6 @@ test('G1 command catalog emits matching bounded Blockly commands', () => {
       'g1_command_turn_left_105',
       'g1_command_turn_right_105',
       'g1_command_turn_around_180',
-      'g1_command_squat_to_stand',
-      'g1_command_lie_to_stand',
-      'g1_command_stand_to_squat',
       'g1_command_arm_action_release_arm',
       'g1_command_arm_action_two_hand_kiss',
       'g1_command_arm_action_left_kiss',
@@ -78,11 +75,13 @@ test('G1 command catalog emits matching bounded Blockly commands', () => {
   );
   assert.deepEqual(
     G1_EXECUTABLE_COMMANDS.filter((command) => command.category === 'Postures').map(({ method }) => method),
-    ['squat_to_stand', 'lie_to_stand', 'stand_to_squat'],
+    [],
   );
-  assert.equal(G1_EXECUTABLE_COMMANDS.find((command) => command.method === 'squat_to_stand').sdkMethod, 'LocoClient.SetFsmId(706) / Squat2StandUp');
-  assert.equal(G1_EXECUTABLE_COMMANDS.find((command) => command.method === 'lie_to_stand').sdkMethod, 'LocoClient.SetFsmId(702) / Lie2StandUp');
-  assert.equal(G1_EXECUTABLE_COMMANDS.find((command) => command.method === 'stand_to_squat').sdkMethod, 'LocoClient.SetFsmId(706) / StandUp2Squat');
+  assert.ok(G1_COMMANDS.some((command) => command.method === 'squat_to_stand'));
+  assert.ok(!blocks.some((block) => ['g1_command_squat_to_stand', 'g1_command_lie_to_stand', 'g1_command_stand_to_squat'].includes(block.type)));
+  assert.equal(G1_COMMANDS.find((command) => command.method === 'squat_to_stand').sdkMethod, 'LocoClient.SetFsmId(706) / Squat2StandUp');
+  assert.equal(G1_COMMANDS.find((command) => command.method === 'lie_to_stand').sdkMethod, 'LocoClient.SetFsmId(702) / Lie2StandUp');
+  assert.equal(G1_COMMANDS.find((command) => command.method === 'stand_to_squat').sdkMethod, 'LocoClient.SetFsmId(706) / StandUp2Squat');
   assert.equal(G1_EXECUTABLE_COMMANDS[0].sdkMethod, 'LocoClient.Start() / SetFsmId(500)');
   assert.equal(G1_EXECUTABLE_COMMANDS[1].sdkMethod, null);
   assert.match(G1_EXECUTABLE_COMMANDS.find((command) => command.method === 'wait').description, /Pause/);
@@ -494,6 +493,30 @@ test('G1 parser reads multiple student IDE lines and nested repeat blocks', () =
   assert.equal(nodes[2].code, 'robot.stand()');
 });
 
+test('Legacy concurrent blocks allow one arm and one locomotion command and round-trip', () => {
+  const code = 'with robot.concurrent():\n'
+    + '    robot.shared_motion("sm_0123456789abcdef")\n'
+    + '    robot.walktime(1.5)';
+  const nodes = parseG1Program(code);
+
+  assert.equal(nodes[0].type, 'concurrent');
+  assert.deepEqual(nodes[0].actions.map(({ method }) => method), ['shared_motion', 'walktime']);
+  assert.equal(formatG1Program(nodes), code);
+  assert.throws(() => flattenG1Commands(nodes), /cannot be flattened without losing their timing/);
+  assert.equal(getG1BlocklyConcurrentBlock().type, 'g1_concurrent_action');
+});
+
+test('Legacy concurrent blocks reject duplicate movement lanes and posture commands', () => {
+  for (const code of [
+    'with robot.concurrent():\n    robot.walk(1)\n    robot.turn("left", 90)',
+    'with robot.concurrent():\n    robot.arm_action("clap")\n    robot.hold_arm("hands up", 1)',
+    'with robot.concurrent():\n    robot.stand()\n    robot.walk(1)',
+    'with robot.concurrent():\n    robot.walk(1)\n    robot.say("Hello", 1)\n    robot.wait(1)',
+  ]) {
+    assert.throws(() => parseG1Program(code));
+  }
+});
+
 test('G1 posture commands parse and preview distinct simulator transitions', () => {
   const methods = ['squat_to_stand', 'lie_to_stand', 'stand_to_squat'];
   methods.forEach((method) => {
@@ -564,6 +587,12 @@ test('legacy held gestures allow other actions but reject overlapping gestures',
   assert.throws(() => parseG1Program(
     'robot.arm_action("hands up")\n'
     + 'robot.walk(2)\n'
+    + 'robot.arm_action("reject")',
+  ), /gesture is still active/);
+  assert.throws(() => parseG1Program(
+    'with robot.concurrent():\n'
+    + '    robot.arm_action("hands up")\n'
+    + '    robot.walktime(3)\n'
     + 'robot.arm_action("reject")',
   ), /gesture is still active/);
   assert.throws(() => parseG1Program(

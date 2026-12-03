@@ -29,7 +29,7 @@ import {
   compileLegacyVisionMotion,
   compileMotionPrompt,
 } from './sim/textToMotion';
-import { flattenG1Commands, formatG1Program, G1_ARM_PRESET_DESCRIPTIONS, G1_COMMANDS, G1_EXECUTABLE_COMMANDS, G1_NOMINAL_STEP_METERS, getG1BlocklyCommandBlocks, getG1BlocklyConditionBlocks, parseG1Program } from './sim/g1Commands';
+import { flattenG1Commands, formatG1Program, G1_ARM_PRESET_DESCRIPTIONS, G1_COMMANDS, G1_EXECUTABLE_COMMANDS, G1_NOMINAL_STEP_METERS, getG1BlocklyCommandBlocks, getG1BlocklyConcurrentBlock, getG1BlocklyConditionBlocks, parseG1Program } from './sim/g1Commands';
 import {
   DUET_COMMANDS,
   compileDuetMotionPrompt,
@@ -4155,6 +4155,7 @@ export default function App() {
     };
     const legacyDefinitions = [
       ...getG1BlocklyCommandBlocks(G1_EXECUTABLE_COMMANDS),
+      getG1BlocklyConcurrentBlock(),
       ...getG1BlocklyConditionBlocks().map((definition) => ({ ...definition, category: 'Conditions' })),
       ...legacySharedMotionBlocks,
     ];
@@ -4170,7 +4171,11 @@ export default function App() {
     const isDuetVersion = controllerVersion === 'duet';
     const commandBlocks = isDuetVersion
       ? getDuetBlocklyCommandBlocks(savedDuetMotions, getDuetSharedMotions())
-      : [...getG1BlocklyCommandBlocks(legacyCommandsForCurrentUser), ...legacySharedMotionBlocks];
+      : [
+        ...getG1BlocklyCommandBlocks(legacyCommandsForCurrentUser),
+        getG1BlocklyConcurrentBlock(),
+        ...legacySharedMotionBlocks,
+      ];
     const visibleCommandBlocks = commandBlocks.filter(({ type }) => !hiddenCommandTypes.includes(type));
     const categories = [...new Set(commandBlocks.map((definition) => definition.category))];
     const commandCategoriesXml = categories.map((category) => {
@@ -4262,6 +4267,7 @@ export default function App() {
     const commandBlocks = [
       ...ROBOT_IDE_COMMAND_BLOCKS,
       ...getG1BlocklyCommandBlocks(G1_COMMANDS),
+      getG1BlocklyConcurrentBlock(),
       ...legacySharedMotionBlocks,
       ...getG1BlocklyConditionBlocks(),
       ...getDuetBlocklyCommandBlocks(savedDuetMotions, getDuetSharedMotions()),
@@ -4282,6 +4288,12 @@ export default function App() {
       if (blockDef.type === 'duet_concurrent_action') {
         pythonGenerator.forBlock[blockDef.type] = (block, generator) => (
           `with duet.concurrent():\n${generator.statementToCode(block, 'LOCOMOTION')}${generator.statementToCode(block, 'GESTURE')}`
+        );
+        return;
+      }
+      if (blockDef.type === 'g1_concurrent_action') {
+        pythonGenerator.forBlock[blockDef.type] = (block, generator) => (
+          `with robot.concurrent():\n${generator.statementToCode(block, 'DO')}${generator.statementToCode(block, 'WHILE')}`
         );
         return;
       }
@@ -5212,7 +5224,9 @@ export default function App() {
           if (node.type === 'repeat') {
             block = workspace.newBlock('controls_repeat_ext');
           } else if (node.type === 'concurrent') {
-            block = workspace.newBlock('duet_concurrent_action');
+            block = workspace.newBlock(controllerVersion === 'duet'
+              ? 'duet_concurrent_action'
+              : 'g1_concurrent_action');
           } else if (node.type === 'condition') {
             block = workspace.newBlock('controls_if');
             if (node.else.length) {
@@ -5297,8 +5311,13 @@ export default function App() {
           else if (parentConnection) parentConnection.connect(block.previousConnection);
           if (node.type === 'repeat') createBlocks(node.body, block.getInput('DO').connection);
           if (node.type === 'concurrent') {
-            createBlocks([node.movement], block.getInput('LOCOMOTION').connection);
-            createBlocks([node.gesture], block.getInput('GESTURE').connection);
+            if (controllerVersion === 'duet') {
+              createBlocks([node.movement], block.getInput('LOCOMOTION').connection);
+              createBlocks([node.gesture], block.getInput('GESTURE').connection);
+            } else {
+              createBlocks([node.actions[0]], block.getInput('DO').connection);
+              createBlocks([node.actions[1]], block.getInput('WHILE').connection);
+            }
           }
           if (node.type === 'condition') {
             createBlocks(node.then, block.getInput('DO0').connection);

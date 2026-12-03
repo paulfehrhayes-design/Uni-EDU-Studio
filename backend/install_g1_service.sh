@@ -82,29 +82,7 @@ if [[ ! -d "$PROJECT_DIR/node_modules" ||
 else
   echo "Frontend dependencies are unchanged; reusing node_modules."
 fi
-FRONTEND_BUILD_MARKER="$LIDAR_CONFIG_DIR/frontend-build.sha256"
-FRONTEND_BUILD_SIGNATURE="$(
-  {
-    sha256sum \
-      "$PROJECT_DIR/package.json" \
-      "$PROJECT_DIR/package-lock.json" \
-      "$PROJECT_DIR/index.html" \
-      "$PROJECT_DIR/vite.config.js" \
-      "$PROJECT_DIR/postcss.config.js" \
-      "$PROJECT_DIR/tailwind.config.js"
-    find "$PROJECT_DIR/src" "$PROJECT_DIR/public" -type f -print0 \
-      | sort -z | xargs -0 -r sha256sum
-  } | sha256sum | awk '{print $1}'
-)"
-if [[ ! -f "$PROJECT_DIR/backend/static/index.html" ||
-      ! -f "$FRONTEND_BUILD_MARKER" ||
-      "$(cat "$FRONTEND_BUILD_MARKER")" != "$FRONTEND_BUILD_SIGNATURE" ]]; then
-  echo "Building the hosted frontend bundle"
-  npm run build
-  printf '%s\n' "$FRONTEND_BUILD_SIGNATURE" > "$FRONTEND_BUILD_MARKER"
-else
-  echo "Hosted frontend is unchanged; reusing the existing production bundle."
-fi
+bash "$PROJECT_DIR/backend/build_frontend.sh"
 
 UNIT_DIR="$HOME/.config/systemd/user"
 mkdir -p "$UNIT_DIR"
@@ -123,6 +101,7 @@ Environment=UNITREE_INTERFACE=$UNITREE_INTERFACE
 Environment=UNI_EDU_PORT=5179
 Environment=DUET_CONTROL_DIR=$DUET_CONTROL_DIR
 Environment=DUET_EXPECTED_POLICY_ID=$DUET_EXPECTED_POLICY_ID
+ExecStartPre=/bin/bash $PROJECT_DIR/backend/build_frontend.sh
 ExecStart=$PYTHON $PROJECT_DIR/backend/server.py
 Restart=on-failure
 RestartSec=3

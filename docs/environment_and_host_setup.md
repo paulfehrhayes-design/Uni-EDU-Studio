@@ -116,9 +116,10 @@ http://192.168.123.164:5179
 ```
 
 ### What this mode does
-- Builds the frontend once
+- Builds the frontend and refreshes it when source files change
 - Starts the FastAPI backend
 - Serves the app from the backend on port 5179
+- The installed systemd service checks the frontend source fingerprint before each start and rebuilds the hosted bundle when the source has changed. `backend/run_robot.sh` does the same before launching the server directly.
 
 > If you skip `npm run build`, the backend has nothing to serve and the page can appear blank.
 

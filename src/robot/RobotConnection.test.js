@@ -82,6 +82,38 @@ test('SDK adapter wraps the existing API and rejects unsupported commands before
   });
 });
 
+test('SDK adapter forwards published shared-motion references to the backend', async () => {
+  const requests = [];
+  const connection = new SdkRobotConnection(async (...args) => {
+    requests.push(args);
+    return { status: 'completed' };
+  });
+
+  await connection.run('robot.shared_motion("sm_0123456789abcdef")');
+
+  assert.deepEqual(requests, [[
+    '/api/run',
+    { method: 'POST', body: JSON.stringify({ code: 'robot.shared_motion("sm_0123456789abcdef")' }) },
+  ]]);
+});
+
+test('SDK adapter forwards explicit concurrent arm and locomotion actions', async () => {
+  const requests = [];
+  const connection = new SdkRobotConnection(async (...args) => {
+    requests.push(args);
+    return { status: 'completed' };
+  });
+  const code = 'with robot.concurrent():\n'
+    + '    robot.shared_motion("sm_0123456789abcdef")\n'
+    + '    robot.walktime(1.5)';
+
+  await connection.run(code);
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0][0], '/api/run');
+  assert.deepEqual(JSON.parse(requests[0][1].body), { code });
+});
+
 test('SDK status request can test LiDAR without running a robot command', async () => {
   const requests = [];
   const connection = new SdkRobotConnection(async (...args) => {

@@ -97,11 +97,136 @@ class G1RobotProgramTests(unittest.TestCase):
         self.assertEqual(parsed, [{"method": "arm_motion", "workspace_id": "arm-motion-id"}])
         with self.assertRaisesRegex(CommandValidationError, "quoted string"):
             parse_robot_program("robot.arm_motion(workspace_id)")
-        with self.assertRaisesRegex(HTTPException, "must run alone"):
-            g1_robot.execute_robot_program(
-                'robot.arm_motion("arm-motion-id")\nrobot.walk(1)',
-                arm_motion_provider=lambda _: {},
-            )
+        self.assertEqual(
+            parse_robot_program(
+                'robot.arm_motion("arm-motion-id")\nrobot.walk(1)'
+            ),
+            [
+                {"method": "arm_motion", "workspace_id": "arm-motion-id"},
+                {"method": "walk", "steps": 1},
+            ],
+        )
+
+    def test_explicit_concurrent_block_accepts_distinct_arm_and_locomotion_lanes(self):
+        parsed = parse_robot_program(
+            'with robot.concurrent():\n'
+            '    robot.arm_motion("arm-motion-id")\n'
+            '    robot.walktime(1.5)'
+        )
+        self.assertEqual(parsed[0]["type"], "concurrent")
+        self.assertEqual(
+            [action["method"] for action in parsed[0]["actions"]],
+            ["arm_motion", "walktime"],
+        )
+        for code in (
+            'with robot.concurrent():\n    robot.walk(1)\n    robot.turn("left", 90)',
+            'with robot.concurrent():\n    robot.arm_action("clap")\n    robot.hold_arm("hands up", 1)',
+            'with robot.concurrent():\n    robot.stand()\n    robot.walk(1)',
+            'with robot.concurrent():\n    robot.walk(1)\n    robot.say("Hello", 1)\n    robot.wait(1)',
+        ):
+            with self.subTest(code=code), self.assertRaises(CommandValidationError):
+                parse_robot_program(code)
+
+    def test_approved_arm_motion_runs_sequentially_with_locomotion(self):
+        class FakeLocoClient:
+            def SetVelocity(self, *args):
+                return 0
+
+            def StopMove(self):
+                return 0
+
+        class FakeController:
+            def __init__(self):
+                self.released = False
+
+            def move_to(self, target, stop_requested, duration_seconds):
+                return duration_seconds
+
+            def hold(self, target, duration, stop_requested):
+                return None
+
+            def release(self):
+                self.released = True
+
+        original_controller = g1_robot._arm_sdk_controller
+        controller = FakeController()
+        try:
+            g1_robot._arm_sdk_controller = controller
+            with patch.object(g1_robot, "_client", FakeLocoClient()), \
+                    patch.object(g1_robot, "_require_locomotion_ready"), \
+                    patch.object(g1_robot, "robot_low_state", return_value={"status": "available"}), \
+                    patch.object(g1_robot, "_validate_arm_test_stationary_state"):
+                result = g1_robot.execute_robot_program(
+                    'robot.arm_motion("arm-motion-id")\nrobot.walk(1)',
+                    arm_motion_provider=lambda workspace_id: {
+                        "id": workspace_id,
+                        "keyframes": [{
+                            "target_rad": [0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0],
+                            "hold_seconds": 0,
+                        }],
+                        "transitions": [{"duration_seconds": 0.1}],
+                        "ending": {"behavior": "release"},
+                    },
+                )
+            self.assertEqual(result["commandsExecuted"], 2)
+            self.assertTrue(controller.released)
+        finally:
+            g1_robot._arm_sdk_controller = original_controller
+
+    def test_approved_arm_motion_and_locomotion_start_concurrently_and_join(self):
+        arm_started = g1_robot.threading.Event()
+        locomotion_started = g1_robot.threading.Event()
+
+        class FakeLocoClient:
+            def StopMove(self):
+                return 0
+
+        class FakeController:
+            def move_to(self, target, stop_requested, duration_seconds):
+                arm_started.set()
+                if not locomotion_started.wait(1):
+                    raise AssertionError("locomotion did not start alongside the arm")
+                return duration_seconds
+
+            def hold(self, target, duration, stop_requested):
+                return None
+
+            def release(self):
+                return None
+
+        def fake_move(*args, **kwargs):
+            locomotion_started.set()
+            if not arm_started.wait(1):
+                raise AssertionError("arm did not start alongside locomotion")
+            return None, (0.0, 0.0, 0.0)
+
+        original_controller = g1_robot._arm_sdk_controller
+        g1_robot._arm_sdk_controller = FakeController()
+        try:
+            with patch.object(g1_robot, "_client", FakeLocoClient()), \
+                    patch.object(g1_robot, "_require_locomotion_ready"), \
+                    patch.object(g1_robot, "robot_low_state", return_value={"status": "available"}), \
+                    patch.object(g1_robot, "_validate_arm_test_stationary_state"), \
+                    patch.object(g1_robot, "_move", side_effect=fake_move):
+                result = g1_robot.execute_robot_program(
+                    'with robot.concurrent():\n'
+                    '    robot.arm_motion("arm-motion-id")\n'
+                    '    robot.walktime(0.1)',
+                    arm_motion_provider=lambda workspace_id: {
+                        "id": workspace_id,
+                        "keyframes": [{
+                            "target_rad": [0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0],
+                            "hold_seconds": 0,
+                        }],
+                        "transitions": [{"duration_seconds": 0.1}],
+                        "ending": {"behavior": "release"},
+                    },
+                )
+            self.assertEqual(result["commandsExecuted"], 2)
+            self.assertTrue(arm_started.is_set())
+            self.assertTrue(locomotion_started.is_set())
+        finally:
+            g1_robot._arm_sdk_controller = original_controller
 
     def test_approved_arm_workspace_obeys_timing_and_releases_control_on_success_or_stop(self):
         class FakeController:
@@ -1453,7 +1578,7 @@ class G1RobotProgramTests(unittest.TestCase):
             self.assertEqual(arm_client.actions, [15, 99])
             self.assertEqual(
                 [call.args[0] for call in wait.call_args_list],
-                [g1_robot._legacy_arm_action_run_times()["hands up"], 20.0, 2.0],
+                [g1_robot._legacy_arm_action_run_times()["hands up"]],
             )
             self.assertEqual(client.fsm_checks, 1)
             move.assert_not_called()

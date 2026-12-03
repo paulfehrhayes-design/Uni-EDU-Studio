@@ -975,6 +975,52 @@ def _validate_arm_action_release_flow(nodes: list[dict[str, Any]]) -> None:
                     if conflict:
                         return states, conflict
                 continue
+            if node_type == "concurrent":
+                arm_actions = [
+                    action for action in node["actions"]
+                    if action.get("method") in {"arm_action", "hold_arm", "arm_motion"}
+                ]
+                if arm_actions:
+                    arm_states, conflict = apply(arm_actions, [dict(state) for state in states])
+                    if conflict:
+                        return states, conflict
+                    arm_duration = _estimated_duration(arm_actions[0])
+                    other_duration = max(
+                        (
+                            _estimated_duration(action)
+                            for action in node["actions"]
+                            if action is not arm_actions[0]
+                        ),
+                        default=0.0,
+                    )
+                    elapsed_after_arm = max(0.0, other_duration - arm_duration)
+                    states = unique_states([
+                        {
+                            **state,
+                            "auto_hold_remaining": max(0.0, state["auto_hold_remaining"] - elapsed_after_arm),
+                            "held_gesture": (
+                                state["held_gesture"]
+                                if state["auto_hold_remaining"] > elapsed_after_arm
+                                else None
+                            ),
+                        }
+                        for state in arm_states
+                    ])
+                else:
+                    elapsed = max(_estimated_duration(action) for action in node["actions"])
+                    states = unique_states([
+                        {
+                            **state,
+                            "auto_hold_remaining": max(0.0, state["auto_hold_remaining"] - elapsed),
+                            "held_gesture": (
+                                state["held_gesture"]
+                                if state["auto_hold_remaining"] > elapsed
+                                else None
+                            ),
+                        }
+                        for state in states
+                    ])
+                continue
             if node_type == "condition":
                 branch_results = [
                     apply(branch, [dict(state) for state in states])
@@ -989,7 +1035,7 @@ def _validate_arm_action_release_flow(nodes: list[dict[str, Any]]) -> None:
                     for state in branch_states
                 ])
                 continue
-            if node_type is not None or node.get("method") not in {"arm_action", "hold_arm"}:
+            if node_type is not None or node.get("method") not in {"arm_action", "hold_arm", "arm_motion"}:
                 duration = _estimated_duration(node) if node_type is None else 0
                 states = unique_states([
                     {
@@ -1007,6 +1053,21 @@ def _validate_arm_action_release_flow(nodes: list[dict[str, Any]]) -> None:
 
             next_states = []
             for state in states:
+                if node["method"] == "arm_motion":
+                    if state["explicit_hold"] is not None:
+                        return states, {
+                            "previous_action": state["explicit_hold"],
+                            "next_action": "approved arm motion",
+                            "explicit": True,
+                        }
+                    if state["auto_hold_remaining"] > 0:
+                        return states, {
+                            "previous_action": state["held_gesture"],
+                            "next_action": "approved arm motion",
+                            "remaining": state["auto_hold_remaining"],
+                        }
+                    next_states.append(state)
+                    continue
                 action = node["action"]
                 if node["method"] == "arm_action" and action == "release arm":
                     if state["explicit_hold"] is not None:
@@ -1094,6 +1155,7 @@ def parse_robot_program(code: str) -> list[dict[str, Any]]:
         return any(
             node.get("type") == "condition"
             or (node.get("type") == "repeat" and contains_condition(node["body"]))
+            or (node.get("type") == "concurrent" and contains_condition(node["actions"]))
             for node in nodes
         )
 
@@ -1210,6 +1272,43 @@ def parse_robot_program(code: str) -> list[dict[str, Any]]:
                         "threshold": threshold_value,
                     })
                 nodes.append(condition)
+            elif isinstance(statement, ast.With):
+                if (
+                    len(statement.items) != 1
+                    or statement.items[0].optional_vars is not None
+                    or not isinstance(statement.items[0].context_expr, ast.Call)
+                    or not isinstance(statement.items[0].context_expr.func, ast.Attribute)
+                    or not isinstance(statement.items[0].context_expr.func.value, ast.Name)
+                    or statement.items[0].context_expr.func.value.id != "robot"
+                    or statement.items[0].context_expr.func.attr != "concurrent"
+                    or statement.items[0].context_expr.args
+                    or statement.items[0].context_expr.keywords
+                ):
+                    raise CommandValidationError("Only with robot.concurrent(): blocks are supported.")
+                actions = visit(statement.body, depth + 1, set(assigned_booleans))
+                if len(actions) != 2 or any(action.get("type") is not None for action in actions):
+                    raise CommandValidationError(
+                        "A concurrent block must contain exactly two simple robot commands."
+                    )
+                locomotion_methods = {
+                    "walk", "backward", "slowwalk", "fastwalk",
+                    "walktime", "backwardtime", "slowwalktime", "fastwalktime",
+                    "sidestep", "turn", "turn_around_180",
+                }
+                arm_methods = {"arm_action", "hold_arm", "arm_motion"}
+                posture_methods = {"stand", *_POSTURE_TRANSITION_FSM_IDS}
+                methods = [action["method"] for action in actions]
+                if any(method in posture_methods for method in methods):
+                    raise CommandValidationError("Concurrent blocks cannot include posture commands.")
+                if sum(method in locomotion_methods for method in methods) > 1:
+                    raise CommandValidationError("Concurrent blocks cannot run two locomotion commands at once.")
+                if sum(method in arm_methods for method in methods) > 1:
+                    raise CommandValidationError("Concurrent blocks cannot run two arm commands at once.")
+                if not any(method in locomotion_methods | arm_methods for method in methods):
+                    raise CommandValidationError(
+                        "A concurrent block must include an arm or locomotion command."
+                    )
+                nodes.append({"type": "concurrent", "actions": actions})
             else:
                 nodes.append(_validate_call(statement))
         return nodes
@@ -1224,7 +1323,11 @@ def parse_robot_program(code: str) -> list[dict[str, Any]]:
             if node.get("type") == "boolean_assignment":
                 continue
             if node.get("type") not in {"repeat", "condition"}:
-                count += 1
+                count += (
+                    path_command_count(node["actions"])
+                    if node.get("type") == "concurrent"
+                    else 1
+                )
             elif node["type"] == "repeat":
                 count += node["times"] * path_command_count(node["body"])
             else:
@@ -1464,6 +1567,8 @@ def _validate_safe_mode_commands(nodes: list[dict[str, Any]]) -> None:
     for node in nodes:
         if node.get("type") == "repeat":
             _validate_safe_mode_commands(node["body"])
+        elif node.get("type") == "concurrent":
+            _validate_safe_mode_commands(node["actions"])
         elif node.get("type") == "condition" or node.get("variable") is not None:
             _validate_safe_mode_commands(node["then"])
             _validate_safe_mode_commands(node["else"])
@@ -1612,11 +1717,12 @@ def _move(
     return None, previous_velocity if preserved_velocity else (0.0, 0.0, 0.0)
 
 
-def _require_locomotion_ready() -> None:
+def _require_locomotion_ready(*, keep_low_state_active: bool = False) -> None:
     if _client is None:
         raise HTTPException(status_code=409, detail="Connect the G1 SDK before running a robot program.")
     try:
-        stop_low_state_subscriber()
+        if not keep_low_state_active:
+            stop_low_state_subscriber()
         for attempt in range(2):
             response = _client.GetFsmId()
             if not isinstance(response, tuple) or len(response) != 2:
@@ -1825,27 +1931,25 @@ def execute_robot_program(
             elif node.get("type") == "condition":
                 found.extend(find_arm_motion_commands(node["then"]))
                 found.extend(find_arm_motion_commands(node["else"]))
+            elif node.get("type") == "concurrent":
+                found.extend(find_arm_motion_commands(node["actions"]))
         return found
 
     arm_motion_commands = find_arm_motion_commands(commands)
-    arm_workspace = None
+    arm_workspaces: dict[str, dict[str, Any]] = {}
     if arm_motion_commands:
-        if (
-            len(commands) != 1
-            or len(arm_motion_commands) != 1
-            or commands[0] is not arm_motion_commands[0]
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="An approved arm motion must run alone; combine no locomotion or other commands with it.",
-            )
         if safe_mode:
             raise HTTPException(status_code=409, detail="Approved arm motions are unavailable while Safe Mode is active.")
         if arm_motion_provider is None:
             raise HTTPException(status_code=409, detail="Approved arm motion data is unavailable.")
-        arm_workspace = arm_motion_provider(arm_motion_commands[0]["workspace_id"])
-        if not isinstance(arm_workspace, dict) or arm_workspace.get("id") != arm_motion_commands[0]["workspace_id"]:
-            raise HTTPException(status_code=409, detail="The published arm motion is unavailable.")
+        for arm_command in arm_motion_commands:
+            workspace_id = arm_command["workspace_id"]
+            if workspace_id in arm_workspaces:
+                continue
+            workspace = arm_motion_provider(workspace_id)
+            if not isinstance(workspace, dict) or workspace.get("id") != workspace_id:
+                raise HTTPException(status_code=409, detail="The published arm motion is unavailable.")
+            arm_workspaces[workspace_id] = workspace
     if safe_mode:
         if (
             isinstance(safe_mode_stop_margin_m, bool)
@@ -1866,6 +1970,7 @@ def execute_robot_program(
     conditions_evaluated: list[dict[str, Any]] = []
     boolean_variables: dict[str, bool] = {}
     executed_count = 0
+    execution_count_lock = threading.Lock()
     safety_interventions: list[dict[str, Any]] = []
     pending_auto_release: dict[str, Any] | None = None
     locomotion_velocity = (0.0, 0.0, 0.0)
@@ -1883,6 +1988,8 @@ def execute_robot_program(
                 if node.get("type") == "condition" and (
                     contains_locomotion(node["then"]) or contains_locomotion(node["else"])
                 ):
+                    return True
+                if node.get("type") == "concurrent" and contains_locomotion(node["actions"]):
                     return True
             return False
 
@@ -1915,6 +2022,32 @@ def execute_robot_program(
                 pending["completed"].set()
             pending["timer"].join()
             pending_auto_release = None
+
+        def release_pending_auto_release_now() -> None:
+            nonlocal pending_auto_release
+            if pending_auto_release is None:
+                return
+            pending = pending_auto_release
+            with pending["lock"]:
+                release_needed = not pending["completed"].is_set() or pending["error"] is not None
+                pending["cancelled"] = True
+                pending["timer"].cancel()
+                pending["completed"].set()
+            pending["timer"].join()
+            pending_auto_release = None
+            if not release_needed:
+                return
+            if _arm_client is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Arm SDK disconnected before the pending gesture could be released.",
+                )
+            _sdk_result(
+                _arm_client.ExecuteAction(_ARM_ACTION_IDS["release arm"]),
+                "ExecuteAction (release arm after command failure)",
+            )
+            _clear_legacy_arm_hold(pending["hold_token"])
+            _log_event("arm_action_return_to_down", status="released_after_command_failure")
 
         def execute_arm_action(
             command: dict[str, Any],
@@ -2071,6 +2204,9 @@ def execute_robot_program(
         def execute_command(
             command: dict[str, Any],
             next_node: dict[str, Any] | None = None,
+            *,
+            arm_motion_prevalidated: bool = False,
+            keep_low_state_active: bool = False,
         ) -> None:
             nonlocal executed_count
             method = command["method"]
@@ -2086,8 +2222,9 @@ def execute_robot_program(
                     _log_event("safe_mode_arm_skipped", **intervention)
                     results.append(intervention)
                     return
-            executed_count += 1
-            index = executed_count
+            with execution_count_lock:
+                executed_count += 1
+                index = executed_count
             _log_event("command_started", index=index, command=command)
             try:
                 current_target = locomotion_target(command)
@@ -2101,16 +2238,17 @@ def execute_robot_program(
                     )
                 )
                 if method == "arm_motion":
-                    _require_legacy_arm_released()
-                    try:
-                        _validate_arm_test_stationary_state(robot_low_state())
-                    except G1ArmSdkError as error:
-                        raise HTTPException(status_code=409, detail=str(error)) from error
+                    if not arm_motion_prevalidated:
+                        _require_legacy_arm_released()
+                        try:
+                            _validate_arm_test_stationary_state(robot_low_state())
+                        except G1ArmSdkError as error:
+                            raise HTTPException(status_code=409, detail=str(error)) from error
                     global _arm_sdk_controller
                     if _arm_sdk_controller is None:
                         _arm_sdk_controller = create_unitree_g1_arm_sdk(_low_state_cache.snapshot)
                     result = execute_approved_arm_workspace(
-                        arm_workspace,
+                        arm_workspaces[command["workspace_id"]],
                         _arm_sdk_controller,
                         _stop_requested.is_set,
                     )
@@ -2172,7 +2310,7 @@ def execute_robot_program(
                     _sdk_result(_audio_client.PlayStop(command["app_name"]), "PlayStop")
                 elif method in {"turn", "turn_around_180"}:
                     yaw = _TURN_RADIANS_PER_SECOND * (1 if command["direction"] == "left" else -1)
-                    _require_locomotion_ready()
+                    _require_locomotion_ready(keep_low_state_active=keep_low_state_active)
                     execute_locomotion(
                         0,
                         0,
@@ -2182,7 +2320,7 @@ def execute_robot_program(
                     )
                 elif method == "sidestep":
                     lateral_speed = 0.2 * (1 if command["direction"] == "left" else -1)
-                    _require_locomotion_ready()
+                    _require_locomotion_ready(keep_low_state_active=keep_low_state_active)
                     execute_locomotion(
                         0,
                         lateral_speed,
@@ -2195,7 +2333,7 @@ def execute_robot_program(
                     if method in {"backward", "backwardtime"}:
                         speed *= -1
                     duration = command["seconds"] if method.endswith("time") else command["steps"] * _STEP_METERS / abs(speed)
-                    _require_locomotion_ready()
+                    _require_locomotion_ready(keep_low_state_active=keep_low_state_active)
                     obstacle = execute_locomotion(
                         speed,
                         0,
@@ -2219,11 +2357,68 @@ def execute_robot_program(
                 raise
             _log_event("command_completed", index=index, command=command)
 
+        def execute_concurrent(actions: list[dict[str, Any]]) -> None:
+            arm_motion_action = next(
+                (action for action in actions if action.get("method") == "arm_motion"),
+                None,
+            )
+            has_locomotion = any(
+                action.get("method") in {
+                    "walk", "backward", "slowwalk", "fastwalk",
+                    "walktime", "backwardtime", "slowwalktime", "fastwalktime",
+                    "sidestep", "turn", "turn_around_180",
+                }
+                for action in actions
+            )
+            if arm_motion_action is not None:
+                _require_legacy_arm_released()
+                try:
+                    _validate_arm_test_stationary_state(robot_low_state())
+                except G1ArmSdkError as error:
+                    raise HTTPException(status_code=409, detail=str(error)) from error
+                global _arm_sdk_controller
+                if _arm_sdk_controller is None:
+                    _arm_sdk_controller = create_unitree_g1_arm_sdk(_low_state_cache.snapshot)
+            if has_locomotion:
+                _require_locomotion_ready(keep_low_state_active=arm_motion_action is not None)
+
+            start_barrier = threading.Barrier(len(actions) + 1)
+            branch_errors: list[Exception] = []
+            branch_error_lock = threading.Lock()
+
+            def execute_branch(action: dict[str, Any]) -> None:
+                try:
+                    start_barrier.wait()
+                    execute_command(
+                        action,
+                        arm_motion_prevalidated=arm_motion_action is not None,
+                        keep_low_state_active=arm_motion_action is not None,
+                    )
+                except Exception as error:
+                    with branch_error_lock:
+                        branch_errors.append(error)
+                    _stop_requested.set()
+
+            workers = [
+                threading.Thread(target=execute_branch, args=(action,), daemon=True)
+                for action in actions
+            ]
+            for worker in workers:
+                worker.start()
+            start_barrier.wait()
+            for worker in workers:
+                worker.join()
+            if branch_errors:
+                raise branch_errors[0]
+
         def execute_nodes(nodes: list[dict[str, Any]]) -> None:
             for index, node in enumerate(nodes):
                 if _stop_requested.is_set():
                     raise HTTPException(status_code=409, detail="Robot program stopped by teacher.")
                 node_type = node.get("type")
+                if node_type == "concurrent":
+                    execute_concurrent(node["actions"])
+                    continue
                 if node_type is None:
                     execute_command(node, nodes[index + 1] if index + 1 < len(nodes) else None)
                     continue
@@ -2329,9 +2524,33 @@ def execute_robot_program(
             response["safetyInterventions"] = safety_interventions
         return response
     except HTTPException as error:
+        try:
+            release_pending_auto_release_now()
+        except Exception as release_error:
+            _log_event(
+                "arm_action_return_to_down_failed",
+                error=str(release_error),
+                original_error=str(error.detail),
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"{error.detail} Pending arm release also failed: {release_error}",
+            ) from release_error
         _log_event("program_failed", error=str(error.detail))
         raise
     except Exception as error:
+        try:
+            release_pending_auto_release_now()
+        except Exception as release_error:
+            _log_event(
+                "arm_action_return_to_down_failed",
+                error=str(release_error),
+                original_error=str(error),
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"G1 command failed: {error}. Pending arm release also failed: {release_error}",
+            ) from release_error
         _log_event("program_failed", error=str(error))
         raise HTTPException(status_code=502, detail=f"G1 command failed: {error}") from error
     finally:
