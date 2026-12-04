@@ -93,6 +93,50 @@ test('position calibration export preserves timestamped TF pose with joint sampl
   })), /sample 1 is invalid/);
 });
 
+test('Legacy position export preserves ordered command event boundaries', () => {
+  const pose = {
+    frame_id: 'odom',
+    base_frame: 'pelvis',
+    x: 0,
+    y: 0,
+    z: 0,
+    yaw_rad: 0,
+    timestamp: '2026-03-01T10:00:00Z',
+    age_ms: 10,
+    source: 'odometry',
+  };
+  const exported = buildG1MotionRecordingExport(makeRecording({
+    controller_version: 'legacy',
+    capture_type: 'position_calibration',
+    joint_names: [...G1_MODEL_INFO.joints],
+    command_events: [{
+      index: 1,
+      command: { method: 'turn', direction: 'left', degrees: 90 },
+      started_at: '2026-03-01T10:00:00.010Z',
+      completed_at: '2026-03-01T10:00:01.010Z',
+    }],
+    frames: [
+      { time: 0, joints: Array(23).fill(0), pose },
+      { time: 0.1, joints: Array(23).fill(0.1), pose },
+    ],
+  }));
+  assert.deepEqual(exported.command_events, [{
+    index: 1,
+    command: { method: 'turn', direction: 'left', degrees: 90 },
+    started_at: '2026-03-01T10:00:00.010Z',
+    completed_at: '2026-03-01T10:00:01.010Z',
+  }]);
+  assert.throws(() => buildG1MotionRecordingExport(makeRecording({
+    controller_version: 'duet',
+    command_events: [{
+      index: 1,
+      command: { method: 'turn' },
+      started_at: '2026-03-01T10:00:00Z',
+      completed_at: '2026-03-01T10:00:01Z',
+    }],
+  })), /only supported for Legacy position calibration/);
+});
+
 test('legacy position export preserves timestamped LowState motor and IMU measurements', () => {
   const pose = {
     frame_id: 'odom',

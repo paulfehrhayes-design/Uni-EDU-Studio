@@ -1865,6 +1865,34 @@ class G1RobotProgramTests(unittest.TestCase):
         finally:
             g1_robot._client = original_client
 
+    def test_command_events_are_opt_in_and_include_utc_command_boundaries(self):
+        class FakeLocoClient:
+            pass
+
+        original_client = g1_robot._client
+        g1_robot._client = FakeLocoClient()
+        try:
+            with patch.object(g1_robot._stop_requested, "wait", return_value=False):
+                default_result = g1_robot.execute_robot_program("robot.wait(1)")
+            self.assertNotIn("command_events", default_result)
+
+            with patch.object(g1_robot._stop_requested, "wait", return_value=False):
+                result = g1_robot.execute_robot_program(
+                    "robot.wait(1)",
+                    include_command_events=True,
+                )
+            self.assertEqual(len(result["command_events"]), 1)
+            event = result["command_events"][0]
+            self.assertEqual(event["index"], 1)
+            self.assertEqual(event["command"], {"method": "wait", "seconds": 1})
+            started_at = g1_robot.datetime.fromisoformat(event["started_at"])
+            completed_at = g1_robot.datetime.fromisoformat(event["completed_at"])
+            self.assertEqual(started_at.utcoffset().total_seconds(), 0)
+            self.assertEqual(completed_at.utcoffset().total_seconds(), 0)
+            self.assertLessEqual(started_at, completed_at)
+        finally:
+            g1_robot._client = original_client
+
     def test_slow_motion_test_command_is_bounded_and_uses_slow_speed(self):
         class FakeLocoClient:
             def GetFsmId(self):

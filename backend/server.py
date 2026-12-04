@@ -237,6 +237,7 @@ async def prevent_stale_frontend_index(request, call_next):
 class CodeRequest(BaseModel):
     code: str
     prepare_locomotion: bool = False
+    include_command_events: bool = False
 
 
 class LegacyModeTransitionRequest(BaseModel):
@@ -318,6 +319,13 @@ class DuetArmRecordingSaveRequest(BaseModel):
     frames: List[DuetArmRecordingFrame] = Field(min_length=2, max_length=601)
 
 
+class G1CommandEvent(BaseModel):
+    index: int = Field(ge=1, le=400)
+    command: Dict[str, object]
+    started_at: datetime
+    completed_at: datetime
+
+
 class RobotMotionRecordingSaveRequest(BaseModel):
     name: str
     controller_version: Literal["legacy", "duet"]
@@ -327,6 +335,7 @@ class RobotMotionRecordingSaveRequest(BaseModel):
     captured_at: Optional[datetime] = None
     frames: List[DuetArmRecordingFrame] = Field(min_length=2, max_length=54001)
     low_state_metadata: Optional[G1LowStateCaptureMetadata] = None
+    command_events: List[G1CommandEvent] = Field(default_factory=list, max_length=400)
 
 
 class DuetCommissioningReviewRequest(BaseModel):
@@ -1815,6 +1824,7 @@ def init_db():
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             captured_at TEXT NOT NULL DEFAULT '',
             low_state_metadata TEXT NOT NULL DEFAULT '{}',
+            command_events TEXT NOT NULL DEFAULT '[]',
             PRIMARY KEY (username, recording_id),
             UNIQUE (username, name)
         )
@@ -1884,6 +1894,10 @@ def init_db():
     if "low_state_metadata" not in recording_columns:
         conn.execute(
             "ALTER TABLE duet_arm_recordings ADD COLUMN low_state_metadata TEXT NOT NULL DEFAULT '{}'"
+        )
+    if "command_events" not in recording_columns:
+        conn.execute(
+            "ALTER TABLE duet_arm_recordings ADD COLUMN command_events TEXT NOT NULL DEFAULT '[]'"
         )
     conn.execute(
         """
@@ -2616,7 +2630,7 @@ def list_robot_motion_recordings_for_user(
     if controller_version:
         rows = conn.execute(
             """
-            SELECT recording_id, name, frames, created_at, captured_at, controller_version, command, joint_names, capture_type, low_state_metadata
+            SELECT recording_id, name, frames, created_at, captured_at, controller_version, command, joint_names, capture_type, low_state_metadata, command_events
             FROM duet_arm_recordings
             WHERE username = ? AND controller_version = ?
             ORDER BY name COLLATE NOCASE, recording_id
@@ -2626,7 +2640,7 @@ def list_robot_motion_recordings_for_user(
     else:
         rows = conn.execute(
             """
-            SELECT recording_id, name, frames, created_at, captured_at, controller_version, command, joint_names, capture_type, low_state_metadata
+            SELECT recording_id, name, frames, created_at, captured_at, controller_version, command, joint_names, capture_type, low_state_metadata, command_events
             FROM duet_arm_recordings
             WHERE username = ?
             ORDER BY name COLLATE NOCASE, recording_id
@@ -2646,6 +2660,7 @@ def list_robot_motion_recordings_for_user(
             "joint_names": json.loads(row["joint_names"]),
             "capture_type": row["capture_type"],
             "low_state_metadata": json.loads(row["low_state_metadata"]) or None,
+            "command_events": json.loads(row["command_events"]) or [],
         }
         for row in rows
     ]
@@ -2665,6 +2680,7 @@ def save_robot_motion_recording_for_user(
     captured_at: datetime | None = None,
     capture_type: str = "motion",
     low_state_metadata: G1LowStateCaptureMetadata | None = None,
+    command_events: List[G1CommandEvent] | None = None,
 ) -> dict:
     normalized_name = _validate_duet_motion_name(name)
     if controller_version not in {"legacy", "duet"}:
@@ -2703,6 +2719,23 @@ def save_robot_motion_recording_for_user(
             raise HTTPException(status_code=400, detail="Unitree LowState joint-to-motor mapping is invalid.")
         if low_state_metadata.sample_count > 0 and supplied_mapping != expected_low_state_mapping:
             raise HTTPException(status_code=400, detail="Recorded Unitree LowState samples require a verified motor mapping.")
+
+    normalized_command_events = []
+    previous_event_index = 0
+    for event in command_events or []:
+        if (
+            controller_version != "legacy"
+            or capture_type != "position_calibration"
+            or event.index <= previous_event_index
+            or not isinstance(event.command.get("method"), str)
+            or not event.command["method"]
+            or event.started_at.tzinfo is None
+            or event.completed_at.tzinfo is None
+            or event.completed_at < event.started_at
+        ):
+            raise HTTPException(status_code=400, detail="Recording command-event timing or controller metadata is invalid.")
+        previous_event_index = event.index
+        normalized_command_events.append(event.model_dump(mode="json"))
 
     validated_frames = []
     low_state_sample_count = 0
@@ -2844,8 +2877,8 @@ def save_robot_motion_recording_for_user(
     conn.execute(
         """
         INSERT INTO duet_arm_recordings
-            (recording_id, username, name, frames, controller_version, command, joint_names, captured_at, capture_type, low_state_metadata)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (recording_id, username, name, frames, controller_version, command, joint_names, captured_at, capture_type, low_state_metadata, command_events)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             recording_id,
@@ -2862,12 +2895,13 @@ def save_robot_motion_recording_for_user(
                 separators=(",", ":"),
                 allow_nan=False,
             ),
+            json.dumps(normalized_command_events, separators=(",", ":"), allow_nan=False),
         ),
     )
     conn.commit()
     row = conn.execute(
         """
-        SELECT recording_id, name, frames, created_at, captured_at, controller_version, command, joint_names, capture_type, low_state_metadata
+        SELECT recording_id, name, frames, created_at, captured_at, controller_version, command, joint_names, capture_type, low_state_metadata, command_events
         FROM duet_arm_recordings
         WHERE username = ? AND recording_id = ?
         """,
@@ -2885,6 +2919,7 @@ def save_robot_motion_recording_for_user(
         "joint_names": json.loads(row["joint_names"]),
         "capture_type": row["capture_type"],
         "low_state_metadata": json.loads(row["low_state_metadata"]) or None,
+        "command_events": json.loads(row["command_events"]) or [],
     }
 
 
@@ -4424,6 +4459,7 @@ def run_code(request: CodeRequest, user: dict = Depends(auth_required)):
             safe_mode=teacher_safe_mode_enabled(user["username"]),
             safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
             prepare_locomotion=request.prepare_locomotion,
+            include_command_events=request.include_command_events,
         )
     finally:
         try:
@@ -6365,6 +6401,7 @@ def create_robot_motion_recording(
         request.captured_at,
         request.capture_type,
         request.low_state_metadata,
+        request.command_events,
     )
     return {"recording": recording}
 

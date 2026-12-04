@@ -2197,6 +2197,7 @@ def execute_robot_program(
     safe_mode: bool = False,
     safe_mode_stop_margin_m: float = SAFE_MODE_STOP_MARGIN_METERS,
     prepare_locomotion: bool = False,
+    include_command_events: bool = False,
 ) -> dict[str, Any]:
     try:
         commands = parse_robot_program(code)
@@ -2282,6 +2283,8 @@ def execute_robot_program(
     if reset_stop_request:
         _stop_requested.clear()
     results: list[dict[str, Any]] = []
+    command_events: list[dict[str, Any]] = []
+    command_event_lock = threading.Lock()
     conditions_evaluated: list[dict[str, Any]] = []
     boolean_variables: dict[str, bool] = {}
     executed_count = 0
@@ -2542,6 +2545,7 @@ def execute_robot_program(
             with execution_count_lock:
                 executed_count += 1
                 index = executed_count
+            command_started_at = datetime.now(timezone.utc)
             _log_event("command_started", index=index, command=command)
             try:
                 current_target = locomotion_target(command)
@@ -2696,7 +2700,17 @@ def execute_robot_program(
             except Exception as error:
                 _log_event("command_failed", index=index, command=command, error=str(error))
                 raise
+            command_completed_at = datetime.now(timezone.utc)
             _log_event("command_completed", index=index, command=command)
+            if include_command_events:
+                event = {
+                    "index": index,
+                    "command": dict(command),
+                    "started_at": command_started_at.isoformat(),
+                    "completed_at": command_completed_at.isoformat(),
+                }
+                with command_event_lock:
+                    command_events.append(event)
 
         def execute_concurrent(actions: list[dict[str, Any]]) -> None:
             arm_motion_action = next(
@@ -2890,6 +2904,8 @@ def execute_robot_program(
             "results": results,
             "physicalMotionVerified": False,
         }
+        if include_command_events:
+            response["command_events"] = sorted(command_events, key=lambda event: event["index"])
         if conditions_evaluated:
             response["conditionsEvaluated"] = conditions_evaluated
         if safety_interventions:

@@ -88,13 +88,27 @@ test('SDK adapter forwards published shared-motion references to the backend', a
     requests.push(args);
     return { status: 'completed' };
   });
-
   await connection.run('robot.shared_motion("sm_0123456789abcdef")');
 
   assert.deepEqual(requests, [[
     '/api/run',
     { method: 'POST', body: JSON.stringify({ code: 'robot.shared_motion("sm_0123456789abcdef")' }) },
   ]]);
+});
+
+test('SDK adapter requests command events only when explicitly opted in', async () => {
+  const requests = [];
+  const connection = new SdkRobotConnection(async (...args) => {
+    requests.push(args);
+    return { status: 'completed' };
+  });
+
+  await connection.run('robot.turn("left", 90)', { includeCommandEvents: true });
+
+  assert.deepEqual(JSON.parse(requests[0][1].body), {
+    code: 'robot.turn("left", 90)',
+    include_command_events: true,
+  });
 });
 
 test('SDK adapter forwards explicit concurrent arm and locomotion actions', async () => {

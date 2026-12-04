@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from datetime import timedelta
 import uuid
 from unittest.mock import ANY, Mock, patch
 
@@ -1347,12 +1348,17 @@ class ServerClassroomTests(unittest.TestCase):
             server, "execute_robot_program", return_value={"status": "completed"}
         ) as execute, patch.object(server, "stop_low_state_subscriber"):
             result = server.run_code(
-                server.CodeRequest(code="robot.walk(1)", prepare_locomotion=True),
+                server.CodeRequest(
+                    code="robot.walk(1)",
+                    prepare_locomotion=True,
+                    include_command_events=True,
+                ),
                 {"role": "teacher", "username": "teacher"},
             )
 
         self.assertEqual(result["status"], "completed")
         self.assertTrue(execute.call_args.kwargs["prepare_locomotion"])
+        self.assertTrue(execute.call_args.kwargs["include_command_events"])
 
     def test_robot_status_reports_distance_provider_only_to_teacher(self):
         client = TestClient(app)
@@ -1583,10 +1589,27 @@ class ServerClassroomTests(unittest.TestCase):
                 frames,
                 captured_at,
                 'position_calibration',
+                command_events=[
+                    server.G1CommandEvent(
+                        index=1,
+                        command={'method': 'turn', 'direction': 'left', 'degrees': 90},
+                        started_at=captured_at,
+                        completed_at=captured_at + timedelta(milliseconds=20),
+                    ),
+                ],
             )
 
             self.assertEqual(saved['capture_type'], 'position_calibration')
             self.assertEqual(saved['frames'][1]['pose']['x'], 0.2)
+            self.assertEqual(saved['command_events'][0]['command']['degrees'], 90)
+            self.assertEqual(
+                next(
+                    recording['command_events'][0]['index']
+                    for recording in server.list_robot_motion_recordings_for_user('teacher')
+                    if recording['id'] == saved['id']
+                ),
+                1,
+            )
             duet_saved = server.save_robot_motion_recording_for_user(
                 'teacher',
                 'DUET position capture',

@@ -737,6 +737,7 @@ export default function TeacherPositionRecorder({
         motorJointMapping: [],
       }
       : null;
+    let commandEvents = [];
     const takeLowStateSample = (jointSample) => {
       if (!lowStateCapture) return undefined;
       if (!jointSample.lowState) {
@@ -847,11 +848,15 @@ export default function TeacherPositionRecorder({
       if (!captureBatches) {
         return connection.run(captureProgram.code, {
           prepareLocomotion: controllerVersion === 'legacy' && captureProgram.usesLocomotion,
+          includeCommandEvents: controllerVersion === 'legacy',
         });
       }
       const batch = captureBatches[0];
       await prepareCaptureSection(batch);
-      return connection.run(batch.code, { prepareLocomotion: true });
+      return connection.run(batch.code, {
+        prepareLocomotion: true,
+        includeCommandEvents: controllerVersion === 'legacy',
+      });
     };
     const addSample = (pose, jointSample) => {
       const elapsed = (performance.now() - startedAt) / 1000;
@@ -947,6 +952,7 @@ export default function TeacherPositionRecorder({
         captured_at: section.capturedAt,
         frames: section.frames,
         ...(lowStateCapture ? { low_state_metadata: buildLowStateMetadata() } : {}),
+        ...(section.commandEvents?.length ? { command_events: section.commandEvents } : {}),
       });
       section.saved = true;
       setRecordings((current) => [...current, saved.recording].sort(
@@ -984,6 +990,7 @@ export default function TeacherPositionRecorder({
         captured_at: capturedAt,
         frames,
         ...(lowStateCapture ? { low_state_metadata: buildLowStateMetadata() } : {}),
+        ...(commandEvents.length ? { command_events: commandEvents } : {}),
       });
       setRecordings((current) => [...current, saved.recording].sort(
         (left, right) => left.name.localeCompare(right.name),
@@ -1080,6 +1087,14 @@ export default function TeacherPositionRecorder({
       }
 
       const { result, runError } = await runPromise;
+      if (Array.isArray(result?.command_events)) {
+        if (useLocomotionSeries) {
+          const section = activeSeriesSectionRef.current;
+          if (section) section.commandEvents = result.command_events;
+        } else {
+          commandEvents = result.command_events;
+        }
+      }
       if (useLocomotionSeries && runError && !stopAttemptedRef.current) {
         try {
           stopAttemptedRef.current = true;
@@ -1167,6 +1182,7 @@ export default function TeacherPositionRecorder({
         captured_at: capturedAt,
         frames,
         ...(lowStateCapture ? { low_state_metadata: buildLowStateMetadata() } : {}),
+        ...(commandEvents.length ? { command_events: commandEvents } : {}),
       });
       setRecordings((current) => [...current, saved.recording].sort(
         (left, right) => left.name.localeCompare(right.name),

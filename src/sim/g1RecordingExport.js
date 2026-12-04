@@ -65,7 +65,40 @@ function validateRecording(recording) {
     }
     previousTime = frame.time;
   });
+  if (recording.command_events !== undefined) {
+    validateCommandEvents(recording.command_events, controllerVersion, captureType);
+  }
   return jointNames;
+}
+
+function validateCommandEvents(events, controllerVersion, captureType) {
+  if (
+    !Array.isArray(events)
+    || events.length > 400
+    || (events.length > 0 && (controllerVersion !== 'legacy' || captureType !== 'position_calibration'))
+  ) {
+    throw new Error('Recorded command events are only supported for Legacy position calibration.');
+  }
+  let previousIndex = 0;
+  events.forEach((event) => {
+    const startedAt = new Date(event?.started_at).getTime();
+    const completedAt = new Date(event?.completed_at).getTime();
+    if (
+      !Number.isInteger(event?.index)
+      || event.index <= previousIndex
+      || !event.command
+      || typeof event.command !== 'object'
+      || Array.isArray(event.command)
+      || typeof event.command.method !== 'string'
+      || !event.command.method
+      || !Number.isFinite(startedAt)
+      || !Number.isFinite(completedAt)
+      || completedAt < startedAt
+    ) {
+      throw new Error('Recorded command-event timing or command data is invalid.');
+    }
+    previousIndex = event.index;
+  });
 }
 
 function exportLowStateSample(sample, frameIndex) {
@@ -129,6 +162,7 @@ export function buildG1MotionRecordingExport(recording) {
   const jointNames = validateRecording(recording);
   const controllerVersion = recording.controller_version ?? 'duet';
   const captureType = recording.capture_type ?? 'motion';
+  const commandEvents = recording.command_events || [];
   return {
     format: G1_RECORDING_FORMAT,
     version: G1_RECORDING_SCHEMA_VERSION,
@@ -164,6 +198,14 @@ export function buildG1MotionRecordingExport(recording) {
     ...(recording.low_state_metadata
       ? { low_state_capture: recording.low_state_metadata }
       : {}),
+    ...(commandEvents.length ? {
+      command_events: commandEvents.map((event) => ({
+        index: event.index,
+        command: { ...event.command },
+        started_at: normalizeCaptureTime(event.started_at),
+        completed_at: normalizeCaptureTime(event.completed_at),
+      })),
+    } : {}),
     captured_at: normalizeCaptureTime(recording.captured_at || recording.created_at),
     frames: recording.frames.map((frame, index) => ({
       time_s: frame.time,

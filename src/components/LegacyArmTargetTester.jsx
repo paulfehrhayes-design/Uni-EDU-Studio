@@ -1,13 +1,13 @@
 import { useState } from 'react';
 import {
-  getLegacyArmMotionCandidates,
-} from '../sim/legacyArmLibrary.js';
-import {
   clampG1ArmJointPosition,
   G1_ARM_JOINT_LIMITS,
   roundG1ArmJointPosition,
 } from '../sim/g1ArmJointLimits.js';
-import { createArmMotionWorkspace } from '../sim/g1ArmTrajectory.js';
+import {
+  createArmMotionWorkspace,
+  DEFAULT_ARM_POSE_RAD,
+} from '../sim/g1ArmTrajectory.js';
 import {
   isG1ArmTargetCollisionFree,
   mirrorG1ArmTarget,
@@ -26,9 +26,6 @@ const JOINT_NAMES = [
   'Right wrist roll',
 ];
 
-const candidates = getLegacyArmMotionCandidates();
-const candidateById = new Map(candidates.map((candidate) => [candidate.catalog_id, candidate]));
-const firstCandidate = candidates[0];
 const MAX_TARGETS = 32;
 
 export default function LegacyArmTargetTester({
@@ -37,8 +34,7 @@ export default function LegacyArmTargetTester({
   blocked = false,
   onOpenPlanner,
 }) {
-  const [candidateId, setCandidateId] = useState(firstCandidate.catalog_id);
-  const [targets, setTargets] = useState(() => firstCandidate.targets.map((target) => [...target]));
+  const [targets, setTargets] = useState(() => [[...DEFAULT_ARM_POSE_RAD]]);
   const [confirmRobotStationary, setConfirmRobotStationary] = useState(false);
   const [confirmArmAreaClear, setConfirmArmAreaClear] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -53,19 +49,6 @@ export default function LegacyArmTargetTester({
       return Number.isFinite(position) && position >= minimum && position <= maximum;
     })
   ));
-  const candidateLabel = candidateById.get(candidateId)?.label || 'Custom arm sequence';
-
-  const chooseCandidate = (nextCandidateId) => {
-    const candidate = candidateById.get(nextCandidateId);
-    setCandidateId(nextCandidateId);
-    if (candidate) {
-      setTargets(candidate.targets.map((nextTarget) => [...nextTarget]));
-    }
-    setReport(null);
-    setSaved(false);
-    setMessage('');
-  };
-
   const updateTarget = (targetIndex, jointIndex, value) => {
     setTargets((current) => {
       const next = current.map((positions, index) => (
@@ -86,7 +69,6 @@ export default function LegacyArmTargetTester({
       setMessage('That pose would move an arm through the robot. The joint was not changed.');
       return current;
     });
-    setCandidateId('custom:sequence');
     setReport(null);
     setSaved(false);
   };
@@ -100,7 +82,6 @@ export default function LegacyArmTargetTester({
     setTargets((current) => current.map((positions, index) => (
       index === targetIndex ? target : positions
     )));
-    setCandidateId('custom:sequence');
     setReport(null);
     setSaved(false);
     setMessage(`Mirrored ${sourceSide} arm to ${sourceSide === 'left' ? 'right' : 'left'} arm in waypoint ${targetIndex + 1}.`);
@@ -112,7 +93,6 @@ export default function LegacyArmTargetTester({
         ? current
         : [...current, [...current[current.length - 1]]]
     ));
-    setCandidateId('custom:sequence');
     setReport(null);
     setSaved(false);
     setMessage('');
@@ -124,23 +104,15 @@ export default function LegacyArmTargetTester({
         ? current
         : current.filter((_, index) => index !== targetIndex)
     ));
-    setCandidateId('custom:sequence');
     setReport(null);
     setSaved(false);
     setMessage('');
   };
 
-  const openCandidateInPlanner = () => {
-    const candidate = candidateById.get(candidateId);
+  const openCustomSequenceInPlanner = () => {
     const workspace = createArmMotionWorkspace(
-      candidate?.label || 'Custom Legacy arm sequence',
-      {
-        targets,
-        holdSecondsByTarget: candidate?.hold_seconds_by_target,
-        catalogSource: candidate
-          ? { id: candidate.catalog_id, label: candidate.label }
-          : null,
-      },
+      'Custom Legacy arm sequence',
+      { targets },
     );
     onOpenPlanner(workspace);
   };
@@ -159,8 +131,7 @@ export default function LegacyArmTargetTester({
         method: 'POST',
         body: JSON.stringify({
           targets_rad: targets,
-          candidate_id: candidateId,
-          catalog_id: candidateById.get(candidateId)?.catalog_id || null,
+          candidate_id: 'custom:sequence',
           hold_seconds: 1.5,
           confirm_robot_stationary: confirmRobotStationary,
           confirm_arm_area_clear: confirmArmAreaClear,
@@ -218,7 +189,7 @@ export default function LegacyArmTargetTester({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `legacy-arm-test-${candidateId.replace(':', '-')}.json`;
+    link.download = 'legacy-arm-test-custom-sequence.json';
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -230,42 +201,17 @@ export default function LegacyArmTargetTester({
       </h3>
       <p className="mt-1 text-xs text-amber-900">
         Teacher-only physical test using <code>rt/arm_sdk</code> (not DUET or <code>rt/lowcmd</code>).
-        The catalog includes {candidates.length} pose, gesture, sequence, and pose-macro candidates, plus custom motions.
-        A complete motion runs in order under one arm-SDK session. Candidates stay out of IDE and Blocks until tested, physically reviewed, and approved.
+        Create and test a custom sequence of up to {MAX_TARGETS} waypoints. A complete motion runs in order under one arm-SDK session.
+        Motions stay out of IDE and Blocks until tested, physically reviewed, and approved.
       </p>
       <button
         type="button"
-        onClick={openCandidateInPlanner}
+        onClick={openCustomSequenceInPlanner}
         disabled={busy}
         className="mt-3 rounded-md bg-cyan-800 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
       >
-        Open selected candidate in visual planner
+        Open custom sequence in visual planner
       </button>
-
-      <label className="mt-3 block text-xs font-medium text-slate-700">
-        Candidate pose or gesture
-        <select
-          value={candidateId}
-          onChange={(event) => chooseCandidate(event.target.value)}
-          disabled={busy}
-          className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-2"
-        >
-          <option value="custom:sequence">Custom arm sequence</option>
-          {[
-            ['DUET poses', candidates.filter(({ catalog_id: id }) => id.startsWith('duet:pose:'))],
-            ['DUET gestures', candidates.filter(({ catalog_id: id }) => id.startsWith('duet:gesture:'))],
-            ['Authored sequences and macros', candidates.filter(({ catalog_id: id }) => (
-              id.startsWith('duet:sequence:') || id.startsWith('duet:macro:')
-            ))],
-          ].map(([label, entries]) => (
-            <optgroup key={label} label={`${label} (${entries.length})`}>
-              {entries.map((candidate) => (
-                <option key={candidate.catalog_id} value={candidate.catalog_id}>{candidate.label}</option>
-              ))}
-            </optgroup>
-          ))}
-        </select>
-      </label>
 
       <div className="mt-3 space-y-3">
         {targets.map((target, targetIndex) => (
@@ -420,7 +366,7 @@ export default function LegacyArmTargetTester({
       )}
       {report && (
         <div className="mt-3 rounded-lg border border-amber-200 bg-white p-3">
-          <p className="text-xs font-medium text-slate-800">Measured candidate: {candidateLabel}</p>
+          <p className="text-xs font-medium text-slate-800">Measured custom arm sequence</p>
           <p className="text-xs font-semibold text-slate-900">
             {report.passed_threshold ? 'Threshold passed; teacher approval still required' : 'Threshold not passed'}
           </p>

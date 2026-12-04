@@ -97,14 +97,18 @@ export class SdkRobotConnection {
     });
   }
 
-  async run(code, { prepareLocomotion = false } = {}) {
+  async run(code, { prepareLocomotion = false, includeCommandEvents = false } = {}) {
     getPhysicalCommands(code, 'SDK', (method) => (
       method === 'shared_motion'
       || commandDefinitions.get(method)?.adapters.sdk === true
     ));
     return this.request('/api/run', {
       method: 'POST',
-      body: JSON.stringify({ code, ...(prepareLocomotion ? { prepare_locomotion: true } : {}) }),
+      body: JSON.stringify({
+        code,
+        ...(prepareLocomotion ? { prepare_locomotion: true } : {}),
+        ...(includeCommandEvents ? { include_command_events: true } : {}),
+      }),
     });
   }
 
