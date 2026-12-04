@@ -3737,6 +3737,33 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
             server._validate_arm_workspace(workspace)
         self.assertIn("too short", raised.exception.detail)
 
+    def test_workspace_validation_rejects_body_intersection_and_colliding_transition(self):
+        workspace = self.workspace()
+        workspace["keyframes"][0]["target_rad"] = [
+            -1.36, -1.21, -0.25, 0.96, -1.42,
+            0.35, -0.18, 0, 0.87, 0,
+        ]
+        with self.assertRaisesRegex(HTTPException, "self-collision"):
+            server._validate_arm_workspace(workspace)
+
+        from_target = [
+            0.8349225622905807, 0.8612893787439557, -1.043680551849345, 0.6674618576008682, 1.8071769827805184,
+            1.00521565493214, -1.104688732782382, -0.19674352474834533, 0.7929403376275612, 0.16837002746003904,
+        ]
+        to_target = [
+            -0.0463577180796908, 0.32466801507888343, -0.6929878416684884, 0.2947975628657371, 0.9332957954055283,
+            -0.7912186634806155, -0.8966441667998074, 1.167165174795178, 0.7384714788306846, 0.5239724809010093,
+        ]
+        workspace = self.workspace()
+        workspace["motion_type"] = "gesture"
+        workspace["keyframes"] = [
+            {"id": "keyframe-1", "target_rad": from_target, "transition_seconds": 1, "hold_seconds": 0},
+            {"id": "keyframe-2", "target_rad": to_target, "transition_seconds": 1, "hold_seconds": 0},
+        ]
+        workspace["return_transition_seconds"] = 1
+        with self.assertRaisesRegex(HTTPException, "transition passes through"):
+            server._validate_arm_workspace(workspace)
+
     def test_workspace_type_and_relaxed_return_require_matching_safe_targets(self):
         workspace = self.workspace()
         workspace["motion_type"] = "gesture"

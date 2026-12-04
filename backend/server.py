@@ -40,6 +40,8 @@ try:
         G1ArmSdkError,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
         validate_arm_target,
+        validate_arm_target_collision_free,
+        validate_arm_transition_collision_free,
     )
     from .g1_robot import (
         CommandValidationError,
@@ -116,6 +118,8 @@ except ImportError:
         G1ArmSdkError,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
         validate_arm_target,
+        validate_arm_target_collision_free,
+        validate_arm_transition_collision_free,
     )
     from g1_robot import (
         CommandValidationError,
@@ -4924,9 +4928,16 @@ def _validate_arm_workspace(workspace: dict) -> None:
             raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1} ID is invalid or duplicated.")
         seen_ids.add(frame_id)
         try:
-            target = validate_arm_target(keyframe.get("target_rad"))
+            target = validate_arm_target_collision_free(keyframe.get("target_rad"))
         except Exception as error:
             raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1}: {error}") from error
+        try:
+            validate_arm_transition_collision_free(previous_target, target)
+        except Exception as error:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Arm keyframe {index + 1} transition: {error}",
+            ) from error
         hold = keyframe.get("hold_seconds")
         if schema_version == 1:
             transition = keyframe.get("transition_seconds")
@@ -4967,6 +4978,18 @@ def _validate_arm_workspace(workspace: dict) -> None:
                 detail=f"Arm transition {index + 1} is too short; minimum is {minimum:.2f} seconds.",
             )
         previous_target = target
+    if motion_type == "gesture":
+        try:
+            validate_arm_transition_collision_free(previous_target, keyframes[0]["target_rad"])
+        except Exception as error:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Arm gesture repeat transition: {error}",
+            ) from error
+    try:
+        validate_arm_transition_collision_free(previous_target, DEFAULT_ARM_POSE_RAD)
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=f"Arm return transition: {error}") from error
     return_minimum = max(
         CONTROL_PERIOD_SECONDS,
         max(
@@ -5536,6 +5559,22 @@ def run_legacy_arm_target_test(
             raise HTTPException(status_code=400, detail="Provide one transition duration for each arm target.")
         if request.hold_seconds_by_target is not None and len(request.hold_seconds_by_target) != len(targets):
             raise HTTPException(status_code=400, detail="Provide one hold duration for each arm target.")
+        if request.workspace is None:
+            previous_target = DEFAULT_ARM_POSE_RAD
+            for index, target in enumerate(targets):
+                try:
+                    checked_target = validate_arm_target_collision_free(target)
+                    validate_arm_transition_collision_free(previous_target, checked_target)
+                except Exception as error:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Arm test target {index + 1}: {error}",
+                    ) from error
+                previous_target = checked_target
+            try:
+                validate_arm_transition_collision_free(previous_target, DEFAULT_ARM_POSE_RAD)
+            except Exception as error:
+                raise HTTPException(status_code=400, detail=f"Arm test return transition: {error}") from error
         if request.workspace is not None:
             _normalize_arm_workspace_ending(request.workspace)
             _validate_arm_workspace(request.workspace)

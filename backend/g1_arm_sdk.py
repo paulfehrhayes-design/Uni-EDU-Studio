@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import math
 import time
+import xml.etree.ElementTree as ET
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 
@@ -37,6 +40,13 @@ DEFAULT_ARM_POSE_RAD = (
     0.35, 0.18, 0.0, 0.87, 0.0,
     0.35, -0.18, 0.0, 0.87, 0.0,
 )
+ARM_COLLISION_BODY_PARTS = (
+    ((0.0, 0.0, 0.25), (0.16, 0.10, 0.26)),
+    ((0.005, 0.0, 0.55), (0.12, 0.12, 0.12)),
+    ((0.0, 0.0, -0.08), (0.15, 0.13, 0.12)),
+)
+ARM_COLLISION_LINK_RADII = (0.03, 0.03, 0.03, 0.03, 0.035)
+ARM_COLLISION_SHOULDER_EXCLUSION_METERS = 0.10
 
 # Match the G1-23 arm cadence and velocity limiter used by XR teleoperation.
 CONTROL_PERIOD_SECONDS = 1 / 250
@@ -73,6 +83,233 @@ def validate_arm_target(target: Sequence[float]) -> tuple[float, ...]:
                 "to avoid robot self-collision."
             )
     return values
+
+
+def _matrix_multiply(first: tuple, second: tuple) -> tuple:
+    return tuple(
+        tuple(sum(first[row][index] * second[index][column] for index in range(3)) for column in range(3))
+        for row in range(3)
+    )
+
+
+def _rotate_vector(rotation: tuple, vector: tuple[float, float, float]) -> tuple[float, float, float]:
+    return tuple(
+        sum(rotation[row][column] * vector[column] for column in range(3))
+        for row in range(3)
+    )
+
+
+def _euler_xyz_matrix(roll: float, pitch: float, yaw: float) -> tuple:
+    cosine_roll, sine_roll = math.cos(roll), math.sin(roll)
+    cosine_pitch, sine_pitch = math.cos(pitch), math.sin(pitch)
+    cosine_yaw, sine_yaw = math.cos(yaw), math.sin(yaw)
+    return (
+        (
+            cosine_yaw * cosine_pitch,
+            cosine_yaw * sine_pitch * sine_roll - sine_yaw * cosine_roll,
+            cosine_yaw * sine_pitch * cosine_roll + sine_yaw * sine_roll,
+        ),
+        (
+            sine_yaw * cosine_pitch,
+            sine_yaw * sine_pitch * sine_roll + cosine_yaw * cosine_roll,
+            sine_yaw * sine_pitch * cosine_roll - cosine_yaw * sine_roll,
+        ),
+        (-sine_pitch, cosine_pitch * sine_roll, cosine_pitch * cosine_roll),
+    )
+
+
+def _axis_angle_matrix(axis: tuple[float, float, float], angle: float) -> tuple:
+    length = math.sqrt(sum(component * component for component in axis))
+    if length <= 1e-12:
+        raise G1ArmSdkError("G1 arm model contains a zero-length revolute axis.")
+    x, y, z = (component / length for component in axis)
+    cosine = math.cos(angle)
+    sine = math.sin(angle)
+    complement = 1 - cosine
+    return (
+        (cosine + x * x * complement, x * y * complement - z * sine, x * z * complement + y * sine),
+        (y * x * complement + z * sine, cosine + y * y * complement, y * z * complement - x * sine),
+        (z * x * complement - y * sine, z * y * complement + x * sine, cosine + z * z * complement),
+    )
+
+
+@lru_cache(maxsize=1)
+def _load_arm_kinematic_chains() -> dict[str, tuple[dict, ...]]:
+    urdf_path = Path(__file__).resolve().parents[1] / "g1_23dof.urdf.txt"
+    if not urdf_path.is_file():
+        raise G1ArmSdkError(f"G1 arm collision model is unavailable at {urdf_path}.")
+    try:
+        root = ET.parse(urdf_path).getroot()
+    except (ET.ParseError, OSError) as error:
+        raise G1ArmSdkError(f"G1 arm collision model could not be read: {error}") from error
+
+    joints_by_child = {}
+    for element in root.findall("joint"):
+        parent = element.find("parent")
+        child = element.find("child")
+        if parent is None or child is None:
+            continue
+        origin = element.find("origin")
+        axis = element.find("axis")
+        origin_xyz = tuple(float(value) for value in (origin.get("xyz", "0 0 0").split() if origin is not None else (0, 0, 0)))
+        origin_rpy = tuple(float(value) for value in (origin.get("rpy", "0 0 0").split() if origin is not None else (0, 0, 0)))
+        axis_xyz = tuple(float(value) for value in (axis.get("xyz", "0 0 0").split() if axis is not None else (0, 0, 0)))
+        joints_by_child[child.get("link")] = {
+            "name": element.get("name", ""),
+            "type": element.get("type", "fixed"),
+            "parent": parent.get("link", ""),
+            "origin_xyz": origin_xyz,
+            "origin_rpy": origin_rpy,
+            "axis_xyz": axis_xyz,
+        }
+
+    chains = {}
+    for side in ("left", "right"):
+        chain = []
+        link = f"{side}_wrist_roll_rubber_hand"
+        while link != "pelvis":
+            joint = joints_by_child.get(link)
+            if joint is None:
+                raise G1ArmSdkError(f"G1 arm collision model has no parent joint for {link}.")
+            chain.append(joint)
+            link = joint["parent"]
+        chains[side] = tuple(reversed(chain))
+    return chains
+
+
+def _arm_collision_segments(side: str, target: tuple[float, ...]) -> tuple[tuple, ...]:
+    chain = _load_arm_kinematic_chains()[side]
+    target_offset = 0 if side == "left" else 5
+    joint_angles = {
+        joint_name: target[target_offset + index]
+        for index, joint_name in enumerate(ARM_JOINT_NAMES[target_offset:target_offset + 5])
+    }
+    position = (0.0, 0.0, 0.0)
+    rotation = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    points = []
+    for joint in chain:
+        translated = _rotate_vector(rotation, joint["origin_xyz"])
+        position = tuple(position[index] + translated[index] for index in range(3))
+        rotation = _matrix_multiply(rotation, _euler_xyz_matrix(*joint["origin_rpy"]))
+        if joint["type"] != "revolute":
+            continue
+        joint_name = joint["name"]
+        rotation = _matrix_multiply(
+            rotation,
+            _axis_angle_matrix(
+                joint["axis_xyz"],
+                joint_angles.get(joint_name, 0.0),
+            ),
+        )
+        if joint_name.startswith(f"{side}_"):
+            points.append(position)
+    hand_offset = _rotate_vector(rotation, (0.2, 0.0, 0.0))
+    points.append(tuple(position[index] + hand_offset[index] for index in range(3)))
+    return tuple(
+        (points[index], points[index + 1], ARM_COLLISION_LINK_RADII[index])
+        for index in range(len(points) - 1)
+    )
+
+
+def _segment_distance(start_a: tuple, end_a: tuple, start_b: tuple, end_b: tuple) -> float:
+    direction_a = tuple(end_a[index] - start_a[index] for index in range(3))
+    direction_b = tuple(end_b[index] - start_b[index] for index in range(3))
+    between = tuple(start_a[index] - start_b[index] for index in range(3))
+    length_a = sum(value * value for value in direction_a)
+    length_b = sum(value * value for value in direction_b)
+    cross = sum(direction_a[index] * direction_b[index] for index in range(3))
+    dot_a = sum(direction_a[index] * between[index] for index in range(3))
+    dot_b = sum(direction_b[index] * between[index] for index in range(3))
+    denominator = length_a * length_b - cross * cross
+    amount_a = 0.0
+    amount_b = 0.0
+    if length_a > 1e-12 and length_b > 1e-12:
+        amount_a = min(1.0, max(0.0, (cross * dot_b - dot_a * length_b) / denominator)) if denominator > 1e-12 else 0.0
+        amount_b = (cross * amount_a + dot_b) / length_b
+        if amount_b < 0:
+            amount_b = 0.0
+            amount_a = min(1.0, max(0.0, -dot_a / length_a))
+        elif amount_b > 1:
+            amount_b = 1.0
+            amount_a = min(1.0, max(0.0, (cross - dot_a) / length_a))
+    elif length_a > 1e-12:
+        amount_a = min(1.0, max(0.0, -dot_a / length_a))
+    elif length_b > 1e-12:
+        amount_b = min(1.0, max(0.0, dot_b / length_b))
+    closest_a = tuple(start_a[index] + direction_a[index] * amount_a for index in range(3))
+    closest_b = tuple(start_b[index] + direction_b[index] * amount_b for index in range(3))
+    return math.sqrt(sum((closest_a[index] - closest_b[index]) ** 2 for index in range(3)))
+
+
+def _arm_clears_body(segments: tuple[tuple, ...]) -> bool:
+    distance_from_shoulder = 0.0
+    for start, end, clearance in segments:
+        delta = tuple(end[index] - start[index] for index in range(3))
+        length = math.sqrt(sum(value * value for value in delta))
+        samples = max(1, math.ceil(length / 0.02))
+        for sample in range(samples + 1):
+            distance = length * sample / samples
+            if distance_from_shoulder + distance < ARM_COLLISION_SHOULDER_EXCLUSION_METERS:
+                continue
+            point = tuple(start[index] + delta[index] * sample / samples for index in range(3))
+            for center, radii in ARM_COLLISION_BODY_PARTS:
+                if sum(
+                    ((point[index] - center[index]) / (radii[index] + clearance)) ** 2
+                    for index in range(3)
+                ) < 1:
+                    return False
+        distance_from_shoulder += length
+    return True
+
+
+def _arm_segments_clear(segments: tuple[tuple, ...]) -> bool:
+    for first, (start_a, end_a, radius_a) in enumerate(segments):
+        for start_b, end_b, radius_b in segments[first + 3:]:
+            if _segment_distance(start_a, end_a, start_b, end_b) <= radius_a + radius_b:
+                return False
+    return True
+
+
+def is_arm_target_collision_free(target: Sequence[float]) -> bool:
+    checked_target = validate_arm_target(target)
+    arms = {
+        side: _arm_collision_segments(side, checked_target)
+        for side in ("left", "right")
+    }
+    if any(not _arm_clears_body(segments) or not _arm_segments_clear(segments) for segments in arms.values()):
+        return False
+    return not any(
+        _segment_distance(start_left, end_left, start_right, end_right) <= radius_left + radius_right
+        for start_left, end_left, radius_left in arms["left"]
+        for start_right, end_right, radius_right in arms["right"]
+    )
+
+
+def validate_arm_target_collision_free(target: Sequence[float]) -> tuple[float, ...]:
+    checked_target = validate_arm_target(target)
+    if not is_arm_target_collision_free(checked_target):
+        raise G1ArmSdkError("Arm target would cause a robot self-collision.")
+    return checked_target
+
+
+def validate_arm_transition_collision_free(
+    start: Sequence[float],
+    end: Sequence[float],
+) -> None:
+    checked_start = validate_arm_target_collision_free(start)
+    checked_end = validate_arm_target_collision_free(end)
+    steps = max(
+        1,
+        math.ceil(max(abs(end_value - start_value) for start_value, end_value in zip(checked_start, checked_end)) / 0.06),
+    )
+    for step in range(1, steps):
+        amount = step / steps
+        target = tuple(
+            start_value + (end_value - start_value) * amount
+            for start_value, end_value in zip(checked_start, checked_end)
+        )
+        if not is_arm_target_collision_free(target):
+            raise G1ArmSdkError("Arm transition passes through a robot self-collision.")
 
 
 class G1ArmSdkController:

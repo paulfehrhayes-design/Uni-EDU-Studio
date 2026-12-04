@@ -16,7 +16,9 @@ try:
         G1ArmSdkError,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
         create_unitree_g1_arm_sdk,
+        is_arm_target_collision_free,
         validate_arm_target,
+        validate_arm_transition_collision_free,
     )
 except ImportError:
     from g1_arm_sdk import (
@@ -29,7 +31,9 @@ except ImportError:
         G1ArmSdkError,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
         create_unitree_g1_arm_sdk,
+        is_arm_target_collision_free,
         validate_arm_target,
+        validate_arm_transition_collision_free,
     )
 
 
@@ -104,6 +108,28 @@ class G1ArmSdkTests(unittest.TestCase):
         target = [0.0, 0.0, 0.0, -0.9, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0]
         with self.assertRaisesRegex(G1ArmSdkError, "self-collision"):
             validate_arm_target(target)
+
+    def test_self_collision_guard_rejects_body_intersection_and_keeps_default_clear(self):
+        body_intersection = [-1.36, -1.21, -0.25, 0.96, -1.42, 0.35, -0.18, 0, 0.87, 0]
+        default_pose = [0.35, 0.18, 0, 0.87, 0, 0.35, -0.18, 0, 0.87, 0]
+
+        self.assertFalse(is_arm_target_collision_free(body_intersection))
+        self.assertTrue(is_arm_target_collision_free(default_pose))
+
+    def test_self_collision_guard_rejects_paths_between_safe_endpoint_poses(self):
+        from_target = [
+            0.8349225622905807, 0.8612893787439557, -1.043680551849345, 0.6674618576008682, 1.8071769827805184,
+            1.00521565493214, -1.104688732782382, -0.19674352474834533, 0.7929403376275612, 0.16837002746003904,
+        ]
+        to_target = [
+            -0.0463577180796908, 0.32466801507888343, -0.6929878416684884, 0.2947975628657371, 0.9332957954055283,
+            -0.7912186634806155, -0.8966441667998074, 1.167165174795178, 0.7384714788306846, 0.5239724809010093,
+        ]
+
+        self.assertTrue(is_arm_target_collision_free(from_target))
+        self.assertTrue(is_arm_target_collision_free(to_target))
+        with self.assertRaisesRegex(G1ArmSdkError, "transition passes through"):
+            validate_arm_transition_collision_free(from_target, to_target)
 
     def test_arm_sdk_limits_match_the_bundled_g1_23dof_urdf(self):
         urdf_path = Path(__file__).resolve().parent.parent / "g1_23dof.urdf.txt"

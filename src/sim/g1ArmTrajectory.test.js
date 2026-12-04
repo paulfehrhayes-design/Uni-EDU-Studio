@@ -17,6 +17,7 @@ import {
   minimumArmTransitionSeconds,
   normalizeArmMotionWorkspace,
   promoteArmMotionFrame,
+  retimeArmTransitionAtConstantSpeed,
   validateArmMotionWorkspace,
 } from './g1ArmTrajectory.js';
 
@@ -65,6 +66,38 @@ test('transition speed input maps to a duration within the SDK execution limit',
   assert.equal(armTransitionSpeedForDuration(from, target, duration), 0.25);
   assert.equal(armTransitionDurationForSpeed(from, target, 30), 0.5 / 30);
   assert.throws(() => armTransitionDurationForSpeed(from, target, 30.01), /no greater than/);
+});
+
+test('changing pose distance adjusts transition duration while preserving peak speed', () => {
+  const from = [...DEFAULT_ARM_POSE_RAD];
+  const originalTarget = [...from];
+  originalTarget[0] += 0.5;
+  const nextTarget = [...from];
+  nextTarget[0] += 1;
+  const shorterTarget = [...from];
+  shorterTarget[0] += 0.25;
+  const speed = 0.5;
+  const originalDuration = armTransitionDurationForSpeed(from, originalTarget, speed);
+
+  const longerDuration = retimeArmTransitionAtConstantSpeed(
+    from,
+    originalTarget,
+    originalDuration,
+    from,
+    nextTarget,
+  );
+  const shorterDuration = retimeArmTransitionAtConstantSpeed(
+    from,
+    originalTarget,
+    originalDuration,
+    from,
+    shorterTarget,
+  );
+
+  assert.equal(longerDuration, 2);
+  assert.equal(shorterDuration, 0.5);
+  assert.equal(armTransitionSpeedForDuration(from, nextTarget, longerDuration), speed);
+  assert.equal(armTransitionSpeedForDuration(from, shorterTarget, shorterDuration), speed);
 });
 
 test('new arm workspaces use the default joint speed for pose transitions', () => {
@@ -190,6 +223,23 @@ test('arm trajectory rejects elbow poses that are within joint limits but unsafe
   const workspace = twoPoseWorkspace();
   workspace.keyframes[1].target_rad[3] = -0.9;
   assert.throws(() => validateArmMotionWorkspace(workspace), /invalid joint values/);
+});
+
+test('arm trajectory rejects safe keyframes whose connecting path collides', () => {
+  const first = [
+    0.8349225622905807, 0.8612893787439557, -1.043680551849345, 0.6674618576008682, 1.8071769827805184,
+    1.00521565493214, -1.104688732782382, -0.19674352474834533, 0.7929403376275612, 0.16837002746003904,
+  ];
+  const second = [
+    -0.0463577180796908, 0.32466801507888343, -0.6929878416684884, 0.2947975628657371, 0.9332957954055283,
+    -0.7912186634806155, -0.8966441667998074, 1.167165174795178, 0.7384714788306846, 0.5239724809010093,
+  ];
+  const workspace = createArmMotionWorkspace('Unsafe transition', { targets: [first, second] });
+
+  assert.throws(
+    () => validateArmMotionWorkspace(workspace),
+    /transition passes through a self-collision/,
+  );
 });
 
 test('arm workspaces support more than 32 editable poses up to the configured cap', () => {

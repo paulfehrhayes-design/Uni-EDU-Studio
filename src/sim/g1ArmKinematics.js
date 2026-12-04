@@ -34,8 +34,9 @@ function getArmJointName(side, suffix) {
   return `${side}_${suffix}`;
 }
 
-function getHandPosition(side, angles) {
+function getArmLinkPoints(side, angles) {
   const transform = new THREE.Matrix4();
+  const points = [];
   for (const joint of ARM_CHAINS[side]) {
     transform.multiply(getOriginTransform(joint));
     if (joint.type !== 'revolute') continue;
@@ -44,8 +45,16 @@ function getHandPosition(side, angles) {
     transform.multiply(new THREE.Matrix4().makeRotationFromQuaternion(
       new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(x, y, z).normalize(), angle),
     ));
+    if (joint.name.startsWith(`${side}_`)) {
+      points.push(new THREE.Vector3().setFromMatrixPosition(transform));
+    }
   }
-  return new THREE.Vector3(0.2, 0, 0).applyMatrix4(transform);
+  points.push(new THREE.Vector3(0.2, 0, 0).applyMatrix4(transform));
+  return points;
+}
+
+function getHandPosition(side, angles) {
+  return getArmLinkPoints(side, angles).at(-1);
 }
 
 function clamp(value, [minimum, maximum]) {
@@ -184,26 +193,139 @@ export function mirrorG1ArmTarget(target, sourceSide) {
   return mirrored;
 }
 
+function segmentDistance(startA, endA, startB, endB) {
+  const directionA = endA.clone().sub(startA);
+  const directionB = endB.clone().sub(startB);
+  const between = startA.clone().sub(startB);
+  const lengthA = directionA.lengthSq();
+  const lengthB = directionB.lengthSq();
+  const cross = directionA.dot(directionB);
+  const dotA = directionA.dot(between);
+  const dotB = directionB.dot(between);
+  const denominator = lengthA * lengthB - cross * cross;
+  let amountA = 0;
+  let amountB = 0;
+
+  if (lengthA > 1e-12 && lengthB > 1e-12) {
+    amountA = denominator > 1e-12
+      ? clamp((cross * dotB - dotA * lengthB) / denominator, [0, 1])
+      : 0;
+    amountB = (cross * amountA + dotB) / lengthB;
+    if (amountB < 0) {
+      amountB = 0;
+      amountA = clamp(-dotA / lengthA, [0, 1]);
+    } else if (amountB > 1) {
+      amountB = 1;
+      amountA = clamp((cross - dotA) / lengthA, [0, 1]);
+    }
+  } else if (lengthA > 1e-12) {
+    amountA = clamp(-dotA / lengthA, [0, 1]);
+  } else if (lengthB > 1e-12) {
+    amountB = clamp(dotB / lengthB, [0, 1]);
+  }
+
+  const closestA = startA.clone().addScaledVector(directionA, amountA);
+  const closestB = startB.clone().addScaledVector(directionB, amountB);
+  return closestA.distanceTo(closestB);
+}
+
+function isInsideBody(point, center, radii, clearance) {
+  const [radiusX, radiusY, radiusZ] = radii.map((radius) => radius + clearance);
+  return (
+    (((point.x - center.x) ** 2) / (radiusX ** 2))
+    + (((point.y - center.y) ** 2) / (radiusY ** 2))
+    + (((point.z - center.z) ** 2) / (radiusZ ** 2))
+    < 1
+  );
+}
+
+function getArmSegments(side, arm) {
+  const angles = {};
+  ARM_JOINTS.forEach((suffix, index) => {
+    angles[getArmJointName(side, suffix)] = arm[index] || 0;
+  });
+  angles[getArmJointName(side, 'wrist_roll_joint')] = arm[4] || 0;
+  const points = getArmLinkPoints(side, angles);
+  return points.slice(1).map((end, index) => ({
+    start: points[index],
+    end,
+    radius: index === points.length - 2 ? 0.035 : 0.03,
+  }));
+}
+
+function armClearsBody(segments) {
+  const bodyParts = [
+    { center: new THREE.Vector3(0, 0, 0.25), radii: [0.16, 0.10, 0.26] },
+    { center: new THREE.Vector3(0.005, 0, 0.55), radii: [0.12, 0.12, 0.12] },
+    { center: new THREE.Vector3(0, 0, -0.08), radii: [0.15, 0.13, 0.12] },
+  ];
+  let distanceFromShoulder = 0;
+
+  for (const segment of segments) {
+    const length = segment.start.distanceTo(segment.end);
+    const samples = Math.max(1, Math.ceil(length / 0.02));
+    for (let sample = 0; sample <= samples; sample += 1) {
+      const distance = length * sample / samples;
+      if (distanceFromShoulder + distance < 0.10) continue;
+      const point = segment.start.clone().lerp(segment.end, sample / samples);
+      if (bodyParts.some(({ center, radii }) => isInsideBody(
+        point,
+        center,
+        radii,
+        segment.radius,
+      ))) return false;
+    }
+    distanceFromShoulder += length;
+  }
+  return true;
+}
+
+function armSegmentsClear(segments) {
+  for (let first = 0; first < segments.length; first += 1) {
+    for (let second = first + 3; second < segments.length; second += 1) {
+      const a = segments[first];
+      const b = segments[second];
+      if (segmentDistance(a.start, a.end, b.start, b.end) <= a.radius + b.radius) return false;
+    }
+  }
+  return true;
+}
+
 export function isG1ArmTargetCollisionFree(target) {
   if (!Array.isArray(target) || target.length !== 10 || target.some((value) => !Number.isFinite(value))) {
     return false;
   }
 
+  const arms = {};
   for (const side of ['left', 'right']) {
     const offset = side === 'left' ? 0 : 5;
     const arm = target.slice(offset, offset + 5);
     if (arm[3] < 0.25 || arm[3] > 1.6) return false;
-    const shoulder = new THREE.Vector3(0, side === 'left' ? 0.10 : -0.10, 0.25);
-    const hand = getG1ArmHandPosition(side, arm);
-    const elbow = shoulder.clone().lerp(hand, 0.55);
-    const insideCore = (point) => (
-      ((point.x * point.x) / (0.20 * 0.20))
-      + ((point.y * point.y) / (0.16 * 0.16))
-      + (((point.z - 0.25) * (point.z - 0.25)) / (0.38 * 0.38))
-      < 1
-    );
-    if (insideCore(elbow) && elbow.distanceTo(shoulder) > 0.06) return false;
-    if (insideCore(hand) && hand.distanceTo(shoulder) > 0.06) return false;
+    arms[side] = getArmSegments(side, arm);
+    if (!armClearsBody(arms[side]) || !armSegmentsClear(arms[side])) return false;
+  }
+
+  for (const left of arms.left) {
+    for (const right of arms.right) {
+      if (segmentDistance(left.start, left.end, right.start, right.end)
+          <= left.radius + right.radius) return false;
+    }
+  }
+  return true;
+}
+
+export function isG1ArmTransitionCollisionFree(from, to) {
+  if (!Array.isArray(from) || from.length !== 10
+      || !Array.isArray(to) || to.length !== 10
+      || from.some((value) => !Number.isFinite(value))
+      || to.some((value) => !Number.isFinite(value))) return false;
+  const steps = Math.max(1, Math.ceil(Math.max(...from.map(
+    (value, index) => Math.abs(to[index] - value),
+  )) / 0.06));
+  for (let step = 0; step <= steps; step += 1) {
+    const amount = step / steps;
+    const target = from.map((value, index) => value + (to[index] - value) * amount);
+    if (!isG1ArmTargetCollisionFree(target)) return false;
   }
   return true;
 }

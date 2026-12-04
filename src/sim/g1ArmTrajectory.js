@@ -1,5 +1,8 @@
 import { G1_ARM_JOINT_LIMITS } from './g1ArmJointLimits.js';
-import { isG1ArmTargetCollisionFree } from './g1ArmKinematics.js';
+import {
+  isG1ArmTargetCollisionFree,
+  isG1ArmTransitionCollisionFree,
+} from './g1ArmKinematics.js';
 
 export const ARM_TRAJECTORY_SCHEMA_VERSION = 2;
 export const ARM_SDK_TARGET_RATE_HZ = 250;
@@ -86,6 +89,29 @@ export function armTransitionSpeedForDuration(from, to, duration) {
   return maximumJointDelta === 0
     ? 0
     : Math.min(ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, maximumJointDelta / duration);
+}
+
+export function retimeArmTransitionAtConstantSpeed(
+  previousFrom,
+  previousTo,
+  previousDuration,
+  nextFrom,
+  nextTo,
+) {
+  if (!isValidTarget(previousFrom) || !isValidTarget(previousTo)
+      || !isValidTarget(nextFrom) || !isValidTarget(nextTo)) {
+    throw new Error('Arm transition poses must contain valid joint angles.');
+  }
+  const previousSpeed = armTransitionSpeedForDuration(
+    previousFrom,
+    previousTo,
+    previousDuration,
+  );
+  return armTransitionDurationForSpeed(
+    nextFrom,
+    nextTo,
+    previousSpeed || ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+  );
 }
 
 function createTransitions(keyframes, durations) {
@@ -345,6 +371,9 @@ export function validateArmMotionWorkspace(workspace) {
         || !isValidTarget(frame.target_rad)) {
       throw new Error(`Keyframe ${index + 1} has invalid joint values.`);
     }
+    if (!isG1ArmTransitionCollisionFree(previousTarget, frame.target_rad)) {
+      throw new Error(`Keyframe ${index + 1} transition passes through a self-collision.`);
+    }
     keyframeIds.add(frame.id);
     if (!Number.isFinite(frame.hold_seconds) || frame.hold_seconds < 0 || frame.hold_seconds > 3600) {
       throw new Error(`Keyframe ${index + 1} hold must be between 0 and 3600 seconds.`);
@@ -367,6 +396,16 @@ export function validateArmMotionWorkspace(workspace) {
     }
     previousTarget = frame.target_rad;
     previousFrameId = frame.id;
+  }
+  const isGesture = motionType === 'gesture';
+  if (isGesture && !isG1ArmTransitionCollisionFree(
+    previousTarget,
+    workspace.keyframes[0].target_rad,
+  )) {
+    throw new Error('The gesture repeat transition passes through a self-collision.');
+  }
+  if (!isG1ArmTransitionCollisionFree(previousTarget, DEFAULT_ARM_POSE_RAD)) {
+    throw new Error('The return transition passes through a self-collision.');
   }
   const returnTransitionMinimum = minimumArmTransitionSeconds(
     previousTarget,

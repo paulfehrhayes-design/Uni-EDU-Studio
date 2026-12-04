@@ -23,6 +23,8 @@ import {
   minimumArmTransitionSeconds,
   normalizeArmMotionWorkspace,
   promoteArmMotionFrame,
+  retimeArmTransitionAtConstantSpeed,
+  validateArmMotionWorkspace,
 } from '../sim/g1ArmTrajectory.js';
 import {
   clampG1ArmJointPosition,
@@ -43,9 +45,15 @@ function resetLifecycle() {
   return { test_status: 'untested', test_evidence: null, approved: false, published_command: null };
 }
 
-function updateWorkspace(setWorkspace, updater) {
+function updateWorkspace(setWorkspace, updater, onRejected) {
   setWorkspace((current) => {
     const updated = updater(current);
+    try {
+      validateArmMotionWorkspace(updated);
+    } catch (error) {
+      queueMicrotask(() => onRejected(`Motion was not changed: ${error.message}`));
+      return current;
+    }
     const sameTrajectory = JSON.stringify([
       current.motion_type,
       current.keyframes,
@@ -67,17 +75,36 @@ function updateWorkspace(setWorkspace, updater) {
   });
 }
 
-function ensureSafeTiming(keyframes, transitions, ending, returnTransitionSeconds) {
+function ensureSafeTiming(
+  keyframes,
+  transitions,
+  ending,
+  returnTransitionSeconds,
+  previousKeyframes = keyframes,
+) {
   let previous = DEFAULT_ARM_POSE_RAD;
   const durationByFrameId = new Map(
     transitions.map((transition) => [transition.to_keyframe_id, transition]),
   );
+  const previousIndexByFrameId = new Map(
+    previousKeyframes.map((frame, index) => [frame.id, index]),
+  );
   const adjusted = keyframes.map((frame, index) => {
     const oldTransition = durationByFrameId.get(frame.id);
-    const duration = Math.max(
-      oldTransition?.duration_seconds ?? 0,
-      minimumArmTransitionSeconds(previous, frame.target_rad),
-    );
+    const previousIndex = previousIndexByFrameId.get(frame.id);
+    const previousFrom = Number.isInteger(previousIndex) && previousIndex > 0
+      ? previousKeyframes[previousIndex - 1].target_rad
+      : DEFAULT_ARM_POSE_RAD;
+    const previousDuration = oldTransition?.duration_seconds;
+    const duration = Number.isInteger(previousIndex) && Number.isFinite(previousDuration)
+      ? retimeArmTransitionAtConstantSpeed(
+        previousFrom,
+        previousKeyframes[previousIndex].target_rad,
+        previousDuration,
+        previous,
+        frame.target_rad,
+      )
+      : defaultArmTransitionSeconds(previous, frame.target_rad);
     previous = frame.target_rad;
     return {
       ...frame,
@@ -95,12 +122,19 @@ function ensureSafeTiming(keyframes, transitions, ending, returnTransitionSecond
     return cleanFrame;
   });
   const lastTarget = safeFrames.at(-1)?.target_rad || DEFAULT_ARM_POSE_RAD;
+  const previousLastTarget = previousKeyframes.at(-1)?.target_rad || DEFAULT_ARM_POSE_RAD;
+  const previousReturnDuration = Number.isFinite(returnTransitionSeconds)
+    ? returnTransitionSeconds
+    : defaultArmTransitionSeconds(previousLastTarget, DEFAULT_ARM_POSE_RAD);
   return {
     keyframes: safeFrames,
     transitions: adjusted.map(({ transition }) => transition),
-    return_transition_seconds: Math.max(
-      Number.isFinite(returnTransitionSeconds) ? returnTransitionSeconds : 0,
-      minimumArmTransitionSeconds(lastTarget, DEFAULT_ARM_POSE_RAD),
+    return_transition_seconds: retimeArmTransitionAtConstantSpeed(
+      previousLastTarget,
+      DEFAULT_ARM_POSE_RAD,
+      previousReturnDuration,
+      lastTarget,
+      DEFAULT_ARM_POSE_RAD,
     ),
     ending,
   };
@@ -206,6 +240,12 @@ export default function ArmMotionPlanner({
           || normalizedWorkspaces[0];
         if (!existing) return;
         const normalizedExisting = normalizeArmMotionWorkspace(existing);
+        try {
+          validateArmMotionWorkspace(normalizedExisting);
+        } catch (error) {
+          setMessage(`This saved motion is unsafe to edit or play: ${error.message}`);
+          return;
+        }
         setWorkspace(normalizedExisting);
         setSelectedId(normalizedExisting.editor?.selected_keyframe_id || normalizedExisting.keyframes[0].id);
         setPlaybackTime(Number.isFinite(normalizedExisting.editor?.playback_time_seconds)
@@ -287,9 +327,10 @@ export default function ArmMotionPlanner({
         current.transitions,
         current.ending,
         current.return_transition_seconds,
+        current.keyframes,
       );
       return { ...current, ...safe };
-    });
+    }, setMessage);
   };
 
   const mirrorSelectedArm = (sourceSide) => {
@@ -309,9 +350,10 @@ export default function ArmMotionPlanner({
           current.transitions,
           current.ending,
           current.return_transition_seconds,
+          current.keyframes,
         ),
       };
-    });
+    }, setMessage);
     setMessage(`Mirrored ${sourceSide} arm to ${sourceSide === 'left' ? 'right' : 'left'} arm in this pose.`);
   };
 
@@ -325,7 +367,7 @@ export default function ArmMotionPlanner({
           ? { ...frame, [key]: boundedValue }
           : frame
       )),
-    }));
+    }), setMessage);
   };
 
   const updateTransition = (index, value) => {
@@ -342,7 +384,7 @@ export default function ArmMotionPlanner({
           : item
       ));
       return { ...current, transitions };
-    });
+    }, setMessage);
   };
 
   const updateTransitionSpeed = (index, speed) => {
@@ -370,7 +412,7 @@ export default function ArmMotionPlanner({
           ? { ...transition, duration_seconds: duration }
           : transition
       )),
-    }));
+    }), setMessage);
   };
 
   const updateReturnTransition = (value) => {
@@ -380,7 +422,7 @@ export default function ArmMotionPlanner({
     updateWorkspace(setWorkspace, (current) => ({
       ...current,
       return_transition_seconds: Math.min(3600, Math.max(minimum, value)),
-    }));
+    }), setMessage);
   };
 
   const updateReturnTransitionSpeed = (speed) => {
@@ -401,7 +443,7 @@ export default function ArmMotionPlanner({
         DEFAULT_ARM_POSE_RAD,
         boundedSpeed,
       ),
-    }));
+    }), setMessage);
   };
 
   const selectMotionType = (motionType) => {
@@ -420,15 +462,20 @@ export default function ArmMotionPlanner({
           [transition],
           current.ending,
           current.return_transition_seconds,
+          current.keyframes,
         ),
-      }));
+      }), setMessage);
       setSelectedId(frame.id);
       setPlaybackTime(0);
       return;
     }
 
     if (workspace.keyframes.length > 1) {
-      updateWorkspace(setWorkspace, (current) => ({ ...current, motion_type: 'gesture' }));
+      updateWorkspace(
+        setWorkspace,
+        (current) => ({ ...current, motion_type: 'gesture' }),
+        setMessage,
+      );
       return;
     }
     const first = workspace.keyframes[0];
@@ -455,8 +502,9 @@ export default function ArmMotionPlanner({
         transitions,
         current.ending,
         current.return_transition_seconds,
+        current.keyframes,
       ),
-    }));
+    }), setMessage);
   };
 
   const addFrame = (duplicate = false) => {
@@ -490,8 +538,9 @@ export default function ArmMotionPlanner({
         transitions,
         current.ending,
         current.return_transition_seconds,
+        current.keyframes,
       ),
-    }));
+    }), setMessage);
     setSelectedId(newFrame.id);
   };
 
@@ -508,9 +557,10 @@ export default function ArmMotionPlanner({
           current.transitions,
           current.ending,
           current.return_transition_seconds,
+          current.keyframes,
         ),
       };
-    });
+    }, setMessage);
   };
 
   const removeFrame = () => {
@@ -526,8 +576,9 @@ export default function ArmMotionPlanner({
         transitions,
         current.ending,
         current.return_transition_seconds,
+        current.keyframes,
       ),
-    }));
+    }), setMessage);
     setSelectedId(next.id);
   };
 
@@ -754,9 +805,10 @@ export default function ArmMotionPlanner({
           current.transitions,
           current.ending,
           current.return_transition_seconds,
+          current.keyframes,
         ),
       };
-    });
+    }, setMessage);
   };
 
   const selectKeyframe = (frame) => {
@@ -796,7 +848,7 @@ export default function ArmMotionPlanner({
               onChange={(event) => updateWorkspace(setWorkspace, (current) => ({
                 ...current,
                 name: event.target.value.slice(0, 120),
-              }))}
+              }), setMessage)}
               className="w-full truncate bg-transparent text-lg font-bold text-slate-900 outline-none"
             />
             <p id="arm-motion-planner-title" className="text-xs text-slate-600">
@@ -828,12 +880,17 @@ export default function ArmMotionPlanner({
               onChange={(event) => {
                 const next = savedWorkspaces.find((item) => item.id === event.target.value);
                 if (!next) return;
-                const normalizedNext = normalizeArmMotionWorkspace(next);
-                setWorkspace(normalizedNext);
-                setSelectedId(normalizedNext.editor?.selected_keyframe_id || normalizedNext.keyframes[0].id);
-                setPlaybackTime(normalizedNext.editor?.playback_time_seconds || 0);
-                setConfirmObserved(false);
-                setObservationNotes('');
+                try {
+                  const normalizedNext = normalizeArmMotionWorkspace(next);
+                  validateArmMotionWorkspace(normalizedNext);
+                  setWorkspace(normalizedNext);
+                  setSelectedId(normalizedNext.editor?.selected_keyframe_id || normalizedNext.keyframes[0].id);
+                  setPlaybackTime(normalizedNext.editor?.playback_time_seconds || 0);
+                  setConfirmObserved(false);
+                  setObservationNotes('');
+                } catch (error) {
+                  setMessage(`This saved motion is unsafe to edit or play: ${error.message}`);
+                }
               }}
               className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-slate-900"
             >
@@ -910,10 +967,15 @@ export default function ArmMotionPlanner({
                 <button
                   type="button"
                   onClick={() => {
-                    const promoted = promoteArmMotionFrame(workspace, currentPreviewFrame);
-                    setWorkspace(promoted);
-                    setSelectedId(promoted.editor.selected_keyframe_id);
-                    setMessage('Generated sample promoted to an editable keyframe.');
+                    try {
+                      const promoted = promoteArmMotionFrame(workspace, currentPreviewFrame);
+                      validateArmMotionWorkspace(promoted);
+                      setWorkspace(promoted);
+                      setSelectedId(promoted.editor.selected_keyframe_id);
+                      setMessage('Generated sample promoted to an editable keyframe.');
+                    } catch (error) {
+                      setMessage(error.message || 'That generated sample cannot be promoted safely.');
+                    }
                   }}
                   disabled={workspace.keyframes.length >= ARM_MAX_KEYFRAMES
                     || currentPreviewFrame.is_keyframe
@@ -1022,7 +1084,7 @@ export default function ArmMotionPlanner({
                   value={workspace.preview_sample_hz}
                   onChange={(event) => updateWorkspace(setWorkspace, (current) => ({
                     ...current, preview_sample_hz: Number(event.target.value),
-                  }))}
+                  }), setMessage)}
                   className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-slate-900"
                 >
                   {ARM_PREVIEW_SAMPLE_RATES_HZ.map((rate) => <option key={rate} value={rate}>{rate} Hz</option>)}
