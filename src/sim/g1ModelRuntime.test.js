@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { flattenG1Commands, G1_COMMANDS, parseG1Program } from './g1Commands.js';
+import {
+  flattenG1Commands,
+  G1_COMMANDS,
+  G1_NOMINAL_LATERAL_METERS_PER_SECOND,
+  G1_NOMINAL_STEP_METERS,
+  G1_NOMINAL_TURN_RATE_RAD_PER_SECOND,
+  parseG1Program,
+} from './g1Commands.js';
 import { parseG1Urdf, G1_MODEL_INFO } from './g1ModelRuntime.js';
 import { buildG1SimulationFrames, buildPlannerMotionCommands, clampScenePoint, derivePlannerWaypointsFromCode, G1_MOTION_TEMPLATES, normalizePlannerMotionSegment } from './g1Edu23Env.js';
 
@@ -90,18 +97,51 @@ test('simulation movement distance and timing match SDK velocity command estimat
   });
 });
 
-test('turn and sidestep simulation timing match SDK velocity command estimates', () => {
-  const turnFrame = buildG1SimulationFrames('robot.turn("left", 90)').at(-1);
-  assert.ok(Math.abs(turnFrame.heading - 90) < 1e-9);
-  assert.ok(Math.abs(turnFrame.time - (Math.PI / 2) / 0.6) < 1e-9);
+test('legacy turns preserve requested degrees, direction, and nominal duration at command bounds', () => {
+  for (const degrees of [5, 15, 37.25, 45, 90, 180]) {
+    for (const direction of ['left', 'right']) {
+      const sign = direction === 'left' ? 1 : -1;
+      const frame = buildG1SimulationFrames(`robot.turn("${direction}", ${degrees})`).at(-1);
+      const expectedHeading = ((sign * degrees) % 360 + 360) % 360;
 
-  const sidestepFrame = buildG1SimulationFrames('robot.sidestep("left")').at(-1);
-  assert.ok(Math.abs(sidestepFrame.y - 0.4) < 1e-9);
-  assert.ok(Math.abs(sidestepFrame.time - 2) < 1e-9);
+      assert.ok(Math.abs(frame.heading - expectedHeading) < 1e-9, `${direction} ${degrees}° heading`);
+      assert.ok(
+        Math.abs(frame.time - (degrees * Math.PI / 180) / G1_NOMINAL_TURN_RATE_RAD_PER_SECOND) < 1e-9,
+        `${direction} ${degrees}° duration`,
+      );
+    }
+  }
 
-  const multiStepRight = buildG1SimulationFrames('robot.sidestep("right", 3)').at(-1);
-  assert.ok(Math.abs(multiStepRight.y + 1.2) < 1e-9);
-  assert.ok(Math.abs(multiStepRight.time - 6) < 1e-9);
+  const around = buildG1SimulationFrames('robot.turn_around_180()').at(-1);
+  assert.equal(around.heading, 180);
+  assert.ok(Math.abs(around.time - Math.PI / G1_NOMINAL_TURN_RATE_RAD_PER_SECOND) < 1e-9);
+});
+
+test('legacy sidestep distance and duration use the same nominal step and lateral speed as the SDK mapping', () => {
+  for (const [direction, sign] of [['left', 1], ['right', -1]]) {
+    for (const steps of [1, 3]) {
+      const frame = buildG1SimulationFrames(`robot.sidestep("${direction}", ${steps})`).at(-1);
+      assert.ok(Math.abs(frame.x) < 1e-9);
+      assert.ok(Math.abs(frame.y - sign * steps * G1_NOMINAL_STEP_METERS) < 1e-9);
+      assert.ok(
+        Math.abs(frame.time - (steps * G1_NOMINAL_STEP_METERS) / G1_NOMINAL_LATERAL_METERS_PER_SECOND) < 1e-9,
+      );
+      assert.equal(frame.heading, 0);
+    }
+  }
+});
+
+test('simulator sequential turn composition and translation stay in meter-scale grid coordinates', () => {
+  const oneMeter = buildG1SimulationFrames('robot.walktime(2.5)').at(-1);
+  assert.ok(Math.abs(oneMeter.x - 1) < 1e-9);
+  assert.ok(Math.abs(oneMeter.y) < 1e-9);
+
+  const mixed = buildG1SimulationFrames(
+    'robot.turn("left", 90)\nrobot.turn("right", 45)\nrobot.walktime(2.5)',
+  ).at(-1);
+  assert.ok(Math.abs(mixed.heading - 45) < 1e-9);
+  assert.ok(Math.abs(mixed.x - Math.SQRT1_2) < 0.001);
+  assert.ok(Math.abs(mixed.y - Math.SQRT1_2) < 0.001);
 });
 
 test('planner motion normalization keeps forward segments forward and stable', () => {

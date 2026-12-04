@@ -1,5 +1,11 @@
 import { G1_MODEL_INFO } from './g1ModelRuntime.js';
-import { G1_NOMINAL_STEP_METERS, LEGACY_ARM_ACTIONS_THAT_HOLD, parseG1Program } from './g1Commands.js';
+import {
+  G1_NOMINAL_LATERAL_METERS_PER_SECOND,
+  G1_NOMINAL_STEP_METERS,
+  G1_NOMINAL_TURN_RATE_RAD_PER_SECOND,
+  LEGACY_ARM_ACTIONS_THAT_HOLD,
+  parseG1Program,
+} from './g1Commands.js';
 import {
   getDuetArmCatalog,
   getDuetArmGesture,
@@ -517,8 +523,8 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     }
 
     frames.push({
-      x: Number(x.toFixed(2)),
-      y: Number(y.toFixed(2)),
+      x: Number(x.toFixed(3)),
+      y: Number(y.toFixed(3)),
       heading: Number(normalizeAngle(heading).toFixed(2)),
       torsoPitch: Number(torsoPitch.toFixed(2)),
       torsoRoll: Number(torsoRoll.toFixed(2)),
@@ -983,7 +989,15 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       const stepCount = stepCountMatch ? Number(stepCountMatch[1]) : 1;
       const previousHeading = heading;
       heading += side;
-      walkThrough(0.4 * stepCount, 1, 'Sidestep', `${side > 0 ? 'Left' : 'Right'} • ${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`, 2 * stepCount);
+      const sidestepDistance = G1_NOMINAL_STEP_METERS * stepCount;
+      const sidestepDuration = sidestepDistance / G1_NOMINAL_LATERAL_METERS_PER_SECOND;
+      walkThrough(
+        sidestepDistance,
+        1,
+        'Sidestep',
+        `${side > 0 ? 'Left' : 'Right'} • ${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`,
+        sidestepDuration,
+      );
       heading = previousHeading;
     }
 
@@ -1001,7 +1015,7 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
         Math.max(10, Math.ceil(Math.abs(amount) / 6)),
         delta > 0 ? 'Turn Left' : 'Turn Right',
         `${Math.abs(amount)}°`,
-        Math.abs((amount * Math.PI / 180) / 0.6),
+        Math.abs((amount * Math.PI / 180) / G1_NOMINAL_TURN_RATE_RAD_PER_SECOND),
       );
     }
 
@@ -1391,7 +1405,7 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       const node = nodes[index];
       if (node.type === 'command') {
         if ([
-          'pose', 'gesture', 'gesture_for', 'gesture_for_finish',
+          'arm_motion', 'pose', 'gesture', 'gesture_for', 'gesture_for_finish',
           'gesture_while_stop', 'gesture_while_finish', 'pose_while',
         ].includes(node.method)) {
           const workspaceId = node.values[0];
@@ -1409,8 +1423,10 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
             throw new Error('This gesture must be physically retested with its repeating cycle before timed or concurrent playback.');
           }
           const options = {
-            speedRadS: node.values.at(-1),
-            returnToDefault: true,
+            speedRadS: node.method === 'arm_motion'
+              ? ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND
+              : node.values.at(-1),
+            returnToDefault: node.method !== 'arm_motion',
             ...(node.method === 'gesture' ? { repeatCount: node.values[1] } : {}),
             ...(node.method === 'pose' ? { holdSecondsOverride: node.values[1] } : {}),
             ...(node.method === 'gesture_for' || node.method === 'gesture_while_stop'

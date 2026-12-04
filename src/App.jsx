@@ -4173,6 +4173,15 @@ export default function App() {
           colour: 280,
           tooltip: `Approved Legacy ${motionType}: ${motion.name}`,
         };
+        const runApprovedMotionBlock = {
+          ...base,
+          type: `g1_arm_motion_${suffix}`,
+          commandMethod: 'arm_motion',
+          category: 'Saved arm motions',
+          message0: `Play saved arm motion: ${name}`,
+          args0: [],
+          codeTemplate: `robot.arm_motion(${JSON.stringify(workspace.id)})\n`,
+        };
         const numberField = (fieldName, value, min, max, step = 0.1) => ({
           type: 'field_number',
           name: fieldName,
@@ -4183,6 +4192,7 @@ export default function App() {
         });
         if (motionType === 'pose') {
           return [
+            runApprovedMotionBlock,
             {
               ...base,
               type: `g1_pose_${suffix}`,
@@ -4207,6 +4217,7 @@ export default function App() {
           ];
         }
         return [
+          runApprovedMotionBlock,
           {
             ...base,
             type: `g1_gesture_${suffix}`,
@@ -4328,7 +4339,13 @@ export default function App() {
       if (!blocks) return '';
       const colour = category === 'Concurrent actions'
         ? 210
-        : category === 'Gestures' || category === 'Poses' || category === 'Arm gestures' || category === 'Arm poses'
+        : [
+          'Gestures',
+          'Poses',
+          'Saved arm motions',
+          'Arm gestures',
+          'Arm poses',
+        ].includes(category)
         ? 280
         : category === 'Control' ? 190 : 160;
       return `<category name="${category}" colour="${colour}">${blocks}</category>`;

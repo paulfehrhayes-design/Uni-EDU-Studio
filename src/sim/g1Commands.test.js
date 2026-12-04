@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import * as Blockly from 'blockly';
 import { pythonGenerator } from 'blockly/python';
 import recordedMotions from '../../g1-recorded-motions.json' with { type: 'json' };
-import { flattenG1Commands, formatG1Program, G1_COMMANDS, G1_EXECUTABLE_COMMANDS, G1_NOMINAL_STEP_METERS, LEGACY_ARM_ACTIONS_THAT_HOLD, getG1BlocklyCommandBlocks, getG1BlocklyConcurrentBlock, getG1BlocklyConditionBlocks, parseG1Program } from './g1Commands.js';
+import { flattenG1Commands, formatG1Program, G1_COMMANDS, G1_EXECUTABLE_COMMANDS, G1_NOMINAL_LATERAL_METERS_PER_SECOND, G1_NOMINAL_STEP_METERS, LEGACY_ARM_ACTIONS_THAT_HOLD, getG1BlocklyCommandBlocks, getG1BlocklyConcurrentBlock, getG1BlocklyConditionBlocks, parseG1Program } from './g1Commands.js';
 import {
   compileLegacyApprovedMotionPrompt,
   compileLegacyVisionMotion,
@@ -175,6 +175,20 @@ test('Legacy shared-motion calls parse as stable references for Blockly and IDE 
   assert.deepEqual(parsed[0].values, ['sm_0123456789abcdef']);
   assert.equal(parsed[0].code, 'robot.shared_motion("sm_0123456789abcdef")');
   assert.throws(() => parseG1Program('robot.shared_motion(name)'), /quoted string/);
+});
+
+test('published arm-motion blocks parse as approved workspace references', () => {
+  assert.deepEqual(
+    parseG1Program('robot.arm_motion("arm-motion-id")')[0],
+    {
+      type: 'command',
+      method: 'arm_motion',
+      values: ['arm-motion-id'],
+      code: 'robot.arm_motion("arm-motion-id")',
+    },
+  );
+  assert.throws(() => parseG1Program('robot.arm_motion(workspace_id)'), /quoted string/);
+  assert.throws(() => parseG1Program('robot.arm_motion("invalid id")'), /Arm motion ID is invalid/);
 });
 
 test('published poses and gestures parse with bounded speed and duration options', () => {
@@ -485,10 +499,14 @@ test('Blockly True and False conditions generate Python and select the matching 
 test('simulator applies the selected number of left and right sidesteps', () => {
   const left = buildG1SimulationFrames('robot.sidestep("left", 3)').at(-1);
   const right = buildG1SimulationFrames('robot.sidestep("right", 2)').at(-1);
-  assert.ok(Math.abs(left.y - 1.2) < 1e-9);
-  assert.ok(Math.abs(left.time - 6) < 1e-9);
-  assert.ok(Math.abs(right.y + 0.8) < 1e-9);
-  assert.ok(Math.abs(right.time - 4) < 1e-9);
+  assert.ok(Math.abs(left.y - 3 * G1_NOMINAL_STEP_METERS) < 1e-9);
+  assert.ok(Math.abs(
+    left.time - (3 * G1_NOMINAL_STEP_METERS) / G1_NOMINAL_LATERAL_METERS_PER_SECOND,
+  ) < 1e-9);
+  assert.ok(Math.abs(right.y + 2 * G1_NOMINAL_STEP_METERS) < 1e-9);
+  assert.ok(Math.abs(
+    right.time - (2 * G1_NOMINAL_STEP_METERS) / G1_NOMINAL_LATERAL_METERS_PER_SECOND,
+  ) < 1e-9);
 });
 
 test('simulator selects the near-obstacle branch from the forward sector', () => {
@@ -957,6 +975,33 @@ test('pose simulation honors its block hold and returns to the relaxed default',
       - DEFAULT_ARM_POSE_RAD[0] * 180 / Math.PI,
   ) < 0.01);
   assert.match(frames.at(-1).timeline.at(-1).summary, /return to relaxed default/);
+});
+
+test('published arm-motion block previews its saved trajectory', () => {
+  const target = [...DEFAULT_ARM_POSE_RAD];
+  target[0] += 0.6;
+  const motion = {
+    name: 'Approved saved pose',
+    controller_version: 'legacy',
+    arm_workspace: {
+      id: 'saved-pose-workspace',
+      motion_type: 'pose',
+      keyframes: [{
+        target_rad: target,
+        transition_seconds: 0.2,
+        hold_seconds: 0,
+      }],
+    },
+  };
+  const frames = buildG1SimulationFrames(
+    'robot.arm_motion("saved-pose-workspace")',
+    { sharedMotions: [motion] },
+  );
+
+  assert.ok(Math.abs(
+    frames.at(-1).joints.left_shoulder_pitch_joint - target[0] * 180 / Math.PI,
+  ) < 0.01);
+  assert.match(frames.at(-1).timeline.at(-1).summary, /same approved Legacy target sequence/);
 });
 
 test('Run gesture plays its selected cycle count and returns to the relaxed default', () => {

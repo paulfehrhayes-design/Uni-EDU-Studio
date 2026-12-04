@@ -238,6 +238,8 @@ const commandGroups = [
 ];
 
 export const G1_NOMINAL_STEP_METERS = 0.345;
+export const G1_NOMINAL_LATERAL_METERS_PER_SECOND = 0.2;
+export const G1_NOMINAL_TURN_RATE_RAD_PER_SECOND = 0.6;
 export const G1_COMMANDS = Object.freeze(commandGroups.flat());
 export const G1_EXECUTABLE_COMMANDS = Object.freeze(
   G1_COMMANDS.filter((entry) => (
@@ -325,6 +327,19 @@ function formatArgument(value, definition) {
 }
 
 function normalizeCommand(method, rawArgs) {
+  if (method === 'arm_motion') {
+    const args = splitArguments(rawArgs);
+    if (args.length !== 1) throw new Error('robot.arm_motion expects one approved motion ID.');
+    const workspaceId = decodeArgument(args[0], textArgument('MOTION_ID', 'arm motion ID', ''));
+    if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(workspaceId)) {
+      throw new Error('Arm motion ID is invalid.');
+    }
+    return {
+      method,
+      values: [workspaceId],
+      code: `robot.arm_motion(${JSON.stringify(workspaceId)})`,
+    };
+  }
   if ([
     'pose', 'gesture', 'gesture_for', 'gesture_for_finish',
     'gesture_while_stop', 'gesture_while_finish', 'pose_while',
