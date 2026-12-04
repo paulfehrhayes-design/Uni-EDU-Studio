@@ -10,6 +10,7 @@ import {
   compileMotionPrompt,
 } from './textToMotion.js';
 import { buildG1SimulationFrames } from './g1Edu23Env.js';
+import { DEFAULT_ARM_POSE_RAD } from './g1ArmTrajectory.js';
 import { getDuetArmCatalog, getDuetArmPoseTarget } from './duetArmCatalog.js';
 import { G1_MESH_ARM_JOINT_NAMES } from './g1MeshRigAxes.js';
 
@@ -174,6 +175,65 @@ test('Legacy shared-motion calls parse as stable references for Blockly and IDE 
   assert.deepEqual(parsed[0].values, ['sm_0123456789abcdef']);
   assert.equal(parsed[0].code, 'robot.shared_motion("sm_0123456789abcdef")');
   assert.throws(() => parseG1Program('robot.shared_motion(name)'), /quoted string/);
+});
+
+test('published poses and gestures parse with bounded speed and duration options', () => {
+  assert.deepEqual(
+    parseG1Program('robot.pose("arm-motion-id", 2.5, 3)')[0],
+    {
+      type: 'command',
+      method: 'pose',
+      values: ['arm-motion-id', 2.5, 3],
+      code: 'robot.pose("arm-motion-id", 2.5, 3)',
+    },
+  );
+  assert.deepEqual(
+    parseG1Program('robot.gesture_for("gesture-id", 4, 30)')[0].values,
+    ['gesture-id', 4, 30],
+  );
+  assert.deepEqual(
+    parseG1Program('robot.gesture_for_finish("gesture-id", 4, 3)')[0].values,
+    ['gesture-id', 4, 3],
+  );
+  assert.deepEqual(
+    parseG1Program('robot.gesture("gesture-id", 3)')[0],
+    {
+      type: 'command',
+      method: 'gesture',
+      values: ['gesture-id', 1, 3],
+      code: 'robot.gesture("gesture-id", 1, 3)',
+    },
+  );
+  assert.deepEqual(
+    parseG1Program('robot.gesture("gesture-id", 4, 3)')[0].values,
+    ['gesture-id', 4, 3],
+  );
+  for (const cycles of [0, 1.5, 21]) {
+    assert.throws(
+      () => parseG1Program(`robot.gesture("gesture-id", ${cycles}, 3)`),
+      /cycle count must be an integer from 1 to 20/,
+    );
+  }
+  for (const method of ['gesture_while_stop', 'gesture_while_finish']) {
+    assert.throws(() => parseG1Program(`robot.${method}("gesture-id", 3)`), /inside with robot.concurrent/);
+    assert.equal(
+      parseG1Program(
+        `with robot.concurrent():\n    robot.${method}("gesture-id", 3)\n    robot.walktime(1)`,
+      )[0].actions[0].method,
+      method,
+    );
+  }
+  assert.throws(() => parseG1Program('robot.gesture("gesture-id", 30.1)'), /no greater than 30/);
+  assert.throws(() => parseG1Program('robot.gesture_for("gesture-id", 0, 3)'), /0.01 to 3600/);
+  assert.throws(() => parseG1Program('robot.pose_while("pose-id")'), /inside with robot.concurrent/);
+  assert.equal(
+    parseG1Program(
+      'with robot.concurrent():\n'
+        + '    robot.pose_while("pose-id")\n'
+        + '    robot.walktime(1)',
+    )[0].actions[0].method,
+    'pose_while',
+  );
 });
 
 test('all executable Blockly command blocks instantiate successfully', () => {
@@ -868,4 +928,168 @@ test('published Legacy arm shared motions preview the keyframes and retain the f
       - target[0] * 180 / Math.PI,
   ) < 0.01);
   assert.match(finalFrame.timeline.at(-1).summary, /Previewing the same approved Legacy target sequence/);
+});
+
+test('pose simulation honors its block hold and returns to the relaxed default', () => {
+  const target = [...DEFAULT_ARM_POSE_RAD];
+  target[0] += 0.6;
+  const motion = {
+    name: 'Approved pose',
+    controller_version: 'legacy',
+    arm_workspace: {
+      id: 'pose-workspace',
+      motion_type: 'pose',
+      keyframes: [{
+        target_rad: target,
+        transition_seconds: 0.2,
+        hold_seconds: 1,
+      }],
+      return_transition_seconds: 0.2,
+      ending: { behavior: 'release_in_final' },
+    },
+  };
+  const frames = buildG1SimulationFrames(
+    'robot.pose("pose-workspace", 2, 3)',
+    { sharedMotions: [motion] },
+  );
+  assert.ok(Math.abs(
+    frames.at(-1).joints.left_shoulder_pitch_joint
+      - DEFAULT_ARM_POSE_RAD[0] * 180 / Math.PI,
+  ) < 0.01);
+  assert.match(frames.at(-1).timeline.at(-1).summary, /return to relaxed default/);
+});
+
+test('Run gesture plays its selected cycle count and returns to the relaxed default', () => {
+  const firstTarget = [...DEFAULT_ARM_POSE_RAD];
+  firstTarget[0] += 0.3;
+  const secondTarget = [...DEFAULT_ARM_POSE_RAD];
+  secondTarget[0] += 0.6;
+  const motion = {
+    name: 'Approved gesture',
+    controller_version: 'legacy',
+    arm_workspace: {
+      id: 'gesture-workspace',
+      motion_type: 'gesture',
+      gesture_repeat_ready: true,
+      keyframes: [
+        { target_rad: firstTarget, transition_seconds: 0.1, hold_seconds: 0 },
+        { target_rad: secondTarget, transition_seconds: 0.1, hold_seconds: 0 },
+      ],
+      return_transition_seconds: 0.2,
+      ending: { behavior: 'release_in_final' },
+    },
+  };
+  const frames = buildG1SimulationFrames(
+    'robot.gesture("gesture-workspace", 2, 3)',
+    { sharedMotions: [motion] },
+  );
+  const firstTargetFrames = frames.filter((frame) => (
+    Math.abs(frame.joints.left_shoulder_pitch_joint - firstTarget[0] * 180 / Math.PI) < 0.01
+  ));
+  assert.ok(firstTargetFrames.length >= 2);
+  assert.ok(Math.abs(
+    frames.at(-1).joints.left_shoulder_pitch_joint
+      - DEFAULT_ARM_POSE_RAD[0] * 180 / Math.PI,
+  ) < 0.01);
+  assert.match(frames.at(-1).timeline.at(-1).summary, /return to relaxed default/);
+});
+
+test('timed finish gesture repeats through its duration and returns after a complete cycle', () => {
+  const firstTarget = [...DEFAULT_ARM_POSE_RAD];
+  firstTarget[0] += 0.3;
+  const secondTarget = [...DEFAULT_ARM_POSE_RAD];
+  secondTarget[0] += 0.6;
+  const motion = {
+    name: 'Approved gesture',
+    controller_version: 'legacy',
+    arm_workspace: {
+      id: 'gesture-workspace',
+      motion_type: 'gesture',
+      gesture_repeat_ready: true,
+      keyframes: [
+        { target_rad: firstTarget, transition_seconds: 0.1, hold_seconds: 0 },
+        { target_rad: secondTarget, transition_seconds: 0.1, hold_seconds: 0 },
+      ],
+      return_transition_seconds: 0.2,
+      ending: { behavior: 'release_in_final' },
+    },
+  };
+  const frames = buildG1SimulationFrames(
+    'robot.gesture_for_finish("gesture-workspace", 0.45, 3)',
+    { sharedMotions: [motion] },
+  );
+  const firstTargetFrames = frames.filter((frame) => (
+    Math.abs(frame.joints.left_shoulder_pitch_joint - firstTarget[0] * 180 / Math.PI) < 0.01
+  ));
+  assert.ok(firstTargetFrames.length >= 2);
+  assert.ok(Math.abs(
+    frames.at(-1).joints.left_shoulder_pitch_joint
+      - DEFAULT_ARM_POSE_RAD[0] * 180 / Math.PI,
+  ) < 0.01);
+  assert.match(frames.at(-1).timeline.at(-1).summary, /return to relaxed default/);
+});
+
+test('gesture repeats are unavailable until the repeat cycle has been physically tested', () => {
+  const firstTarget = [...DEFAULT_ARM_POSE_RAD];
+  firstTarget[0] += 0.3;
+  const secondTarget = [...DEFAULT_ARM_POSE_RAD];
+  secondTarget[0] += 0.6;
+  const motion = {
+    name: 'Older approved gesture',
+    controller_version: 'legacy',
+    arm_workspace: {
+      id: 'old-gesture-workspace',
+      motion_type: 'gesture',
+      keyframes: [
+        { target_rad: firstTarget, transition_seconds: 0.1, hold_seconds: 0 },
+        { target_rad: secondTarget, transition_seconds: 0.1, hold_seconds: 0 },
+      ],
+      return_transition_seconds: 0.2,
+      ending: { behavior: 'release_in_final' },
+    },
+  };
+  assert.throws(
+    () => buildG1SimulationFrames(
+      'robot.gesture_for("old-gesture-workspace", 2, 3)',
+      { sharedMotions: [motion] },
+    ),
+    /must be physically retested with its repeating cycle/,
+  );
+});
+
+test('concurrent gesture stop policies match the other action duration', () => {
+  const firstTarget = [...DEFAULT_ARM_POSE_RAD];
+  firstTarget[0] += 0.3;
+  const secondTarget = [...DEFAULT_ARM_POSE_RAD];
+  secondTarget[0] += 0.6;
+  const motion = {
+    name: 'Approved gesture',
+    controller_version: 'legacy',
+    arm_workspace: {
+      id: 'gesture-workspace',
+      motion_type: 'gesture',
+      gesture_repeat_ready: true,
+      keyframes: [
+        { target_rad: firstTarget, transition_seconds: 0.1, hold_seconds: 0 },
+        { target_rad: secondTarget, transition_seconds: 0.1, hold_seconds: 0 },
+      ],
+      return_transition_seconds: 0.2,
+      ending: { behavior: 'release_in_final' },
+    },
+  };
+  const buildConcurrentPreview = (method) => buildG1SimulationFrames(
+    'with robot.concurrent():\n'
+      + `    robot.${method}("gesture-workspace", 3)\n`
+      + '    robot.walktime(0.45)',
+    { sharedMotions: [motion] },
+  );
+  const stopFrames = buildConcurrentPreview('gesture_while_stop');
+  const finishFrames = buildConcurrentPreview('gesture_while_finish');
+  assert.ok(finishFrames.at(-1).time > stopFrames.at(-1).time + 0.1);
+  for (const frames of [stopFrames, finishFrames]) {
+    assert.ok(Math.abs(
+      frames.at(-1).joints.left_shoulder_pitch_joint
+        - DEFAULT_ARM_POSE_RAD[0] * 180 / Math.PI,
+    ) < 0.01);
+  }
 });

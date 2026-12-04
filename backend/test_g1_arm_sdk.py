@@ -11,8 +11,10 @@ try:
         ARM_JOINT_NAMES,
         ARM_JOINT_LIMITS,
         ARM_MOTOR_INDICES,
+        CONTROL_PERIOD_SECONDS,
         G1ArmSdkController,
         G1ArmSdkError,
+        MAX_JOINT_SPEED_RAD_PER_SECOND,
         create_unitree_g1_arm_sdk,
         validate_arm_target,
     )
@@ -22,8 +24,10 @@ except ImportError:
         ARM_JOINT_NAMES,
         ARM_JOINT_LIMITS,
         ARM_MOTOR_INDICES,
+        CONTROL_PERIOD_SECONDS,
         G1ArmSdkController,
         G1ArmSdkError,
+        MAX_JOINT_SPEED_RAD_PER_SECOND,
         create_unitree_g1_arm_sdk,
         validate_arm_target,
     )
@@ -141,10 +145,12 @@ class G1ArmSdkTests(unittest.TestCase):
             [message.motor_cmd[index].q for index in ARM_MOTOR_INDICES]
             for message in publisher.messages
         ]
-        self.assertGreaterEqual(duration, 0.6)
-        self.assertGreaterEqual(len(arm_commands), 30)
+        self.assertEqual(MAX_JOINT_SPEED_RAD_PER_SECOND, 30.0)
+        self.assertEqual(CONTROL_PERIOD_SECONDS, 1 / 250)
+        self.assertGreaterEqual(duration, 0.3 / MAX_JOINT_SPEED_RAD_PER_SECOND)
+        self.assertGreaterEqual(len(arm_commands), 4)
         self.assertTrue(all(
-            abs(current - previous) <= 0.010001
+            abs(current - previous) <= MAX_JOINT_SPEED_RAD_PER_SECOND * CONTROL_PERIOD_SECONDS + 1e-6
             for previous_positions, current_positions in zip(arm_commands, arm_commands[1:])
             for previous, current in zip(previous_positions, current_positions)
         ))
@@ -163,12 +169,12 @@ class G1ArmSdkTests(unittest.TestCase):
         controller, publisher = self.make_controller()
         target = [0.3, 0.3, 0.3, 1.1, 0.3, 0.3, -0.3, 0.3, 1.1, 0.3]
         with self.assertRaisesRegex(G1ArmSdkError, "at least"):
-            controller.move_to(target, duration_seconds=0.1)
+            controller.move_to(target, duration_seconds=0.005)
         self.assertEqual(publisher.messages, [])
 
         duration = controller.move_to(target, duration_seconds=2.0)
         self.assertEqual(duration, 2.0)
-        self.assertEqual(len(publisher.messages), 101)
+        self.assertEqual(len(publisher.messages), 501)
 
     def test_hold_republishes_target_and_keeps_arm_sdk_enabled(self):
         controller, publisher = self.make_controller()
@@ -177,7 +183,7 @@ class G1ArmSdkTests(unittest.TestCase):
         before_hold = len(publisher.messages)
         controller.hold(target, 0.1)
         hold_messages = publisher.messages[before_hold:]
-        self.assertEqual(len(hold_messages), 5)
+        self.assertEqual(len(hold_messages), 25)
         self.assertTrue(all(
             message.motor_cmd[ARM_ENABLE_WEIGHT_INDEX].q == 1.0
             for message in hold_messages

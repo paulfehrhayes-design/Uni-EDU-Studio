@@ -21,6 +21,9 @@ try:
         ARM_JOINT_NAMES,
         ARM_MOTOR_INDICES,
         CONTROL_PERIOD_SECONDS,
+        DEFAULT_ARM_POSE_RAD,
+        DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+        MAX_JOINT_SPEED_RAD_PER_SECOND,
         G1ArmSdkController,
         G1ArmSdkError,
         create_unitree_g1_arm_sdk,
@@ -41,6 +44,9 @@ except ImportError:
         ARM_JOINT_NAMES,
         ARM_MOTOR_INDICES,
         CONTROL_PERIOD_SECONDS,
+        DEFAULT_ARM_POSE_RAD,
+        DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+        MAX_JOINT_SPEED_RAD_PER_SECOND,
         G1ArmSdkController,
         G1ArmSdkError,
         create_unitree_g1_arm_sdk,
@@ -74,6 +80,13 @@ _legacy_arm_hold: tuple[str, float] | None = None
 _MAX_EXPANDED_COMMANDS = 400
 _ARM_ACTION_REQUEST_SPACING_SECONDS = 2.0
 _LEGACY_HELD_ACTION_EXTRA_HOLD_SECONDS = 20.0
+_APPROVED_ARM_MOTION_METHODS = {
+    "arm_motion", "pose", "gesture", "gesture_for", "gesture_for_finish",
+    "gesture_while_stop", "gesture_while_finish", "pose_while",
+}
+_GESTURE_REPEAT_METHODS = {
+    "gesture_for", "gesture_for_finish", "gesture_while_stop", "gesture_while_finish",
+}
 _ARM_TEST_SETTLE_SECONDS = 1.0
 _DURABLE_LOG_EVENTS = {
     "connection_attempt",
@@ -376,8 +389,8 @@ def test_legacy_arm_targets(
             status_code=400,
             detail="Confirm the robot is standing still and the arm movement area is clear before testing.",
         )
-    if not isinstance(targets, list) or not 1 <= len(targets) <= 128:
-        raise HTTPException(status_code=400, detail="An arm test must contain between one and 128 targets.")
+    if not isinstance(targets, list) or not 1 <= len(targets) <= 130:
+        raise HTTPException(status_code=400, detail="An arm test must contain between one and 130 targets.")
     if candidate_id is not None and (
         not isinstance(candidate_id, str)
         or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", candidate_id)
@@ -704,29 +717,200 @@ def execute_approved_arm_workspace(
     workspace: dict[str, Any],
     controller: G1ArmSdkController,
     stop_requested: Callable[[], bool] = lambda: False,
+    *,
+    speed_rad_s: float = DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+    hold_seconds: float | None = None,
+    run_for_seconds: float | None = None,
+    finish_after_seconds: float | None = None,
+    stop_when: threading.Event | None = None,
+    finish_cycle_when: threading.Event | None = None,
+    repeat_count: int | None = None,
+    repeat_until_finished: bool = False,
+    hold_until: threading.Event | None = None,
+    return_to_default: bool = False,
 ) -> dict[str, Any]:
     movement_seconds = 0.0
     operation_error: Exception | None = None
     release_error: Exception | None = None
+    motion_started_at = time.monotonic()
+    timed_out = False
+
+    if (
+        isinstance(speed_rad_s, bool)
+        or not isinstance(speed_rad_s, (int, float))
+        or not math.isfinite(float(speed_rad_s))
+        or not 0 < float(speed_rad_s) <= MAX_JOINT_SPEED_RAD_PER_SECOND
+    ):
+        raise HTTPException(status_code=400, detail="Arm speed must be above 0 and no greater than 30 rad/s.")
+    if hold_seconds is not None and (
+        isinstance(hold_seconds, bool)
+        or not isinstance(hold_seconds, (int, float))
+        or not math.isfinite(float(hold_seconds))
+        or not 0 <= float(hold_seconds) <= 3600
+    ):
+        raise HTTPException(status_code=400, detail="Pose hold duration must be from 0 to 3600 seconds.")
+    if run_for_seconds is not None and (
+        isinstance(run_for_seconds, bool)
+        or not isinstance(run_for_seconds, (int, float))
+        or not math.isfinite(float(run_for_seconds))
+        or not 0 < float(run_for_seconds) <= 3600
+    ):
+        raise HTTPException(status_code=400, detail="Gesture run duration must be above 0 and no greater than 3600 seconds.")
+    if finish_after_seconds is not None and (
+        isinstance(finish_after_seconds, bool)
+        or not isinstance(finish_after_seconds, (int, float))
+        or not math.isfinite(float(finish_after_seconds))
+        or not 0 < float(finish_after_seconds) <= 3600
+    ):
+        raise HTTPException(status_code=400, detail="Gesture finish duration must be above 0 and no greater than 3600 seconds.")
+    if repeat_count is not None and (
+        isinstance(repeat_count, bool)
+        or not isinstance(repeat_count, int)
+        or not 1 <= repeat_count <= 20
+    ):
+        raise HTTPException(status_code=400, detail="Gesture cycle count must be from 1 to 20.")
+
+    def command_stopped() -> bool:
+        return (
+            stop_requested()
+            or (stop_when is not None and stop_when.is_set())
+            or (
+                run_for_seconds is not None
+                and time.monotonic() >= motion_started_at + run_for_seconds
+            )
+        )
+
+    def finish_requested() -> bool:
+        return (
+            (
+                finish_after_seconds is not None
+                and time.monotonic() >= motion_started_at + finish_after_seconds
+            )
+            or (finish_cycle_when is not None and finish_cycle_when.is_set())
+        )
+
+    def timed_completion_requested() -> bool:
+        return (
+            (run_for_seconds is not None and time.monotonic() >= motion_started_at + run_for_seconds)
+            or (
+                finish_after_seconds is not None
+                and time.monotonic() >= motion_started_at + finish_after_seconds
+            )
+            or (stop_when is not None and stop_when.is_set())
+            or (finish_cycle_when is not None and finish_cycle_when.is_set())
+        )
+
+    def move_at_speed(
+        target: tuple[float, ...],
+        planned_duration: float | None = None,
+        stop_callback: Callable[[], bool] | None = None,
+    ) -> float:
+        should_stop = stop_callback or command_stopped
+        if not return_to_default and speed_rad_s == DEFAULT_JOINT_SPEED_RAD_PER_SECOND:
+            return controller.move_to(
+                target,
+                should_stop,
+                duration_seconds=max(CONTROL_PERIOD_SECONDS, float(planned_duration or 0.0)),
+            )
+        current = controller.measured_arm_positions()
+        delta = max(abs(end - start) for start, end in zip(current, target))
+        duration = max(
+            CONTROL_PERIOD_SECONDS,
+            delta / float(speed_rad_s),
+            (planned_duration or 0.0) * DEFAULT_JOINT_SPEED_RAD_PER_SECOND / float(speed_rad_s),
+        )
+        if duration > 3600:
+            raise HTTPException(status_code=400, detail="Arm transition would exceed 3600 seconds at the selected speed.")
+        return controller.move_to(target, should_stop, duration_seconds=duration)
+
     try:
         transitions = workspace.get("transitions")
-        for index, keyframe in enumerate(workspace["keyframes"]):
-            target = validate_arm_target(keyframe["target_rad"])
-            transition_seconds = (
-                transitions[index]["duration_seconds"]
-                if isinstance(transitions, list)
-                else keyframe["transition_seconds"]
+        completed_cycles = 0
+        while True:
+            cycle_completed = True
+            for index, keyframe in enumerate(workspace["keyframes"]):
+                target = validate_arm_target(keyframe["target_rad"])
+                transition_seconds = (
+                    transitions[index]["duration_seconds"]
+                    if isinstance(transitions, list)
+                    else keyframe["transition_seconds"]
+                )
+                if command_stopped():
+                    cycle_completed = False
+                    break
+                movement_seconds += move_at_speed(target, float(transition_seconds))
+                if command_stopped():
+                    cycle_completed = False
+                    break
+                target_hold_seconds = (
+                    float(hold_seconds)
+                    if hold_seconds is not None
+                    else float(keyframe["hold_seconds"])
+                )
+                if hold_until is not None:
+                    while not hold_until.is_set():
+                        if command_stopped():
+                            cycle_completed = False
+                            break
+                        controller.hold(target, min(0.05, target_hold_seconds or 0.05), command_stopped)
+                elif target_hold_seconds > 0:
+                    controller.hold(target, target_hold_seconds, command_stopped)
+                if not cycle_completed:
+                    break
+            if cycle_completed:
+                completed_cycles += 1
+            should_repeat = repeat_until_finished or (
+                repeat_count is not None and completed_cycles < repeat_count
             )
-            movement_seconds += controller.move_to(
-                target,
+            if (
+                not cycle_completed
+                or not should_repeat
+                or finish_requested()
+            ):
+                break
+        timed_out = timed_completion_requested()
+        if return_to_default and not stop_requested():
+            default_target = validate_arm_target(DEFAULT_ARM_POSE_RAD)
+            movement_seconds += move_at_speed(
+                default_target,
+                workspace.get("return_transition_seconds"),
                 stop_requested,
-                duration_seconds=max(CONTROL_PERIOD_SECONDS, float(transition_seconds)),
             )
-            hold_seconds = float(keyframe["hold_seconds"])
-            if hold_seconds > 0:
-                controller.hold(target, hold_seconds, stop_requested)
     except Exception as error:
-        operation_error = error
+        if (
+            (
+                (run_for_seconds is not None and time.monotonic() >= motion_started_at + run_for_seconds)
+                or (stop_when is not None and stop_when.is_set())
+            )
+            and not stop_requested()
+        ):
+            timed_out = True
+            if return_to_default:
+                try:
+                    return_start = controller.measured_arm_positions()
+                    return_delta = max(
+                        abs(end - start)
+                        for start, end in zip(return_start, DEFAULT_ARM_POSE_RAD)
+                    )
+                    configured_return = workspace.get("return_transition_seconds")
+                    movement_seconds += controller.move_to(
+                        DEFAULT_ARM_POSE_RAD,
+                        stop_requested,
+                        duration_seconds=max(
+                            CONTROL_PERIOD_SECONDS,
+                            return_delta / float(speed_rad_s),
+                            (
+                                float(configured_return)
+                                if isinstance(configured_return, (int, float))
+                                and not isinstance(configured_return, bool)
+                                else 0.0
+                            ) * DEFAULT_JOINT_SPEED_RAD_PER_SECOND / float(speed_rad_s),
+                        ),
+                    )
+                except Exception as return_error:
+                    operation_error = return_error
+        elif not (stop_when is not None and stop_when.is_set() and not stop_requested()):
+            operation_error = error
     finally:
         try:
             controller.release()
@@ -747,8 +931,10 @@ def execute_approved_arm_workspace(
     return {
         "status": "completed",
         "keyframe_count": len(workspace["keyframes"]),
+        "cycle_count": completed_cycles,
         "movement_duration_seconds": round(movement_seconds, 3),
-        "ending_behavior": workspace["ending"]["behavior"],
+        "ending_behavior": "return_to_default" if return_to_default else workspace["ending"]["behavior"],
+        "timed_completion": timed_out,
         "arm_control_released": True,
     }
 
@@ -760,6 +946,15 @@ def _number(value: ast.AST, name: str, minimum: float, maximum: float) -> float:
     if not math.isfinite(number):
         raise CommandValidationError(f"{name} must be finite.")
     return min(maximum, max(minimum, number))
+
+
+def _strict_number(value: ast.AST, name: str, minimum: float, maximum: float) -> float:
+    if not isinstance(value, ast.Constant) or isinstance(value.value, bool) or not isinstance(value.value, (int, float)):
+        raise CommandValidationError(f"{name} must be a numeric literal.")
+    number = float(value.value)
+    if not math.isfinite(number) or not minimum <= number <= maximum:
+        raise CommandValidationError(f"{name} must be between {minimum:g} and {maximum:g}.")
+    return number
 
 
 def _choice(value: ast.AST, name: str, choices: tuple[str, ...]) -> str:
@@ -906,6 +1101,68 @@ def _validate_call(node: ast.AST) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", workspace_id):
             raise CommandValidationError("Arm motion ID is invalid.")
         return {"method": method, "workspace_id": workspace_id}
+    if method in {
+        "pose", "gesture", "gesture_for", "gesture_for_finish",
+        "gesture_while_stop", "gesture_while_finish", "pose_while",
+    }:
+        if method == "gesture":
+            if len(args) not in {2, 3}:
+                raise CommandValidationError(
+                    "robot.gesture() expects a motion ID and speed, optionally with a cycle count."
+                )
+            workspace_id = _text(args[0], "arm motion ID", maximum=128)
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", workspace_id):
+                raise CommandValidationError("Arm motion ID is invalid.")
+            if len(args) == 2:
+                cycles = 1
+                speed_argument = args[1]
+            else:
+                cycles = _integer_literal(args[1], "gesture cycle count")
+                if not 1 <= cycles <= 20:
+                    raise CommandValidationError("Gesture cycle count must be from 1 to 20.")
+                speed_argument = args[2]
+            return {
+                "method": method,
+                "workspace_id": workspace_id,
+                "cycles": cycles,
+                "speed_rad_s": _strict_number(
+                    speed_argument, "arm speed", 0.000001, MAX_JOINT_SPEED_RAD_PER_SECOND,
+                ),
+            }
+        expected_arguments = {
+            "pose": 3,
+            "gesture_for": 3,
+            "gesture_for_finish": 3,
+            "gesture_while_stop": 2,
+            "gesture_while_finish": 2,
+            "pose_while": 1,
+        }[method]
+        if len(args) != expected_arguments:
+            raise CommandValidationError(
+                f"robot.{method}() expects {expected_arguments} argument"
+                f"{'' if expected_arguments == 1 else 's'}."
+            )
+        workspace_id = _text(args[0], "arm motion ID", maximum=128)
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", workspace_id):
+            raise CommandValidationError("Arm motion ID is invalid.")
+        command = {"method": method, "workspace_id": workspace_id}
+        if method == "pose":
+            command["hold_seconds"] = _strict_number(args[1], "pose hold duration", 0, 3600)
+            command["speed_rad_s"] = _strict_number(
+                args[2], "arm speed", 0.000001, MAX_JOINT_SPEED_RAD_PER_SECOND,
+            )
+        elif method in {"gesture_for", "gesture_for_finish"}:
+            command["run_for_seconds"] = _strict_number(args[1], "gesture run duration", 0.01, 3600)
+            command["speed_rad_s"] = _strict_number(
+                args[2], "arm speed", 0.000001, MAX_JOINT_SPEED_RAD_PER_SECOND,
+            )
+            if method == "gesture_for_finish":
+                command["finish_after_seconds"] = command.pop("run_for_seconds")
+        elif method in {"gesture_while_stop", "gesture_while_finish"}:
+            command["speed_rad_s"] = _strict_number(
+                args[1], "arm speed", 0.000001, MAX_JOINT_SPEED_RAD_PER_SECOND,
+            )
+        return command
 
     if method == "simulate_arm_action":
         raise CommandValidationError(
@@ -978,7 +1235,7 @@ def _validate_arm_action_release_flow(nodes: list[dict[str, Any]]) -> None:
             if node_type == "concurrent":
                 arm_actions = [
                     action for action in node["actions"]
-                    if action.get("method") in {"arm_action", "hold_arm", "arm_motion"}
+                    if action.get("method") in _APPROVED_ARM_MOTION_METHODS | {"arm_action", "hold_arm"}
                 ]
                 if arm_actions:
                     arm_states, conflict = apply(arm_actions, [dict(state) for state in states])
@@ -1035,7 +1292,9 @@ def _validate_arm_action_release_flow(nodes: list[dict[str, Any]]) -> None:
                     for state in branch_states
                 ])
                 continue
-            if node_type is not None or node.get("method") not in {"arm_action", "hold_arm", "arm_motion"}:
+            if node_type is not None or node.get("method") not in (
+                _APPROVED_ARM_MOTION_METHODS | {"arm_action", "hold_arm"}
+            ):
                 duration = _estimated_duration(node) if node_type is None else 0
                 states = unique_states([
                     {
@@ -1053,17 +1312,17 @@ def _validate_arm_action_release_flow(nodes: list[dict[str, Any]]) -> None:
 
             next_states = []
             for state in states:
-                if node["method"] == "arm_motion":
+                if node["method"] in _APPROVED_ARM_MOTION_METHODS:
                     if state["explicit_hold"] is not None:
                         return states, {
                             "previous_action": state["explicit_hold"],
-                            "next_action": "approved arm motion",
+                            "next_action": node["method"],
                             "explicit": True,
                         }
                     if state["auto_hold_remaining"] > 0:
                         return states, {
                             "previous_action": state["held_gesture"],
-                            "next_action": "approved arm motion",
+                            "next_action": node["method"],
                             "remaining": state["auto_hold_remaining"],
                         }
                     next_states.append(state)
@@ -1295,7 +1554,7 @@ def parse_robot_program(code: str) -> list[dict[str, Any]]:
                     "walktime", "backwardtime", "slowwalktime", "fastwalktime",
                     "sidestep", "turn", "turn_around_180",
                 }
-                arm_methods = {"arm_action", "hold_arm", "arm_motion"}
+                arm_methods = _APPROVED_ARM_MOTION_METHODS | {"arm_action", "hold_arm"}
                 posture_methods = {"stand", *_POSTURE_TRANSITION_FSM_IDS}
                 methods = [action["method"] for action in actions]
                 if any(method in posture_methods for method in methods):
@@ -1316,6 +1575,25 @@ def parse_robot_program(code: str) -> list[dict[str, Any]]:
     nodes = visit(tree.body)
     if not nodes:
         raise CommandValidationError("Program contains no robot commands.")
+
+    def validate_arm_concurrent_context(program_nodes: list[dict[str, Any]], concurrent_branch: bool = False) -> None:
+        for node in program_nodes:
+            if node.get("method") == "pose_while" and not concurrent_branch:
+                raise CommandValidationError("robot.pose_while() must be used inside with robot.concurrent().")
+            if node.get("method") in {"gesture_while_stop", "gesture_while_finish"} and not concurrent_branch:
+                raise CommandValidationError(
+                    f"robot.{node['method']}() must be used inside with robot.concurrent()."
+                )
+            node_type = node.get("type")
+            if node_type == "concurrent":
+                validate_arm_concurrent_context(node["actions"], concurrent_branch=True)
+            elif node_type == "repeat":
+                validate_arm_concurrent_context(node["body"])
+            elif node_type == "condition":
+                validate_arm_concurrent_context(node["then"])
+                validate_arm_concurrent_context(node["else"])
+
+    validate_arm_concurrent_context(nodes)
 
     def path_command_count(program_nodes: list[dict[str, Any]]) -> int:
         count = 0
@@ -1348,6 +1626,11 @@ def parse_robot_program(code: str) -> list[dict[str, Any]]:
 
 def _estimated_duration(command: dict[str, Any]) -> float:
     method = command["method"]
+    if method in _APPROVED_ARM_MOTION_METHODS:
+        return float(command.get(
+            "hold_seconds",
+            command.get("run_for_seconds", command.get("finish_after_seconds", 0.0)),
+        ))
     if method == "wait":
         return command["seconds"]
     if method == "say":
@@ -1358,8 +1641,6 @@ def _estimated_duration(command: dict[str, Any]) -> float:
         return _ARM_ACTION_REQUEST_SPACING_SECONDS
     if method == "hold_arm":
         return max(_ARM_ACTION_REQUEST_SPACING_SECONDS, command["seconds"])
-    if method == "arm_motion":
-        return 0
     if method in {"turn", "turn_around_180"}:
         return math.radians(command["degrees"]) / _TURN_RADIANS_PER_SECOND
     if method == "sidestep":
@@ -1924,7 +2205,7 @@ def execute_robot_program(
     def find_arm_motion_commands(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         found = []
         for node in nodes:
-            if node.get("method") == "arm_motion":
+            if node.get("method") in _APPROVED_ARM_MOTION_METHODS:
                 found.append(node)
             elif node.get("type") == "repeat":
                 found.extend(find_arm_motion_commands(node["body"]))
@@ -1949,6 +2230,40 @@ def execute_robot_program(
             workspace = arm_motion_provider(workspace_id)
             if not isinstance(workspace, dict) or workspace.get("id") != workspace_id:
                 raise HTTPException(status_code=409, detail="The published arm motion is unavailable.")
+            if arm_command["method"] != "arm_motion" and (
+                workspace.get("motion_type") not in {"pose", "gesture"}
+                or not isinstance(workspace.get("return_transition_seconds"), (int, float))
+                or isinstance(workspace.get("return_transition_seconds"), bool)
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="This older arm motion must be retested and approved before pose or gesture playback.",
+                )
+            motion_type = workspace.get("motion_type") or (
+                "pose" if len(workspace.get("keyframes", [])) == 1 else "gesture"
+            )
+            expected_type = "pose" if arm_command["method"] in {"pose", "pose_while"} else "gesture"
+            if arm_command["method"] != "arm_motion" and motion_type != expected_type:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"This approved arm motion is a {motion_type}, not a {expected_type}.",
+                )
+            gesture_repeats = (
+                arm_command["method"] in _GESTURE_REPEAT_METHODS
+                or (
+                    arm_command["method"] == "gesture"
+                    and arm_command.get("cycles", 1) > 1
+                )
+            )
+            if gesture_repeats and (
+                not isinstance(workspace.get("lifecycle"), dict)
+                or not isinstance(workspace["lifecycle"].get("test_evidence"), dict)
+                or workspace["lifecycle"]["test_evidence"].get("gesture_cycle_tested") is not True
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="This gesture must be physically retested with its repeating cycle before timed or concurrent playback.",
+                )
             arm_workspaces[workspace_id] = workspace
     if safe_mode:
         if (
@@ -2207,6 +2522,8 @@ def execute_robot_program(
             *,
             arm_motion_prevalidated: bool = False,
             keep_low_state_active: bool = False,
+            arm_hold_release_event: threading.Event | None = None,
+            gesture_peer_finished_event: threading.Event | None = None,
         ) -> None:
             nonlocal executed_count
             method = command["method"]
@@ -2237,7 +2554,7 @@ def execute_robot_program(
                         for current, target in zip(current_target, next_target)
                     )
                 )
-                if method == "arm_motion":
+                if method in _APPROVED_ARM_MOTION_METHODS:
                     if not arm_motion_prevalidated:
                         _require_legacy_arm_released()
                         try:
@@ -2251,6 +2568,30 @@ def execute_robot_program(
                         arm_workspaces[command["workspace_id"]],
                         _arm_sdk_controller,
                         _stop_requested.is_set,
+                        speed_rad_s=command.get(
+                            "speed_rad_s",
+                            DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+                        ),
+                        hold_seconds=command.get("hold_seconds"),
+                        run_for_seconds=command.get("run_for_seconds"),
+                        finish_after_seconds=command.get("finish_after_seconds"),
+                        stop_when=(
+                            gesture_peer_finished_event
+                            if method == "gesture_while_stop"
+                            else None
+                        ),
+                        finish_cycle_when=(
+                            gesture_peer_finished_event
+                            if method == "gesture_while_finish"
+                            else None
+                        ),
+                        repeat_until_finished=method in {
+                            "gesture_for", "gesture_for_finish",
+                            "gesture_while_stop", "gesture_while_finish",
+                        },
+                        repeat_count=command.get("cycles") if method == "gesture" else None,
+                        hold_until=arm_hold_release_event if method == "pose_while" else None,
+                        return_to_default=method != "arm_motion",
                     )
                     results.append(result)
                 elif method == "stand":
@@ -2359,8 +2700,18 @@ def execute_robot_program(
 
         def execute_concurrent(actions: list[dict[str, Any]]) -> None:
             arm_motion_action = next(
-                (action for action in actions if action.get("method") == "arm_motion"),
+                (action for action in actions if action.get("method") in _APPROVED_ARM_MOTION_METHODS),
                 None,
+            )
+            pose_hold_release_event = (
+                threading.Event()
+                if any(action.get("method") == "pose_while" for action in actions)
+                else None
+            )
+            gesture_peer_finished_event = (
+                threading.Event()
+                if any(action.get("method") in {"gesture_while_stop", "gesture_while_finish"} for action in actions)
+                else None
             )
             has_locomotion = any(
                 action.get("method") in {
@@ -2393,11 +2744,32 @@ def execute_robot_program(
                         action,
                         arm_motion_prevalidated=arm_motion_action is not None,
                         keep_low_state_active=arm_motion_action is not None,
+                        arm_hold_release_event=(
+                            pose_hold_release_event
+                            if action.get("method") == "pose_while"
+                            else None
+                        ),
+                        gesture_peer_finished_event=(
+                            gesture_peer_finished_event
+                            if action.get("method") in {"gesture_while_stop", "gesture_while_finish"}
+                            else None
+                        ),
                     )
                 except Exception as error:
                     with branch_error_lock:
                         branch_errors.append(error)
                     _stop_requested.set()
+                finally:
+                    if (
+                        pose_hold_release_event is not None
+                        and action.get("method") != "pose_while"
+                    ):
+                        pose_hold_release_event.set()
+                    if (
+                        gesture_peer_finished_event is not None
+                        and action.get("method") not in {"gesture_while_stop", "gesture_while_finish"}
+                    ):
+                        gesture_peer_finished_event.set()
 
             workers = [
                 threading.Thread(target=execute_branch, args=(action,), daemon=True)
@@ -2563,18 +2935,28 @@ def clear_robot_stop_request() -> None:
     _stop_requested.clear()
 
 
-def stop_robot() -> dict[str, str]:
+def stop_robot() -> dict[str, Any]:
     _stop_requested.set()
     if _client is None:
         _log_event("stop_requested", status="not_connected")
-        return {"status": "not_connected"}
+        return {
+            "status": "not_connected",
+            "program_stop_requested": True,
+            "locomotion_stop_requested": False,
+            "physical_stop_verified": False,
+        }
     try:
         _sdk_result(_client.StopMove(), "StopMove")
     except Exception as error:
         _log_event("stop_failed", error=str(error))
         raise HTTPException(status_code=502, detail=f"Failed to stop the G1: {error}") from error
     _log_event("stop_requested", status="stopping")
-    return {"status": "stopping"}
+    return {
+        "status": "stopping",
+        "program_stop_requested": True,
+        "locomotion_stop_requested": True,
+        "physical_stop_verified": False,
+    }
 
 
 def _sdk_result_if_available(result: Any, operation: str, outputs: list[dict[str, Any]], command: str) -> None:

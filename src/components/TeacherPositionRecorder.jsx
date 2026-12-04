@@ -1454,7 +1454,7 @@ export default function TeacherPositionRecorder({
         Sequential commands and bounded loops are limited to 20 expanded commands and an estimated five minutes.
         Each calibration section runs independently with one API command and is saved as its own recording and JSON file. Select any section to run or rerun it; reruns receive unique names.
         Position captures target 30 Hz based on the completed sensor sweep. The temporary sweep tests 10, 20, 30, 40, 50, 60, 80, 100, 150, and 200 Hz with bounded forward/backward movement cycles.
-        Selected sections request walking-ready FSM 500 before movement when needed and wait for confirmation; a timeout prevents movement commands. They use only existing Legacy SDK locomotion commands; fast-walk commands are forward-only in the current SDK. Legacy Stop stops locomotion but does not independently verify immobility.
+        Selected sections request walking-ready FSM 500 before movement when needed and wait for confirmation; a timeout prevents movement commands. They use only existing Legacy SDK locomotion commands; fast-walk commands are forward-only in the current SDK. Legacy Stop requests locomotion stop and interrupts cooperative low-level arm sequences, but does not independently verify immobility or cancel an accepted high-level arm preset.
         Fresh odometry/localization and all 23 ROS joint values are required. Optional LowState data is relayed from the existing ROS reader at up to 10 Hz; missing LowState samples never interrupt pose/joint capture. A required sensor/boundary failure or STOP offers the measured partial section when at least two valid samples exist.
       </p>
       {message && <p role="status" className="mt-2 text-xs text-emerald-800">{message}</p>}

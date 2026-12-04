@@ -3702,6 +3702,16 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
 
         workspace["keyframes"][0]["target_rad"][0] = 0.5
         workspace["keyframes"][0]["transition_seconds"] = 0.3
+        workspace["return_transition_seconds"] = max(
+            server.CONTROL_PERIOD_SECONDS,
+            max(
+                abs(value - default)
+                for value, default in zip(
+                    workspace["keyframes"][0]["target_rad"],
+                    server.DEFAULT_ARM_POSE_RAD,
+                )
+            ) / server.DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+        )
         changed = server._store_arm_workspace(workspace, "teacher")
         self.assertEqual(changed["lifecycle"]["test_status"], "untested")
         self.assertFalse(changed["lifecycle"]["approved"])
@@ -3726,6 +3736,28 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as raised:
             server._validate_arm_workspace(workspace)
         self.assertIn("too short", raised.exception.detail)
+
+    def test_workspace_type_and_relaxed_return_require_matching_safe_targets(self):
+        workspace = self.workspace()
+        workspace["motion_type"] = "gesture"
+        with self.assertRaisesRegex(HTTPException, "at least two"):
+            server._validate_arm_workspace(workspace)
+
+        workspace = self.workspace()
+        workspace["motion_type"] = "pose"
+        workspace["keyframes"].append({
+            **workspace["keyframes"][0],
+            "id": "keyframe-2",
+        })
+        with self.assertRaisesRegex(HTTPException, "exactly one"):
+            server._validate_arm_workspace(workspace)
+
+        workspace = self.workspace()
+        workspace["keyframes"][0]["target_rad"][0] += 0.5
+        workspace["keyframes"][0]["transition_seconds"] = 1
+        workspace["return_transition_seconds"] = server.CONTROL_PERIOD_SECONDS
+        with self.assertRaisesRegex(HTTPException, "return transition is too short"):
+            server._validate_arm_workspace(workspace)
 
     def test_workspace_validation_accepts_more_than_32_keyframes(self):
         workspace = self.workspace()
@@ -3788,10 +3820,13 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
         server._store_arm_workspace(workspace, "teacher")
         keyframe = workspace["keyframes"][0]
         request = server.LegacyArmTargetTestRequest(
-            targets_rad=[keyframe["target_rad"]],
+            targets_rad=[keyframe["target_rad"], list(server.DEFAULT_ARM_POSE_RAD)],
             candidate_id=workspace["id"],
-            transition_seconds=[keyframe["transition_seconds"]],
-            hold_seconds_by_target=[keyframe["hold_seconds"]],
+            transition_seconds=[
+                keyframe["transition_seconds"],
+                server.CONTROL_PERIOD_SECONDS,
+            ],
+            hold_seconds_by_target=[keyframe["hold_seconds"], 0],
             workspace=workspace,
             confirm_robot_stationary=True,
             confirm_arm_area_clear=True,
@@ -3899,6 +3934,46 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
             "Observed the whole motion.",
         )
 
+    def test_gesture_test_requires_the_repeat_transition_before_return(self):
+        workspace = self.workspace()
+        workspace["motion_type"] = "gesture"
+        first_frame = workspace["keyframes"][0]
+        second_target = list(first_frame["target_rad"])
+        second_target[0] += 0.3
+        workspace["keyframes"].append({
+            "id": "keyframe-2",
+            "target_rad": second_target,
+            "transition_seconds": 0.1,
+            "hold_seconds": 0,
+        })
+        server._normalize_arm_workspace_type(workspace)
+        server._validate_arm_workspace(workspace)
+        request = server.LegacyArmTargetTestRequest(
+            targets_rad=[
+                first_frame["target_rad"],
+                second_target,
+                list(server.DEFAULT_ARM_POSE_RAD),
+            ],
+            transition_seconds=[
+                first_frame["transition_seconds"],
+                0.1,
+                workspace["return_transition_seconds"],
+            ],
+            hold_seconds_by_target=[first_frame["hold_seconds"], 0, 0],
+            candidate_id=workspace["id"],
+            workspace=workspace,
+            confirm_robot_stationary=True,
+            confirm_arm_area_clear=True,
+        )
+        with patch.object(server, "ensure_sdk_motion_available"):
+            with self.assertRaises(HTTPException) as raised:
+                server.run_legacy_arm_target_test(
+                    request,
+                    {"role": "teacher", "username": "teacher"},
+                )
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertIn("does not match the saved trajectory", raised.exception.detail)
+
     def test_unsigned_import_cannot_restore_approval_and_signed_export_can(self):
         workspace = self.workspace()
         server._store_arm_workspace(workspace, "teacher", allow_stage_restore=True)
@@ -3955,6 +4030,16 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
         updated["keyframes"][0]["target_rad"] = list(updated["keyframes"][0]["target_rad"])
         updated["keyframes"][0]["target_rad"][0] = 0.5
         updated["keyframes"][0]["transition_seconds"] = 0.3
+        updated["return_transition_seconds"] = max(
+            server.CONTROL_PERIOD_SECONDS,
+            max(
+                abs(value - default)
+                for value, default in zip(
+                    updated["keyframes"][0]["target_rad"],
+                    server.DEFAULT_ARM_POSE_RAD,
+                )
+            ) / server.DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+        )
         server._store_arm_workspace(updated, "teacher")
         with self.assertRaises(HTTPException) as raised:
             server.get_published_arm_workspace(workspace["id"])

@@ -325,6 +325,78 @@ function formatArgument(value, definition) {
 }
 
 function normalizeCommand(method, rawArgs) {
+  if ([
+    'pose', 'gesture', 'gesture_for', 'gesture_for_finish',
+    'gesture_while_stop', 'gesture_while_finish', 'pose_while',
+  ].includes(method)) {
+    const args = splitArguments(rawArgs);
+    const expected = {
+      pose: 3,
+      gesture_for: 3,
+      gesture_for_finish: 3,
+      gesture_while_stop: 2,
+      gesture_while_finish: 2,
+      pose_while: 1,
+    }[method];
+    if (
+      (method === 'gesture' && ![2, 3].includes(args.length))
+      || (method !== 'gesture' && args.length !== expected)
+    ) {
+      if (method === 'gesture') {
+        throw new Error('robot.gesture expects a motion ID and speed, optionally with a cycle count.');
+      }
+      throw new Error(`robot.${method} expects ${expected} argument${expected === 1 ? '' : 's'}.`);
+    }
+    const workspaceId = decodeArgument(args[0], textArgument('MOTION_ID', 'arm motion ID', ''));
+    if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(workspaceId)) {
+      throw new Error('Arm motion ID is invalid.');
+    }
+    const values = [workspaceId];
+    if (method === 'pose') {
+      const hold = Number(args[1]);
+      const speed = Number(args[2]);
+      if (!Number.isFinite(hold) || hold < 0 || hold > 3600) {
+        throw new Error('Pose hold duration must be from 0 to 3600 seconds.');
+      }
+      if (!Number.isFinite(speed) || speed < 0.000001 || speed > 30) {
+        throw new Error('Arm speed must be above 0 and no greater than 30 rad/s.');
+      }
+      values.push(Number(hold.toFixed(3)), Number(speed.toFixed(3)));
+    } else if (method === 'gesture') {
+      const cycles = args.length === 2 ? 1 : Number(args[1]);
+      const speed = Number(args.length === 2 ? args[1] : args[2]);
+      if (!Number.isInteger(cycles) || cycles < 1 || cycles > 20) {
+        throw new Error('Gesture cycle count must be an integer from 1 to 20.');
+      }
+      if (!Number.isFinite(speed) || speed < 0.000001 || speed > 30) {
+        throw new Error('Arm speed must be above 0 and no greater than 30 rad/s.');
+      }
+      values.push(cycles, Number(speed.toFixed(3)));
+    } else if (method === 'gesture_for' || method === 'gesture_for_finish') {
+      const duration = Number(args[1]);
+      const speed = Number(args[2]);
+      if (!Number.isFinite(duration) || duration < 0.01 || duration > 3600) {
+        throw new Error('Gesture run duration must be from 0.01 to 3600 seconds.');
+      }
+      if (!Number.isFinite(speed) || speed < 0.000001 || speed > 30) {
+        throw new Error('Arm speed must be above 0 and no greater than 30 rad/s.');
+      }
+      values.push(Number(duration.toFixed(3)), Number(speed.toFixed(3)));
+    } else if (method === 'gesture_while_stop' || method === 'gesture_while_finish') {
+      const speed = Number(args[1]);
+      if (!Number.isFinite(speed) || speed < 0.000001 || speed > 30) {
+        throw new Error('Arm speed must be above 0 and no greater than 30 rad/s.');
+      }
+      values.push(Number(speed.toFixed(3)));
+    }
+    return {
+      method,
+      values,
+      code: `robot.${method}(${values.map((value, index) => (
+        index === 0 ? JSON.stringify(value) : String(value)
+      )).join(', ')})`,
+    };
+  }
   if (method === 'shared_motion') {
     const args = splitArguments(rawArgs);
     if (args.length !== 1) throw new Error('robot.shared_motion expects one motion ID.');
@@ -379,6 +451,8 @@ function estimatedLegacyCommandDuration(node) {
   if (node.method === 'turn_around_180') return Math.PI / 0.6;
   if (node.method === 'hold_arm') return Math.max(2, second);
   if (node.method === 'arm_action') return 2;
+  if (node.method === 'pose') return second;
+  if (node.method === 'gesture_for' || node.method === 'gesture_for_finish') return first;
   return 0;
 }
 
@@ -394,7 +468,10 @@ function advanceArmActionFlow(nodes, initialStates = [{ explicitHold: null, auto
   for (const node of nodes) {
     if (node.type === 'concurrent') {
       const armAction = node.actions.find((action) => (
-        action.type === 'command' && ['arm_action', 'hold_arm', 'arm_motion'].includes(action.method)
+        action.type === 'command' && [
+          'arm_action', 'hold_arm', 'arm_motion', 'pose', 'gesture', 'gesture_for',
+          'gesture_for_finish', 'gesture_while_stop', 'gesture_while_finish', 'pose_while',
+        ].includes(action.method)
       ));
       const otherDuration = Math.max(
         0,
@@ -435,7 +512,10 @@ function advanceArmActionFlow(nodes, initialStates = [{ explicitHold: null, auto
     }
     const nextStates = [];
     for (const state of states) {
-      if (node.type !== 'command' || !['arm_action', 'hold_arm', 'arm_motion'].includes(node.method)) {
+      if (node.type !== 'command' || ![
+        'arm_action', 'hold_arm', 'arm_motion', 'pose', 'gesture', 'gesture_for',
+        'gesture_for_finish', 'gesture_while_stop', 'gesture_while_finish', 'pose_while',
+      ].includes(node.method)) {
         const duration = estimatedLegacyCommandDuration(node);
         nextStates.push({
           ...state,
@@ -478,6 +558,13 @@ function advanceArmActionFlow(nodes, initialStates = [{ explicitHold: null, auto
             remaining: state.autoHoldRemaining,
           },
         };
+      }
+      if ([
+        'arm_motion', 'pose', 'gesture', 'gesture_for', 'gesture_for_finish',
+        'gesture_while_stop', 'gesture_while_finish', 'pose_while',
+      ].includes(node.method)) {
+        nextStates.push(state);
+        continue;
       }
       if (node.method === 'hold_arm') {
         nextStates.push({ explicitHold: preset, autoHoldRemaining: 0, heldGesture: null });
@@ -537,7 +624,10 @@ const LEGACY_LOCOMOTION_METHODS = new Set([
   'slowwalk', 'slowwalktime', 'fastwalk', 'fastwalktime',
   'turn', 'turn_around_180',
 ]);
-const LEGACY_ARM_METHODS = new Set(['arm_action', 'hold_arm', 'arm_motion']);
+const LEGACY_ARM_METHODS = new Set([
+  'arm_action', 'hold_arm', 'arm_motion', 'pose', 'gesture', 'gesture_for',
+  'gesture_for_finish', 'gesture_while_stop', 'gesture_while_finish', 'pose_while',
+]);
 const LEGACY_POSTURE_METHODS = new Set(['stand', 'squat_to_stand', 'lie_to_stand', 'stand_to_squat']);
 
 function validateConcurrentActions(actions, lineNumber) {
@@ -689,6 +779,23 @@ export function parseG1Program(code = '') {
     throw new Error(`Invalid indentation on line ${lines[endIndex].lineNumber}.`);
   }
   const normalized = nodes;
+  const validatePoseWhile = (programNodes, inConcurrent = false) => {
+    programNodes.forEach((node) => {
+      if (node.method === 'pose_while' && !inConcurrent) {
+        throw new Error('robot.pose_while must be used inside with robot.concurrent().');
+      }
+      if (['gesture_while_stop', 'gesture_while_finish'].includes(node.method) && !inConcurrent) {
+        throw new Error(`robot.${node.method} must be used inside with robot.concurrent().`);
+      }
+      if (node.type === 'concurrent') validatePoseWhile(node.actions, true);
+      if (node.type === 'repeat') validatePoseWhile(node.body);
+      if (node.type === 'condition') {
+        validatePoseWhile(node.then);
+        validatePoseWhile(node.else);
+      }
+    });
+  };
+  validatePoseWhile(normalized);
   const commandCount = (programNodes) => programNodes.reduce((total, node) => {
     if (node.type === 'command') return total + 1;
     if (node.type === 'boolean_assignment') return total;

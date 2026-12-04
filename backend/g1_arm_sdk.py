@@ -33,9 +33,15 @@ ARM_JOINT_LIMITS = (
 )
 
 ARM_SAFE_ELBOW_RANGE = (0.25, 1.6)
+DEFAULT_ARM_POSE_RAD = (
+    0.35, 0.18, 0.0, 0.87, 0.0,
+    0.35, -0.18, 0.0, 0.87, 0.0,
+)
 
-CONTROL_PERIOD_SECONDS = 0.02
-MAX_JOINT_SPEED_RAD_PER_SECOND = 0.5
+# Match the G1-23 arm cadence and velocity limiter used by XR teleoperation.
+CONTROL_PERIOD_SECONDS = 1 / 250
+MAX_JOINT_SPEED_RAD_PER_SECOND = 30.0
+DEFAULT_JOINT_SPEED_RAD_PER_SECOND = 3.0
 ARM_KP = 60.0
 ARM_KD = 1.5
 RELEASE_DURATION_SECONDS = 1.0
@@ -118,6 +124,9 @@ class G1ArmSdkController:
                 raise G1ArmSdkError(f"G1 LowState motor {index} has a non-finite position.")
             positions.append(position)
         return tuple(positions)
+
+    def measured_arm_positions(self) -> tuple[float, ...]:
+        return self._measured_arm_positions()
 
     def _publish(self, positions: Sequence[float], enable_weight: float) -> None:
         message = self._message_factory()

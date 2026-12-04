@@ -7,6 +7,12 @@ import {
 } from './duetArmCatalog.js';
 import { getDuetCommand } from './duetCommands.js';
 import { getG1GaitEnvelope, getG1GaitJointTargets } from './g1Gait.js';
+import {
+  ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+  ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+  ARM_SDK_TARGET_RATE_HZ,
+  DEFAULT_ARM_POSE_RAD,
+} from './g1ArmTrajectory.js';
 import recordedMotions from '../../g1-recorded-motions.json' with { type: 'json' };
 
 const ARM_CATALOG = getDuetArmCatalog();
@@ -41,9 +47,7 @@ const RECORDED_START_POSE = recordedMotions.recordings.find(
 );
 const DEFAULT_ARM_POSE = Object.fromEntries(ARM_JOINTS.map((joint) => [
   joint,
-  RECORDED_START_POSE.frames[0].positions_rad[
-    RECORDED_START_POSE.joint_names.indexOf(joint)
-  ] * RADIANS_TO_DEGREES,
+  DEFAULT_ARM_POSE_RAD[ARM_JOINTS.indexOf(joint)] * RADIANS_TO_DEGREES,
 ]));
 
 function getArmTargetsFromPose(poseName) {
@@ -467,6 +471,8 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
   let gaitWeight = 0;
   let elapsedSeconds = 0;
   let pendingLegacyArmReturn = null;
+  let concurrentPoseHoldSeconds = null;
+  let concurrentGestureDurationSeconds = null;
   const poseTargets = {};
 
   const addFrame = (isInitial = false) => {
@@ -633,7 +639,18 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     }, label, summary, durationSeconds);
   };
 
-  const animatePublishedArmMotion = (motion) => {
+  const animatePublishedArmMotion = (
+    motion,
+    {
+      speedRadS = ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+      holdSecondsOverride = null,
+      runForSeconds = null,
+      finishAfterSeconds = null,
+      repeatCount = null,
+      poseWhileSeconds = null,
+      returnToDefault = false,
+    } = {},
+  ) => {
     const workspace = motion?.arm_workspace;
     if (!workspace || !Array.isArray(workspace.keyframes)) {
       throw new Error(`Shared motion "${motion?.name || 'unknown'}" has no published Legacy arm trajectory to preview.`);
@@ -641,11 +658,21 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     const transitions = Array.isArray(workspace.transitions)
       ? workspace.transitions
       : workspace.keyframes.map((frame) => ({ duration_seconds: frame.transition_seconds }));
-    const totalDuration = workspace.keyframes.reduce(
-      (total, frame, index) => total + transitions[index].duration_seconds + frame.hold_seconds,
+    const cycleDuration = workspace.keyframes.reduce(
+      (total, frame, index) => total
+        + transitions[index].duration_seconds * ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND / speedRadS
+        + frame.hold_seconds,
       0,
     );
-    const sampleScale = Math.min(1, 3000 / Math.max(1, totalDuration * 30));
+    const plannedDuration = runForSeconds
+      ?? finishAfterSeconds
+      ?? cycleDuration * (repeatCount ?? 1);
+    const sampleScale = Math.min(
+      1,
+      3000 / Math.max(1, (plannedDuration + cycleDuration) * 30),
+    );
+    let elapsed = 0;
+    let previousTarget = [...DEFAULT_ARM_POSE_RAD];
     const animateTransition = (target, seconds, label) => {
       const jointTargets = Object.fromEntries(ANIMATED_ARM_JOINTS.map((joint, index) => [
         joint,
@@ -655,7 +682,9 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       animateArmTargets(
         jointTargets,
         label,
-        'Previewing the same approved Legacy target sequence used by the physical motion.',
+        returnToDefault
+          ? 'Previewing the same approved Legacy target sequence used by the physical motion; return to relaxed default.'
+          : 'Previewing the same approved Legacy target sequence used by the physical motion.',
         seconds,
         frameCount,
       );
@@ -672,14 +701,87 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       );
     };
 
-    workspace.keyframes.forEach((frame, index) => {
-      animateTransition(
-        frame.target_rad,
-        transitions[index].duration_seconds,
-        `${motion.name} · pose ${index + 1}`,
+    let cycleCount = 0;
+    while (
+      (repeatCount === null || cycleCount < repeatCount)
+      && !(finishAfterSeconds !== null && elapsed >= finishAfterSeconds)
+      && !(runForSeconds !== null && elapsed >= runForSeconds)
+    ) {
+      let cycleCompleted = true;
+      for (const [index, frame] of workspace.keyframes.entries()) {
+        const target = frame.target_rad;
+        const delta = Math.max(...target.map((position, jointIndex) => (
+          Math.abs(position - previousTarget[jointIndex])
+        )));
+        const transitionSeconds = Math.max(
+          1 / ARM_SDK_TARGET_RATE_HZ,
+          delta / Math.min(speedRadS, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND),
+          transitions[index].duration_seconds
+            * ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND / speedRadS,
+        );
+        if (runForSeconds !== null && elapsed >= runForSeconds) {
+          cycleCompleted = false;
+          break;
+        }
+        if (runForSeconds !== null && elapsed + transitionSeconds > runForSeconds) {
+          const partial = (runForSeconds - elapsed) / transitionSeconds;
+          const partialTarget = previousTarget.map((position, jointIndex) => (
+            position + (target[jointIndex] - position) * partial
+          ));
+          animateTransition(partialTarget, runForSeconds - elapsed, `${motion.name} · partial gesture`);
+          previousTarget = partialTarget;
+          elapsed = runForSeconds;
+          cycleCompleted = false;
+          break;
+        }
+        animateTransition(target, transitionSeconds, `${motion.name} · pose ${index + 1}`);
+        previousTarget = [...target];
+        elapsed += transitionSeconds;
+        const frameHoldSeconds = poseWhileSeconds ?? holdSecondsOverride ?? frame.hold_seconds;
+        const remainingRunSeconds = runForSeconds === null
+          ? frameHoldSeconds
+          : Math.max(0, Math.min(frameHoldSeconds, runForSeconds - elapsed));
+        holdPose(remainingRunSeconds, `${motion.name} pose ${index + 1}`);
+        elapsed += remainingRunSeconds;
+        if (runForSeconds !== null && elapsed >= runForSeconds) {
+          cycleCompleted = false;
+          break;
+        }
+      }
+      cycleCount += 1;
+      const repeats = runForSeconds !== null
+        || finishAfterSeconds !== null
+        || (repeatCount !== null && cycleCount < repeatCount);
+      if (!repeats || !cycleCompleted) break;
+      if (cycleCount >= 1000) {
+        const remainingSeconds = Math.max(0, plannedDuration - elapsed);
+        if (remainingSeconds > 0) {
+          const compressedSeconds = finishAfterSeconds === null
+            ? remainingSeconds
+            : Math.ceil(remainingSeconds / Math.max(cycleDuration, 1 / ARM_SDK_TARGET_RATE_HZ))
+              * Math.max(cycleDuration, 1 / ARM_SDK_TARGET_RATE_HZ);
+          animateAction(
+            1,
+            () => {},
+            `${motion.name} · compressed repeat`,
+            'Repeated gesture cycles are time-compressed in this preview.',
+            compressedSeconds,
+          );
+          elapsed += compressedSeconds;
+        }
+        break;
+      }
+    }
+    if (returnToDefault) {
+      const returnDelta = Math.max(...previousTarget.map((position, index) => (
+        Math.abs(position - DEFAULT_ARM_POSE_RAD[index])
+      )));
+      const returnSeconds = Math.max(
+        1 / ARM_SDK_TARGET_RATE_HZ,
+        returnDelta / Math.min(speedRadS, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND),
       );
-      holdPose(frame.hold_seconds, `${motion.name} pose ${index + 1}`);
-    });
+      animateTransition(DEFAULT_ARM_POSE_RAD, returnSeconds, `${motion.name} · return to relaxed default`);
+    }
   };
 
   const executeCommand = (match) => {
@@ -1125,6 +1227,10 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       return sharedMotions.some((motion) => motion.id === node.values[0]) ? ['arm'] : [];
     }
     if ([
+      'pose', 'gesture', 'gesture_for', 'gesture_for_finish',
+      'gesture_while_stop', 'gesture_while_finish', 'pose_while',
+    ].includes(node.method)) return ['arm'];
+    if ([
       'walk', 'walktime', 'backward', 'backwardtime', 'sidestep',
       'slowwalk', 'slowwalktime', 'fastwalk', 'fastwalktime',
       'turn', 'turn_around_180',
@@ -1162,7 +1268,34 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       };
     };
 
-    const branches = node.actions.map(captureBranch);
+    const poseWhileIndex = node.actions.findIndex((action) => action.method === 'pose_while');
+    let branches;
+    const concurrentGestureIndex = node.actions.findIndex((action) => (
+      ['gesture_while_stop', 'gesture_while_finish'].includes(action.method)
+    ));
+    if (poseWhileIndex >= 0) {
+      const otherIndex = poseWhileIndex === 0 ? 1 : 0;
+      branches = [];
+      branches[otherIndex] = captureBranch(node.actions[otherIndex]);
+      concurrentPoseHoldSeconds = Math.max(
+        0,
+        branches[otherIndex].state.elapsedSeconds - startState.elapsedSeconds,
+      );
+      branches[poseWhileIndex] = captureBranch(node.actions[poseWhileIndex]);
+      concurrentPoseHoldSeconds = null;
+    } else if (concurrentGestureIndex >= 0) {
+      const otherIndex = concurrentGestureIndex === 0 ? 1 : 0;
+      branches = [];
+      branches[otherIndex] = captureBranch(node.actions[otherIndex]);
+      concurrentGestureDurationSeconds = Math.max(
+        0,
+        branches[otherIndex].state.elapsedSeconds - startState.elapsedSeconds,
+      );
+      branches[concurrentGestureIndex] = captureBranch(node.actions[concurrentGestureIndex]);
+      concurrentGestureDurationSeconds = null;
+    } else {
+      branches = node.actions.map(captureBranch);
+    }
     const finalTime = Math.max(...branches.map((branch) => branch.state.elapsedSeconds));
     branches.forEach((branch) => {
       if (branch.state.elapsedSeconds >= finalTime) return;
@@ -1194,9 +1327,10 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     const mergeEvents = (...eventLists) => [...new Map(
       eventLists.flat().map((event) => [eventKey(event), event]),
     ).values()];
-    const sampleTimes = [...new Set(
-      branches.flatMap((branch) => branch.frames.map((frame) => Number(frame.time.toFixed(3)))),
-    )].filter((time) => time > startState.elapsedSeconds).sort((left, right) => left - right);
+    const sampleTimes = [...new Set([
+      ...branches.flatMap((branch) => branch.frames.map((frame) => Number(frame.time.toFixed(3)))),
+      finalTime,
+    ])].filter((time) => time > startState.elapsedSeconds).sort((left, right) => left - right);
 
     const mergedFrames = sampleTimes.map((time) => {
       const branchFrames = branches.map((branch) => getFrameAt(branch, time));
@@ -1256,6 +1390,50 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     for (let index = 0; index < nodes.length; index += 1) {
       const node = nodes[index];
       if (node.type === 'command') {
+        if ([
+          'pose', 'gesture', 'gesture_for', 'gesture_for_finish',
+          'gesture_while_stop', 'gesture_while_finish', 'pose_while',
+        ].includes(node.method)) {
+          const workspaceId = node.values[0];
+          const motion = sharedMotions.find((candidate) => (
+            candidate.controller_version === 'legacy'
+            && candidate.arm_workspace?.id === workspaceId
+          ));
+          if (!motion) {
+            throw new Error(`Approved arm motion "${workspaceId}" is not available in the approved motion library.`);
+          }
+          const repeatsGesture = [
+            'gesture_for', 'gesture_for_finish', 'gesture_while_stop', 'gesture_while_finish',
+          ].includes(node.method) || (node.method === 'gesture' && node.values[1] > 1);
+          if (repeatsGesture && motion.arm_workspace.gesture_repeat_ready !== true) {
+            throw new Error('This gesture must be physically retested with its repeating cycle before timed or concurrent playback.');
+          }
+          const options = {
+            speedRadS: node.values.at(-1),
+            returnToDefault: true,
+            ...(node.method === 'gesture' ? { repeatCount: node.values[1] } : {}),
+            ...(node.method === 'pose' ? { holdSecondsOverride: node.values[1] } : {}),
+            ...(node.method === 'gesture_for' || node.method === 'gesture_while_stop'
+              ? {
+                runForSeconds: node.method === 'gesture_for'
+                  ? node.values[1]
+                  : concurrentGestureDurationSeconds ?? 0,
+              }
+              : {}),
+            ...(node.method === 'gesture_for_finish' || node.method === 'gesture_while_finish'
+              ? {
+                finishAfterSeconds: node.method === 'gesture_for_finish'
+                  ? node.values[1]
+                  : concurrentGestureDurationSeconds ?? 0,
+              }
+              : {}),
+            ...(node.method === 'pose_while'
+              ? { poseWhileSeconds: concurrentPoseHoldSeconds ?? 0 }
+              : {}),
+          };
+          animatePublishedArmMotion(motion, options);
+          continue;
+        }
         if (node.method === 'shared_motion') {
           const motionId = node.values[0];
           if (sharedMotionStack.includes(motionId)) {

@@ -46,6 +46,12 @@ import {
 } from './sim/duetArmMotions.js';
 import { simulateDuetG1Edu23Program } from './sim/duetG1Edu23Env.js';
 import { buildG1RecordedMotionFrames } from './sim/g1RecordedArmMotion.js';
+import {
+  ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+  ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+  DEFAULT_ARM_POSE_RAD,
+  maximumArmJointDelta,
+} from './sim/g1ArmTrajectory.js';
 import { analyzeDuetVideo, captureDuetLiveMotion } from './sim/duetVisionMotion.js';
 import { createRobotConnection } from './robot/RobotConnection';
 import { DuetRobotConnection } from './robot/DuetRobotConnection.js';
@@ -886,6 +892,7 @@ export default function App() {
   controllerVersionRef.current = controllerVersion;
   const codeByVersionRef = useRef({ legacy: '', duet: '' });
   const duetProgramActiveRef = useRef(false);
+  const legacyStopRequestedRef = useRef(false);
   const [isDuetProgramActive, setIsDuetProgramActive] = useState(false);
   const [configText, setConfigText] = useState(JSON.stringify(DEFAULT_ROBOT_CONFIG_EN, null, 2));
   
@@ -2486,7 +2493,7 @@ export default function App() {
         setQueueReviewStatus(`DUET stop ${result.status || 'requested'}. Waiting for the queue result.`);
       } else {
         await apiFetch('/api/classroom/stop-current', { method: 'POST' });
-        setQueueReviewStatus('G1 SDK stop requested. Waiting for the queue result.');
+        setQueueReviewStatus('G1 SDK stop requested for locomotion and cooperative low-level arm sequences. Accepted high-level arm presets or posture transitions may continue; use the independent emergency stop if movement persists.');
       }
       await refreshClassroomData();
     } catch (error) {
@@ -2498,7 +2505,7 @@ export default function App() {
     try {
       await apiFetch('/api/classroom/stop-current', { method: 'POST' });
       await refreshClassroomData();
-      alert('Locomotion stop requested and queue paused. An active arm preset may continue until its motion ends.');
+      alert('Stop requested and queue paused. Locomotion stop and cooperative low-level arm interruption were requested. Accepted high-level arm presets or posture transitions may continue; use the independent emergency stop if movement persists.');
     } catch (e) {
       alert('Pause failed: ' + e.message);
     }
@@ -4122,16 +4129,151 @@ export default function App() {
   const legacySharedMotionBlocks = useMemo(
     () => sharedMotions
       .filter((motion) => motion.controller_version === 'legacy')
-      .map((motion) => ({
-        type: `g1_shared_motion_${motion.id}`,
-        category: 'Shared motions',
-        message0: `Run shared motion: ${motion.name.replaceAll('%', ' percent ')}`,
-        previousStatement: null,
-        nextStatement: null,
-        colour: 35,
-        tooltip: motion.code,
-        codeTemplate: `robot.shared_motion(${JSON.stringify(motion.id)})\n`,
-      })),
+      .flatMap((motion) => {
+        const workspace = motion.arm_workspace;
+        if (!workspace?.id || workspace.pose_gesture_ready !== true) {
+          return [{
+            type: `g1_shared_motion_${motion.id}`,
+            category: 'Shared motions',
+            message0: `Run shared motion: ${motion.name.replaceAll('%', ' percent ')}`,
+            previousStatement: null,
+            nextStatement: null,
+            colour: 35,
+            tooltip: motion.code,
+            codeTemplate: `robot.shared_motion(${JSON.stringify(motion.id)})\n`,
+          }];
+        }
+        const suffix = workspace.id.replace(/[^A-Za-z0-9_]/g, '_');
+        const name = motion.name.replaceAll('%', ' percent ');
+        const motionType = workspace.motion_type || (workspace.keyframes.length === 1 ? 'pose' : 'gesture');
+        let previousTarget = DEFAULT_ARM_POSE_RAD;
+        const transitionMinimumSpeed = workspace.keyframes.reduce((minimum, frame) => {
+          const nextMinimum = Math.max(
+            minimum,
+            maximumArmJointDelta(previousTarget, frame.target_rad) / 3600,
+          );
+          previousTarget = frame.target_rad;
+          return nextMinimum;
+        }, 0);
+        const minimumSpeed = Math.max(
+          0.000001,
+          transitionMinimumSpeed,
+          maximumArmJointDelta(previousTarget, DEFAULT_ARM_POSE_RAD) / 3600,
+          ...(motionType === 'gesture'
+            ? [maximumArmJointDelta(
+              workspace.keyframes.at(-1).target_rad,
+              workspace.keyframes[0].target_rad,
+            ) / 3600]
+            : []),
+        );
+        const base = {
+          workspaceId: workspace.id,
+          previousStatement: null,
+          nextStatement: null,
+          colour: 280,
+          tooltip: `Approved Legacy ${motionType}: ${motion.name}`,
+        };
+        const numberField = (fieldName, value, min, max, step = 0.1) => ({
+          type: 'field_number',
+          name: fieldName,
+          value,
+          min,
+          max,
+          precision: step,
+        });
+        if (motionType === 'pose') {
+          return [
+            {
+              ...base,
+              type: `g1_pose_${suffix}`,
+              commandMethod: 'pose',
+              category: 'Poses',
+              message0: `Pose: ${name} · hold %1 s · speed %2 rad/s`,
+              args0: [
+                numberField('HOLD_SECONDS', 1, 0, 3600),
+                numberField('SPEED_RAD_S', ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND, minimumSpeed, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, 0.01),
+              ],
+              codeTemplate: `robot.pose(${JSON.stringify(workspace.id)}, {{HOLD_SECONDS}}, {{SPEED_RAD_S}})\n`,
+            },
+            {
+              ...base,
+              type: `g1_pose_while_${suffix}`,
+              commandMethod: 'pose_while',
+              category: 'Poses',
+              message0: `Hold pose: ${name} while other action runs`,
+              args0: [],
+              codeTemplate: `robot.pose_while(${JSON.stringify(workspace.id)})\n`,
+            },
+          ];
+        }
+        return [
+          {
+            ...base,
+            type: `g1_gesture_${suffix}`,
+            commandMethod: 'gesture',
+            category: 'Gestures',
+            message0: `Run gesture: ${name} · %1 cycle(s) · speed %2 rad/s`,
+            args0: [
+              numberField('CYCLES', 1, 1, workspace.gesture_repeat_ready === true ? 20 : 1, 1),
+              numberField('SPEED_RAD_S', ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND, minimumSpeed, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, 0.01),
+            ],
+            tooltip: `${base.tooltip}. One cycle plays the full gesture once; repeat cycles require a physically tested last-to-first path.`,
+            codeTemplate: `robot.gesture(${JSON.stringify(workspace.id)}, {{CYCLES}}, {{SPEED_RAD_S}})\n`,
+          },
+          ...(workspace.gesture_repeat_ready === true
+            ? [
+              {
+                ...base,
+                type: `g1_gesture_for_${suffix}`,
+                commandMethod: 'gesture_for',
+                category: 'Gestures',
+                message0: `Repeat gesture: ${name} for %1 s, then stop and return · speed %2 rad/s`,
+                args0: [
+                  numberField('DURATION_SECONDS', 5, 0.01, 3600),
+                  numberField('SPEED_RAD_S', ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND, minimumSpeed, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, 0.01),
+                ],
+                codeTemplate: `robot.gesture_for(${JSON.stringify(workspace.id)}, {{DURATION_SECONDS}}, {{SPEED_RAD_S}})\n`,
+              },
+              {
+                ...base,
+                type: `g1_gesture_for_finish_${suffix}`,
+                commandMethod: 'gesture_for_finish',
+                category: 'Gestures',
+                message0: `Repeat gesture: ${name} until %1 s, then finish the cycle · speed %2 rad/s`,
+                args0: [
+                  numberField('DURATION_SECONDS', 5, 0.01, 3600),
+                  numberField('SPEED_RAD_S', ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND, minimumSpeed, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, 0.01),
+                ],
+                codeTemplate: `robot.gesture_for_finish(${JSON.stringify(workspace.id)}, {{DURATION_SECONDS}}, {{SPEED_RAD_S}})\n`,
+              },
+              {
+                ...base,
+                type: `g1_gesture_while_stop_${suffix}`,
+                commandMethod: 'gesture_while_stop',
+                category: 'Gestures',
+                message0: `Repeat gesture: ${name} with other action · stop and return when it ends`,
+                args0: [
+                  numberField('SPEED_RAD_S', ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND, minimumSpeed, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, 0.01),
+                ],
+                tooltip: `${base.tooltip}. Use inside robot.concurrent(); stops at the other action's end and returns to relaxed default.`,
+                codeTemplate: `robot.gesture_while_stop(${JSON.stringify(workspace.id)}, {{SPEED_RAD_S}})\n`,
+              },
+              {
+                ...base,
+                type: `g1_gesture_while_finish_${suffix}`,
+                commandMethod: 'gesture_while_finish',
+                category: 'Gestures',
+                message0: `Repeat gesture: ${name} with other action · finish cycle when it ends`,
+                args0: [
+                  numberField('SPEED_RAD_S', ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND, minimumSpeed, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, 0.01),
+                ],
+                tooltip: `${base.tooltip}. Use inside robot.concurrent(); finishes the current gesture cycle when the other action ends, then returns to relaxed default.`,
+                codeTemplate: `robot.gesture_while_finish(${JSON.stringify(workspace.id)}, {{SPEED_RAD_S}})\n`,
+              },
+            ]
+            : []),
+        ];
+      }),
     [sharedMotions],
   );
 
@@ -4186,7 +4328,7 @@ export default function App() {
       if (!blocks) return '';
       const colour = category === 'Concurrent actions'
         ? 210
-        : category === 'Gestures' || category === 'Arm gestures' || category === 'Arm poses'
+        : category === 'Gestures' || category === 'Poses' || category === 'Arm gestures' || category === 'Arm poses'
         ? 280
         : category === 'Control' ? 190 : 160;
       return `<category name="${category}" colour="${colour}">${blocks}</category>`;
@@ -4279,6 +4421,8 @@ export default function App() {
       delete definition.category;
       delete definition.armPreset;
       delete definition.poseName;
+      delete definition.workspaceId;
+      delete definition.commandMethod;
       definition.extensions = definition.extensions || undefined;
       return definition;
     });
@@ -4807,6 +4951,7 @@ export default function App() {
     if (!confirmed) return;
 
     setIsTeacherControlBusy(true);
+    legacyStopRequestedRef.current = false;
     setIsRunning(true);
     setTeacherControlStatus(`Sending ${label}…`);
     try {
@@ -4826,9 +4971,13 @@ export default function App() {
       setRobotConnectionStatus(`Teacher control: ${label} ${result.status}. Physical movement is not verified.`);
     } catch (error) {
       setIsRunning(false);
-      setTeacherControlStatus(`Control failed: ${error.message}`);
-      setRobotConnectionStatus(`Teacher control failed: ${error.message}`);
+      const message = legacyStopRequestedRef.current
+        ? 'Legacy program ended after a stop request. Accepted high-level arm presets or FSM/mode transitions may continue; use the independent emergency stop if movement persists.'
+        : `Control failed: ${error.message}`;
+      setTeacherControlStatus(message);
+      setRobotConnectionStatus(message);
     } finally {
+      legacyStopRequestedRef.current = false;
       setIsTeacherControlBusy(false);
     }
   };
@@ -4897,8 +5046,12 @@ export default function App() {
           setTeacherControlStatus(`DUET stop ${result.status || 'was not confirmed'}. Keep supervising and verify the robot.`);
         }
       } else {
-        setIsRunning(false);
-        setTeacherControlStatus('Legacy SDK stop requested. It stops locomotion; an accepted arm preset may continue.');
+        if (result.status === 'stopping' && isRunning) {
+          legacyStopRequestedRef.current = true;
+        }
+        setTeacherControlStatus(result.status === 'stopping'
+          ? 'Legacy stop requested: locomotion stop sent and supported low-level arm sequences are being interrupted. Accepted arm presets or FSM/mode transitions may continue; use the independent emergency stop if movement persists.'
+          : `Legacy stop ${result.status || 'was not confirmed'}. Keep supervising the robot.`);
       }
     } catch (error) {
       setTeacherControlStatus(`Stop failed: ${error.message}`);
@@ -4983,9 +5136,11 @@ export default function App() {
               ? 'DUET confirmed zero velocity and requested carry/default arm return; physical immobility or pose attainment is not verified.'
             : 'DUET stop was not confirmed.');
         } else {
-          setIsRunning(false);
+          if (result.status === 'stopping' && isRunning) {
+            legacyStopRequestedRef.current = true;
+          }
           setRobotConnectionStatus(result.status === 'stopping' || result.status === 'stopped'
-            ? 'SDK stop requested.'
+            ?             'Legacy stop requested: locomotion stop sent and supported low-level arm sequences are being interrupted. Accepted arm presets or FSM/mode transitions may continue; use the independent emergency stop if movement persists.'
             : 'Robot is not connected');
         }
       } catch (error) {
@@ -5011,6 +5166,7 @@ export default function App() {
           setLastSuccessfulDuetCode('');
           setDuetMotionReviewConfirmed(false);
         }
+        legacyStopRequestedRef.current = false;
         setIsRunning(true);
         const result = await activeRobotConnection.run(submittedCode);
         let keepDuetRunLock = false;
@@ -5051,8 +5207,15 @@ export default function App() {
           setRobotConnectionStatus(`${controllerName} ${accepted} ${result.commandsExecuted} command(s). Physical movement is not verified.${conditionOutput}${safetyOutput}${output}`);
         }
       } catch (error) {
-        alert(`Robot run failed: ${error.message}`);
+        if (controllerVersion === 'legacy' && legacyStopRequestedRef.current) {
+          setRobotConnectionStatus(
+            'Legacy program ended after a stop request. Accepted high-level arm presets or FSM/mode transitions may continue; use the independent emergency stop if movement persists.',
+          );
+        } else {
+          alert(`Robot run failed: ${error.message}`);
+        }
       } finally {
+        legacyStopRequestedRef.current = false;
         if (!duetProgramActiveRef.current) setIsRunning(false);
       }
     }
@@ -5237,17 +5400,24 @@ export default function App() {
           } else if (node.type === 'boolean_assignment') {
             block = workspace.newBlock('variables_set');
           } else {
+            const publishedArmBlock = controllerVersion === 'legacy'
+              ? legacySharedMotionBlocks.find((definition) => (
+                definition.workspaceId === node.values[0]
+                && definition.commandMethod === node.method
+              ))
+              : null;
             block = controllerVersion === 'duet'
               ? workspace.newBlock(`duet_command_${node.method}`)
-              : workspace.newBlock(node.method === 'shared_motion'
-                ? `g1_shared_motion_${node.values[0]}`
-                : node.method === 'arm_action'
-                  ? getG1BlocklyCommandBlocks().find((definition) => definition.armPreset === node.values[0])?.type || 'g1_command_arm_action'
-                  : node.method === 'turn' && node.values[1] === 105
-                    ? getG1BlocklyCommandBlocks().find((definition) => (
-                      definition.fixedTurnDirection === node.values[0]
-                    ))?.type || `g1_command_${node.method}`
-                    : `g1_command_${node.method}`);
+              : workspace.newBlock(publishedArmBlock?.type
+                || (node.method === 'shared_motion'
+                  ? `g1_shared_motion_${node.values[0]}`
+                  : node.method === 'arm_action'
+                    ? getG1BlocklyCommandBlocks().find((definition) => definition.armPreset === node.values[0])?.type || 'g1_command_arm_action'
+                    : node.method === 'turn' && node.values[1] === 105
+                      ? getG1BlocklyCommandBlocks().find((definition) => (
+                        definition.fixedTurnDirection === node.values[0]
+                      ))?.type || `g1_command_${node.method}`
+                      : `g1_command_${node.method}`));
           }
           if (node.type === 'repeat') {
             const repeatCount = workspace.newBlock('math_number');
@@ -5298,6 +5468,18 @@ export default function App() {
                 block.setFieldValue(String(node.values[valueIndex]), argument.name);
               }
             });
+            if (node.method === 'pose') {
+              block.setFieldValue(String(node.values[1]), 'HOLD_SECONDS');
+              block.setFieldValue(String(node.values[2]), 'SPEED_RAD_S');
+            } else if (node.method === 'gesture') {
+              block.setFieldValue(String(node.values[1]), 'CYCLES');
+              block.setFieldValue(String(node.values[2]), 'SPEED_RAD_S');
+            } else if (node.method === 'gesture_for' || node.method === 'gesture_for_finish') {
+              block.setFieldValue(String(node.values[1]), 'DURATION_SECONDS');
+              block.setFieldValue(String(node.values[2]), 'SPEED_RAD_S');
+            } else if (['gesture_while_stop', 'gesture_while_finish'].includes(node.method)) {
+              block.setFieldValue(String(node.values[1]), 'SPEED_RAD_S');
+            }
           }
           block.initSvg();
           block.render();
@@ -5341,7 +5523,7 @@ export default function App() {
     } finally {
       Blockly.Events.enable();
     }
-  }, [controllerVersion]);
+  }, [controllerVersion, legacySharedMotionBlocks]);
   syncBlocksFromGeneratedCodeRef.current = syncBlocksFromGeneratedCode;
 
   useEffect(() => {
@@ -7838,7 +8020,13 @@ export default function App() {
                     onClick={handleRunCode}
                     disabled={(lidarScanJob?.status === 'scanning' && !isRunning) || (isPositionCaptureRecording && !isRunning)}
                     className="rounded-md bg-amber-500 px-2 py-2 text-[10px] font-bold text-slate-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
-                    title={lidarScanJob?.status === 'scanning' ? 'SDK motion is locked while the LiDAR room scan is capturing' : isRunning ? 'Stops locomotion; cannot cancel an active arm preset' : 'Run code on connected robot'}
+                    title={lidarScanJob?.status === 'scanning'
+                      ? 'SDK motion is locked while the LiDAR room scan is capturing'
+                      : isRunning
+                        ? controllerVersion === 'duet'
+                          ? 'Requests DUET zero velocity and arm-lease stop; physical immobility is not verified'
+                          : 'Requests locomotion stop and interrupts cooperative low-level arm sequences; accepted presets or FSM/mode transitions may continue'
+                        : 'Run code on connected robot'}
                   >
                     {isRunning ? 'Stop robot' : 'Robot run'}
                   </button>

@@ -35,6 +35,8 @@ try:
     from .g1_arm_sdk import (
         ARM_JOINT_NAMES,
         CONTROL_PERIOD_SECONDS,
+        DEFAULT_ARM_POSE_RAD,
+        DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
         G1ArmSdkError,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
         validate_arm_target,
@@ -109,6 +111,8 @@ except ImportError:
     from g1_arm_sdk import (
         ARM_JOINT_NAMES,
         CONTROL_PERIOD_SECONDS,
+        DEFAULT_ARM_POSE_RAD,
+        DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
         G1ArmSdkError,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
         validate_arm_target,
@@ -344,12 +348,12 @@ class CalibrationLoadTestRequest(BaseModel):
 
 class LegacyArmTargetTestRequest(BaseModel):
     target_rad: Optional[List[float]] = Field(default=None, min_length=10, max_length=10)
-    targets_rad: Optional[List[List[float]]] = Field(default=None, min_length=1, max_length=128)
+    targets_rad: Optional[List[List[float]]] = Field(default=None, min_length=1, max_length=130)
     candidate_id: Optional[str] = Field(default=None, max_length=128)
     catalog_id: Optional[str] = Field(default=None, max_length=128)
     hold_seconds: float = Field(default=1.5, ge=0, le=3600)
-    transition_seconds: Optional[List[float]] = Field(default=None, min_length=1, max_length=128)
-    hold_seconds_by_target: Optional[List[float]] = Field(default=None, min_length=1, max_length=128)
+    transition_seconds: Optional[List[float]] = Field(default=None, min_length=1, max_length=130)
+    hold_seconds_by_target: Optional[List[float]] = Field(default=None, min_length=1, max_length=130)
     workspace: Optional[dict] = None
     confirm_robot_stationary: bool
     confirm_arm_area_clear: bool
@@ -3008,8 +3012,25 @@ def list_shared_starter_motions(*, published_only: bool = False) -> list[dict]:
                 motion["arm_workspace"] = {
                     "id": workspace["id"],
                     "name": workspace["name"],
+                    "motion_type": workspace.get("motion_type") or (
+                        "pose" if len(workspace["keyframes"]) == 1 else "gesture"
+                    ),
+                    "pose_gesture_ready": (
+                        isinstance(workspace.get("motion_type"), str)
+                        and workspace.get("motion_type") in {"pose", "gesture"}
+                        and isinstance(workspace.get("return_transition_seconds"), (int, float))
+                        and not isinstance(workspace.get("return_transition_seconds"), bool)
+                    ),
+                    "gesture_repeat_ready": (
+                        workspace.get("motion_type") == "gesture"
+                        and (
+                            (workspace.get("lifecycle") or {}).get("test_evidence") or {}
+                        ).get("gesture_cycle_tested") is True
+                    ),
                     "catalog_source": workspace.get("catalog_source"),
                     "keyframes": workspace["keyframes"],
+                    "transitions": workspace.get("transitions"),
+                    "return_transition_seconds": workspace.get("return_transition_seconds"),
                     "ending": workspace["ending"],
                 }
         motions.append(motion)
@@ -4803,6 +4824,36 @@ def _normalize_arm_workspace_ending(workspace: dict) -> None:
     workspace["ending"] = {"behavior": "release_in_final"}
 
 
+def _normalize_arm_workspace_type(workspace: dict) -> None:
+    if not isinstance(workspace, dict):
+        return
+    motion_type = workspace.get("motion_type")
+    if motion_type is None:
+        keyframes = workspace.get("keyframes")
+        workspace["motion_type"] = "pose" if isinstance(keyframes, list) and len(keyframes) == 1 else "gesture"
+    keyframes = workspace.get("keyframes")
+    if isinstance(keyframes, list) and keyframes:
+        final_target = keyframes[-1].get("target_rad") if isinstance(keyframes[-1], dict) else None
+        if isinstance(final_target, (list, tuple)) and len(final_target) == len(DEFAULT_ARM_POSE_RAD):
+            minimum = max(
+                CONTROL_PERIOD_SECONDS,
+                max(
+                    abs(float(value) - default_value)
+                    for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
+                ) / MAX_JOINT_SPEED_RAD_PER_SECOND,
+            )
+            default_duration = max(
+                CONTROL_PERIOD_SECONDS,
+                max(
+                    abs(float(value) - default_value)
+                    for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
+                ) / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+            )
+            current = workspace.get("return_transition_seconds")
+            if current is None:
+                workspace["return_transition_seconds"] = max(minimum, default_duration)
+
+
 def _validate_arm_workspace(workspace: dict) -> None:
     if not isinstance(workspace, dict) or workspace.get("schema_version") not in (1, 2):
         raise HTTPException(status_code=400, detail="Arm workspace version is unsupported.")
@@ -4826,6 +4877,36 @@ def _validate_arm_workspace(workspace: dict) -> None:
     keyframes = workspace.get("keyframes")
     if not isinstance(keyframes, list) or not 1 <= len(keyframes) <= 128:
         raise HTTPException(status_code=400, detail="Arm workspace must contain between one and 128 keyframes.")
+    motion_type = workspace.get("motion_type")
+    if motion_type is None:
+        motion_type = "pose" if len(keyframes) == 1 else "gesture"
+    if not isinstance(motion_type, str) or motion_type not in {"pose", "gesture"}:
+        raise HTTPException(status_code=400, detail="Arm workspace type must be pose or gesture.")
+    if motion_type == "pose" and len(keyframes) != 1:
+        raise HTTPException(status_code=400, detail="A pose must contain exactly one target position.")
+    if motion_type == "gesture" and len(keyframes) < 2:
+        raise HTTPException(status_code=400, detail="A gesture must contain at least two target positions.")
+    return_duration = workspace.get("return_transition_seconds")
+    if return_duration is None:
+        final_target = keyframes[-1].get("target_rad")
+        try:
+            final_target = validate_arm_target(final_target)
+        except Exception as error:
+            raise HTTPException(status_code=400, detail=f"Arm return target: {error}") from error
+        return_duration = max(
+            CONTROL_PERIOD_SECONDS,
+            max(
+                abs(value - default_value)
+                for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
+            ) / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+        )
+    if (
+        isinstance(return_duration, bool)
+        or not isinstance(return_duration, (int, float))
+        or not math.isfinite(float(return_duration))
+        or not 0 <= float(return_duration) <= 3600
+    ):
+        raise HTTPException(status_code=400, detail="Arm return transition duration is invalid.")
     transitions = workspace.get("transitions") if schema_version == 2 else None
     if schema_version == 2 and (
         not isinstance(transitions, list) or len(transitions) != len(keyframes)
@@ -4886,6 +4967,18 @@ def _validate_arm_workspace(workspace: dict) -> None:
                 detail=f"Arm transition {index + 1} is too short; minimum is {minimum:.2f} seconds.",
             )
         previous_target = target
+    return_minimum = max(
+        CONTROL_PERIOD_SECONDS,
+        max(
+            abs(previous_target[joint_index] - default_value)
+            for joint_index, default_value in enumerate(DEFAULT_ARM_POSE_RAD)
+        ) / MAX_JOINT_SPEED_RAD_PER_SECOND,
+    )
+    if float(return_duration) + 1e-9 < return_minimum:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Arm return transition is too short; minimum is {return_minimum:.2f} seconds.",
+        )
     if workspace.get("preview_sample_hz") not in (5, 10, 15, 20, 30, 60):
         raise HTTPException(status_code=400, detail="Arm preview sample density is unsupported.")
     ending = workspace.get("ending")
@@ -4946,9 +5039,13 @@ def _arm_workspace_motion_signature(workspace: dict) -> tuple:
         for frame in keyframes
     )
     return (
+        workspace.get("motion_type") or (
+            "pose" if len(keyframes) == 1 else "gesture"
+        ),
         poses,
         tuple(transition_durations),
         workspace.get("ending"),
+        workspace.get("return_transition_seconds"),
         workspace.get("catalog_source"),
     )
 
@@ -4961,6 +5058,7 @@ def _store_arm_workspace(
     test_result: bool = False,
 ) -> dict:
     _normalize_arm_workspace_ending(workspace)
+    _normalize_arm_workspace_type(workspace)
     _validate_arm_workspace(workspace)
     conn = get_db_connection()
     try:
@@ -5454,6 +5552,31 @@ def run_legacy_arm_target_test(
                 else [frame["transition_seconds"] for frame in trajectory["keyframes"]]
             )
             expected_holds = [frame["hold_seconds"] for frame in trajectory["keyframes"]]
+            final_target = trajectory["keyframes"][-1]["target_rad"]
+            if trajectory.get("motion_type") == "gesture":
+                first_target = trajectory["keyframes"][0]["target_rad"]
+                wrap_duration = max(
+                    CONTROL_PERIOD_SECONDS,
+                    max(
+                        abs(float(value) - float(first_value))
+                        for value, first_value in zip(final_target, first_target)
+                    ) / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+                )
+                expected_targets.append(first_target)
+                expected_transitions.append(wrap_duration)
+                expected_holds.append(0)
+            return_transition = trajectory.get("return_transition_seconds")
+            if return_transition is None:
+                return_transition = max(
+                    CONTROL_PERIOD_SECONDS,
+                    max(
+                        abs(float(value) - default_value)
+                        for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
+                    ) / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+                )
+            expected_targets.append(list(DEFAULT_ARM_POSE_RAD))
+            expected_transitions.append(return_transition)
+            expected_holds.append(0)
             if (
                 trajectory["id"] != request.candidate_id
                 or request.catalog_id != expected_catalog_id
@@ -5546,6 +5669,7 @@ def run_legacy_arm_target_test(
                     "ending_behavior": result.get("ending_behavior"),
                     "threshold_rad": result.get("threshold_rad"),
                     "passed_threshold": result.get("passed_threshold") is True,
+                    "gesture_cycle_tested": trajectory.get("motion_type") == "gesture",
                     "sample_count": result.get("sample_count"),
                     "p95_error_rad_by_joint": result.get("p95_error_rad_by_joint"),
                     "target_results": result.get("target_results"),
@@ -5580,6 +5704,7 @@ def run_legacy_arm_target_test(
                     "candidate_id": result.get("candidate_id"),
                     "catalog_id": result.get("catalog_id"),
                     "passed_threshold": result.get("passed_threshold") is True,
+                    "gesture_cycle_tested": evidence["gesture_cycle_tested"],
                     "tested_at": result.get("tested_at"),
                     "sample_count": result.get("sample_count"),
                     "p95_error_rad_by_joint": result.get("p95_error_rad_by_joint"),

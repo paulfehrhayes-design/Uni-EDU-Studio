@@ -18,6 +18,69 @@ except ImportError:
 
 
 class G1RobotProgramTests(unittest.TestCase):
+    def test_stop_robot_requests_program_cancellation_and_locomotion_stop(self):
+        class FakeLocoClient:
+            def __init__(self):
+                self.stop_calls = 0
+
+            def StopMove(self):
+                self.stop_calls += 1
+                return 0
+
+        original_client = g1_robot._client
+        client = FakeLocoClient()
+        g1_robot._client = client
+        g1_robot._stop_requested.clear()
+        try:
+            result = g1_robot.stop_robot()
+            self.assertEqual(client.stop_calls, 1)
+            self.assertTrue(g1_robot._stop_requested.is_set())
+            self.assertEqual(result, {
+                "status": "stopping",
+                "program_stop_requested": True,
+                "locomotion_stop_requested": True,
+                "physical_stop_verified": False,
+            })
+        finally:
+            g1_robot._stop_requested.clear()
+            g1_robot._client = original_client
+
+    def test_stop_request_interrupts_low_level_arm_sequence_and_releases_control(self):
+        stop_requested = g1_robot.threading.Event()
+        target = list(g1_robot.DEFAULT_ARM_POSE_RAD)
+        target[0] += 0.4
+        workspace = {
+            "keyframes": [{
+                "target_rad": target,
+                "transition_seconds": 0.2,
+                "hold_seconds": 0,
+            }],
+            "ending": {"behavior": "release_in_final"},
+        }
+
+        class FakeController:
+            def __init__(self):
+                self.moves = []
+                self.released = False
+
+            def move_to(self, next_target, stop, duration_seconds):
+                self.moves.append(tuple(next_target))
+                stop_requested.set()
+                return duration_seconds
+
+            def release(self):
+                self.released = True
+
+        controller = FakeController()
+        result = g1_robot.execute_approved_arm_workspace(
+            workspace,
+            controller,
+            stop_requested.is_set,
+        )
+        self.assertEqual(controller.moves, [tuple(target)])
+        self.assertEqual(result["cycle_count"], 0)
+        self.assertTrue(controller.released)
+
     def test_legacy_mode_inputs_publish_handheld_bits_then_release_all_buttons(self):
         publisher_instances = []
 
@@ -106,6 +169,116 @@ class G1RobotProgramTests(unittest.TestCase):
                 {"method": "walk", "steps": 1},
             ],
         )
+
+    def test_pose_and_gesture_commands_validate_types_speed_and_timed_context(self):
+        self.assertEqual(
+            parse_robot_program('robot.pose("pose-id", 2.5, 3)')[0],
+            {
+                "method": "pose",
+                "workspace_id": "pose-id",
+                "hold_seconds": 2.5,
+                "speed_rad_s": 3.0,
+            },
+        )
+        self.assertEqual(
+            parse_robot_program('robot.gesture_for("gesture-id", 4, 30)')[0],
+            {
+                "method": "gesture_for",
+                "workspace_id": "gesture-id",
+                "run_for_seconds": 4.0,
+                "speed_rad_s": 30.0,
+            },
+        )
+        self.assertEqual(
+            parse_robot_program('robot.gesture_for_finish("gesture-id", 4, 3)')[0],
+            {
+                "method": "gesture_for_finish",
+                "workspace_id": "gesture-id",
+                "finish_after_seconds": 4.0,
+                "speed_rad_s": 3.0,
+            },
+        )
+        self.assertEqual(
+            parse_robot_program('robot.gesture("gesture-id", 3)')[0],
+            {
+                "method": "gesture",
+                "workspace_id": "gesture-id",
+                "cycles": 1,
+                "speed_rad_s": 3.0,
+            },
+        )
+        self.assertEqual(
+            parse_robot_program('robot.gesture("gesture-id", 4, 3)')[0]["cycles"],
+            4,
+        )
+        for cycles in (0, 1.5, 21):
+            with self.subTest(cycles=cycles), self.assertRaisesRegex(
+                CommandValidationError, "cycle count"
+            ):
+                parse_robot_program(f'robot.gesture("gesture-id", {cycles}, 3)')
+        for method in ("gesture_while_stop", "gesture_while_finish"):
+            with self.assertRaisesRegex(CommandValidationError, "inside with robot.concurrent"):
+                parse_robot_program(f'robot.{method}("gesture-id", 3)')
+            self.assertEqual(
+                parse_robot_program(
+                    "with robot.concurrent():\n"
+                    f'    robot.{method}("gesture-id", 3)\n'
+                    "    robot.walktime(1)"
+                )[0]["actions"][0]["method"],
+                method,
+            )
+        with self.assertRaisesRegex(CommandValidationError, "between"):
+            parse_robot_program('robot.gesture("gesture-id", 30.01)')
+        with self.assertRaisesRegex(CommandValidationError, "between"):
+            parse_robot_program('robot.gesture("gesture-id", 0)')
+        with self.assertRaisesRegex(CommandValidationError, "inside with robot.concurrent"):
+            parse_robot_program('robot.pose_while("pose-id")')
+        self.assertEqual(
+            parse_robot_program(
+                'with robot.concurrent():\n'
+                '    robot.pose_while("pose-id")\n'
+                '    robot.walktime(1)'
+            )[0]["actions"][0]["method"],
+            "pose_while",
+        )
+        with patch.object(g1_robot, "_client", object()):
+            with self.assertRaisesRegex(HTTPException, "must be retested"):
+                g1_robot.execute_robot_program(
+                    'robot.pose("legacy-workspace", 1, 3)',
+                    arm_motion_provider=lambda workspace_id: {
+                        "id": workspace_id,
+                        "keyframes": [{"target_rad": list(g1_robot.DEFAULT_ARM_POSE_RAD), "hold_seconds": 1}],
+                        "transitions": [{"duration_seconds": 1}],
+                    },
+                )
+            with self.assertRaisesRegex(HTTPException, "repeating cycle"):
+                g1_robot.execute_robot_program(
+                    'robot.gesture_for("old-gesture", 2, 3)',
+                    arm_motion_provider=lambda workspace_id: {
+                        "id": workspace_id,
+                        "motion_type": "gesture",
+                        "keyframes": [
+                            {"target_rad": list(g1_robot.DEFAULT_ARM_POSE_RAD), "hold_seconds": 0},
+                            {"target_rad": list(g1_robot.DEFAULT_ARM_POSE_RAD), "hold_seconds": 0},
+                        ],
+                        "return_transition_seconds": 1,
+                        "lifecycle": {"test_evidence": {"gesture_cycle_tested": False}},
+                    },
+                )
+            with self.assertRaisesRegex(HTTPException, "repeating cycle"):
+                g1_robot.execute_robot_program(
+                    'robot.gesture("old-gesture", 2, 3)',
+                    arm_motion_provider=lambda workspace_id: {
+                        "id": workspace_id,
+                        "motion_type": "gesture",
+                        "keyframes": [
+                            {"target_rad": list(g1_robot.DEFAULT_ARM_POSE_RAD), "hold_seconds": 0},
+                            {"target_rad": list(g1_robot.DEFAULT_ARM_POSE_RAD), "hold_seconds": 0},
+                        ],
+                        "return_transition_seconds": 1,
+                        "lifecycle": {"test_evidence": {"gesture_cycle_tested": False}},
+                    },
+                )
 
     def test_explicit_concurrent_block_accepts_distinct_arm_and_locomotion_lanes(self):
         parsed = parse_robot_program(
@@ -228,6 +401,87 @@ class G1RobotProgramTests(unittest.TestCase):
         finally:
             g1_robot._arm_sdk_controller = original_controller
 
+    def test_concurrent_gesture_policies_stop_or_finish_cycle_when_peer_ends(self):
+        target_one = list(g1_robot.DEFAULT_ARM_POSE_RAD)
+        target_one[0] += 0.3
+        target_two = list(g1_robot.DEFAULT_ARM_POSE_RAD)
+        target_two[0] += 0.6
+        workspace = {
+            "id": "gesture-workspace",
+            "motion_type": "gesture",
+            "keyframes": [
+                {"target_rad": target_one, "transition_seconds": 0.1, "hold_seconds": 0.03},
+                {"target_rad": target_two, "transition_seconds": 0.1, "hold_seconds": 0.03},
+            ],
+            "transitions": [
+                {"duration_seconds": 0.1},
+                {"duration_seconds": 0.1},
+            ],
+            "return_transition_seconds": 0.2,
+            "ending": {"behavior": "release_in_final"},
+            "lifecycle": {"test_evidence": {"gesture_cycle_tested": True}},
+        }
+
+        class FakeController:
+            def __init__(self):
+                self.position = tuple(g1_robot.DEFAULT_ARM_POSE_RAD)
+                self.moves = []
+
+            def measured_arm_positions(self):
+                return self.position
+
+            def move_to(self, target, stop_requested, duration_seconds):
+                self.position = tuple(target)
+                self.moves.append(self.position)
+                return duration_seconds
+
+            def hold(self, target, duration, stop_requested):
+                g1_robot.time.sleep(0.05)
+
+            def release(self):
+                pass
+
+        original_controller = g1_robot._arm_sdk_controller
+        try:
+            for method, expected_targets in (
+                (
+                    "gesture_while_stop",
+                    [tuple(target_one), tuple(g1_robot.DEFAULT_ARM_POSE_RAD)],
+                ),
+                (
+                    "gesture_while_finish",
+                    [
+                        tuple(target_one),
+                        tuple(target_two),
+                        tuple(g1_robot.DEFAULT_ARM_POSE_RAD),
+                    ],
+                ),
+            ):
+                controller = FakeController()
+                g1_robot._arm_sdk_controller = controller
+                with patch.object(g1_robot, "_client", object()), \
+                    patch.object(g1_robot, "_require_legacy_arm_released"), \
+                    patch.object(g1_robot, "robot_low_state", return_value={"status": "available"}), \
+                    patch.object(g1_robot, "_validate_arm_test_stationary_state"), \
+                    patch.object(g1_robot, "_require_locomotion_ready"), \
+                    patch.object(
+                        g1_robot,
+                        "_move",
+                        side_effect=lambda *args, **kwargs: (
+                            g1_robot.time.sleep(0.01) or None,
+                            (0.0, 0.0, 0.0),
+                        ),
+                    ):
+                    g1_robot.execute_robot_program(
+                        "with robot.concurrent():\n"
+                        f'    robot.{method}("gesture-workspace", 3)\n'
+                        "    robot.walktime(0.1)",
+                        arm_motion_provider=lambda workspace_id: workspace,
+                    )
+                self.assertEqual(controller.moves, expected_targets)
+        finally:
+            g1_robot._arm_sdk_controller = original_controller
+
     def test_approved_arm_workspace_obeys_timing_and_releases_control_on_success_or_stop(self):
         class FakeController:
             def __init__(self, fail_on_move=False):
@@ -270,6 +524,243 @@ class G1RobotProgramTests(unittest.TestCase):
         with self.assertRaisesRegex(HTTPException, "stopped"):
             g1_robot.execute_approved_arm_workspace(workspace, stopped_controller)
         self.assertTrue(stopped_controller.released)
+
+    def test_pose_workspace_holds_then_returns_to_default_at_requested_speed(self):
+        class FakeController:
+            def __init__(self):
+                self.position = tuple(g1_robot.DEFAULT_ARM_POSE_RAD)
+                self.moves = []
+                self.holds = []
+                self.released = False
+
+            def measured_arm_positions(self):
+                return self.position
+
+            def move_to(self, target, stop_requested, duration_seconds):
+                target = tuple(target)
+                self.moves.append((target, duration_seconds))
+                self.position = target
+                return duration_seconds
+
+            def hold(self, target, duration, stop_requested):
+                self.holds.append((tuple(target), duration))
+
+            def release(self):
+                self.released = True
+
+        target = list(g1_robot.DEFAULT_ARM_POSE_RAD)
+        target[0] += 0.6
+        workspace = {
+            "keyframes": [{
+                "target_rad": target,
+                "transition_seconds": 0.6 / 3,
+                "hold_seconds": 1,
+            }],
+            "ending": {"behavior": "release_in_final"},
+        }
+        controller = FakeController()
+        result = g1_robot.execute_approved_arm_workspace(
+            workspace,
+            controller,
+            speed_rad_s=3,
+            hold_seconds=0.25,
+            return_to_default=True,
+        )
+        self.assertEqual([move[0] for move in controller.moves], [
+            tuple(target),
+            tuple(g1_robot.DEFAULT_ARM_POSE_RAD),
+        ])
+        for _, duration in controller.moves:
+            self.assertAlmostEqual(duration, 0.2)
+        self.assertEqual(controller.holds, [(tuple(target), 0.25)])
+        self.assertEqual(result["ending_behavior"], "return_to_default")
+        self.assertTrue(controller.released)
+
+    def test_gesture_cycle_count_runs_exact_cycles_then_returns_to_default(self):
+        first_target = list(g1_robot.DEFAULT_ARM_POSE_RAD)
+        first_target[0] += 0.3
+        second_target = list(g1_robot.DEFAULT_ARM_POSE_RAD)
+        second_target[0] += 0.6
+        workspace = {
+            "keyframes": [
+                {"target_rad": first_target, "transition_seconds": 0.1, "hold_seconds": 0},
+                {"target_rad": second_target, "transition_seconds": 0.1, "hold_seconds": 0},
+            ],
+            "transitions": [
+                {"duration_seconds": 0.1},
+                {"duration_seconds": 0.1},
+            ],
+            "return_transition_seconds": 0.2,
+            "ending": {"behavior": "release_in_final"},
+        }
+
+        class FakeController:
+            def __init__(self):
+                self.position = tuple(g1_robot.DEFAULT_ARM_POSE_RAD)
+                self.moves = []
+                self.released = False
+
+            def measured_arm_positions(self):
+                return self.position
+
+            def move_to(self, target, stop_requested, duration_seconds):
+                self.position = tuple(target)
+                self.moves.append(self.position)
+                return duration_seconds
+
+            def hold(self, target, duration, stop_requested):
+                pass
+
+            def release(self):
+                self.released = True
+
+        controller = FakeController()
+        result = g1_robot.execute_approved_arm_workspace(
+            workspace,
+            controller,
+            speed_rad_s=3,
+            repeat_count=2,
+            return_to_default=True,
+        )
+        self.assertEqual(
+            controller.moves,
+            [
+                tuple(first_target),
+                tuple(second_target),
+                tuple(first_target),
+                tuple(second_target),
+                tuple(g1_robot.DEFAULT_ARM_POSE_RAD),
+            ],
+        )
+        self.assertEqual(result["cycle_count"], 2)
+        self.assertTrue(controller.released)
+
+    def test_timed_gesture_returns_to_default_when_its_local_deadline_expires(self):
+        class FakeController:
+            def __init__(self):
+                self.position = tuple(g1_robot.DEFAULT_ARM_POSE_RAD)
+                self.moves = []
+                self.released = False
+
+            def measured_arm_positions(self):
+                return self.position
+
+            def move_to(self, target, stop_requested, duration_seconds):
+                target = tuple(target)
+                self.moves.append(target)
+                self.position = target
+                if target != tuple(g1_robot.DEFAULT_ARM_POSE_RAD) and stop_requested():
+                    raise g1_robot.G1ArmSdkError("Timed gesture ended.")
+                return duration_seconds
+
+            def hold(self, target, duration, stop_requested):
+                pass
+
+            def release(self):
+                self.released = True
+
+        target = list(g1_robot.DEFAULT_ARM_POSE_RAD)
+        target[0] += 0.6
+        workspace = {
+            "keyframes": [{
+                "target_rad": target,
+                "transition_seconds": 0.2,
+                "hold_seconds": 0,
+            }],
+            "return_transition_seconds": 0.2,
+            "ending": {"behavior": "release_in_final"},
+        }
+        controller = FakeController()
+        with patch.object(g1_robot.time, "monotonic", side_effect=[0, 0.1, 0.6, 0.7]):
+            result = g1_robot.execute_approved_arm_workspace(
+                workspace,
+                controller,
+                speed_rad_s=3,
+                run_for_seconds=0.5,
+                return_to_default=True,
+            )
+        self.assertEqual(controller.moves, [
+            tuple(target),
+            tuple(g1_robot.DEFAULT_ARM_POSE_RAD),
+        ])
+        self.assertTrue(result["timed_completion"])
+        self.assertTrue(controller.released)
+
+    def test_gesture_repeat_modes_finish_a_cycle_or_stop_then_return_to_default(self):
+        target_one = list(g1_robot.DEFAULT_ARM_POSE_RAD)
+        target_one[0] += 0.3
+        target_two = list(g1_robot.DEFAULT_ARM_POSE_RAD)
+        target_two[0] += 0.6
+        workspace = {
+            "keyframes": [
+                {"target_rad": target_one, "transition_seconds": 0.1, "hold_seconds": 0},
+                {"target_rad": target_two, "transition_seconds": 0.1, "hold_seconds": 0},
+            ],
+            "transitions": [
+                {"duration_seconds": 0.1},
+                {"duration_seconds": 0.1},
+            ],
+            "return_transition_seconds": 0.2,
+            "ending": {"behavior": "release_in_final"},
+        }
+
+        class FakeController:
+            def __init__(self, on_move=None):
+                self.position = tuple(g1_robot.DEFAULT_ARM_POSE_RAD)
+                self.moves = []
+                self.on_move = on_move
+                self.released = False
+
+            def measured_arm_positions(self):
+                return self.position
+
+            def move_to(self, target, stop_requested, duration_seconds):
+                self.position = tuple(target)
+                self.moves.append(self.position)
+                if self.on_move:
+                    self.on_move(self.position)
+                return duration_seconds
+
+            def hold(self, target, duration, stop_requested):
+                pass
+
+            def release(self):
+                self.released = True
+
+        controller = FakeController()
+        with patch.object(g1_robot.time, "monotonic", side_effect=[0, 0.2, 0.3]):
+            result = g1_robot.execute_approved_arm_workspace(
+                workspace,
+                controller,
+                speed_rad_s=3,
+                finish_after_seconds=0.1,
+                repeat_until_finished=True,
+                return_to_default=True,
+            )
+        self.assertEqual(controller.moves, [
+            tuple(target_one),
+            tuple(target_two),
+            tuple(g1_robot.DEFAULT_ARM_POSE_RAD),
+        ])
+        self.assertTrue(result["timed_completion"])
+
+        stop_event = g1_robot.threading.Event()
+        stopped_controller = FakeController(
+            on_move=lambda target: stop_event.set() if target == tuple(target_one) else None,
+        )
+        result = g1_robot.execute_approved_arm_workspace(
+            workspace,
+            stopped_controller,
+            speed_rad_s=3,
+            stop_when=stop_event,
+            repeat_until_finished=True,
+            return_to_default=True,
+        )
+        self.assertEqual(stopped_controller.moves, [
+            tuple(target_one),
+            tuple(g1_robot.DEFAULT_ARM_POSE_RAD),
+        ])
+        self.assertTrue(result["timed_completion"])
 
     def test_approved_schema_two_workspace_executes_standalone_transition_durations(self):
         class FakeController:
@@ -314,7 +805,7 @@ class G1RobotProgramTests(unittest.TestCase):
         controller = FakeController()
         result = g1_robot.execute_approved_arm_workspace(workspace, controller)
         self.assertEqual(controller.moves, [g1_robot.CONTROL_PERIOD_SECONDS, 0.75])
-        self.assertEqual(result["movement_duration_seconds"], 0.77)
+        self.assertEqual(result["movement_duration_seconds"], 0.754)
 
     def test_navigation_sdk_velocity_uses_a_short_bounded_lease_and_stopmove(self):
         class FakeLoco:

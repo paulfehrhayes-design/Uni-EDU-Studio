@@ -9,7 +9,7 @@ This legacy configuration file describes:
 
 This configuration was originally intended for K-12 programming and beginners. It does not certify that its actions are safe for a particular robot.
 
-> The current web IDE and Blocks toolbox use the shared executable command catalog, not this legacy JSON. Physical runs expose bounded locomotion commands, the 16 fixed built-in arm presets, read-only arm-action diagnostics, and selected audio controls through the app's SDK adapter. Arbitrary recorded-action names, raw FSM controls, and binary audio streaming are not exposed. The G1 SDK does not provide an arm-action cancel API; the app's Stop control stops locomotion only.
+> The current web IDE and Blocks toolbox use the shared executable command catalog, not this legacy JSON. Physical runs expose bounded locomotion commands, the 16 fixed built-in arm presets, read-only arm-action diagnostics, and selected audio controls through the app's SDK adapter. Arbitrary recorded-action names, raw FSM controls, and binary audio streaming are not exposed. The app's Stop control requests a locomotion stop and interrupts cooperative low-level arm sequences; the G1 SDK does not provide a verified cancel API for an accepted high-level arm preset.
 
 ---
 

@@ -7,6 +7,8 @@ import {
   ARM_MAX_KEYFRAMES,
   ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
   ARM_PREVIEW_SAMPLE_RATES_HZ,
+  ARM_SDK_TARGET_RATE_HZ,
+  ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
   DEFAULT_ARM_POSE_RAD,
   G1_ARM_JOINT_NAMES,
   armTransitionDurationForSpeed,
@@ -14,6 +16,7 @@ import {
   buildArmMotionFrames,
   createArmMotionWorkspace,
   createRobotTrajectoryTargets,
+  defaultArmTransitionSeconds,
   getArmMotionFrameAtTime,
   getArmMotionTimeline,
   maximumArmJointDelta,
@@ -43,8 +46,19 @@ function resetLifecycle() {
 function updateWorkspace(setWorkspace, updater) {
   setWorkspace((current) => {
     const updated = updater(current);
-    const sameTrajectory = JSON.stringify([current.keyframes, current.transitions, current.ending])
-      === JSON.stringify([updated.keyframes, updated.transitions, updated.ending]);
+    const sameTrajectory = JSON.stringify([
+      current.motion_type,
+      current.keyframes,
+      current.transitions,
+      current.return_transition_seconds,
+      current.ending,
+    ]) === JSON.stringify([
+      updated.motion_type,
+      updated.keyframes,
+      updated.transitions,
+      updated.return_transition_seconds,
+      updated.ending,
+    ]);
     return {
       ...updated,
       lifecycle: sameTrajectory ? current.lifecycle : resetLifecycle(),
@@ -53,7 +67,7 @@ function updateWorkspace(setWorkspace, updater) {
   });
 }
 
-function ensureSafeTiming(keyframes, transitions, ending) {
+function ensureSafeTiming(keyframes, transitions, ending, returnTransitionSeconds) {
   let previous = DEFAULT_ARM_POSE_RAD;
   const durationByFrameId = new Map(
     transitions.map((transition) => [transition.to_keyframe_id, transition]),
@@ -80,9 +94,14 @@ function ensureSafeTiming(keyframes, transitions, ending) {
     delete cleanFrame.transition;
     return cleanFrame;
   });
+  const lastTarget = safeFrames.at(-1)?.target_rad || DEFAULT_ARM_POSE_RAD;
   return {
     keyframes: safeFrames,
     transitions: adjusted.map(({ transition }) => transition),
+    return_transition_seconds: Math.max(
+      Number.isFinite(returnTransitionSeconds) ? returnTransitionSeconds : 0,
+      minimumArmTransitionSeconds(lastTarget, DEFAULT_ARM_POSE_RAD),
+    ),
     ending,
   };
 }
@@ -128,6 +147,13 @@ export default function ArmMotionPlanner({
   const selectedIndex = workspace.keyframes.findIndex((frame) => frame.id === selectedId);
   const safeSelectedIndex = Math.max(0, selectedIndex);
   const selectedFrame = workspace.keyframes[safeSelectedIndex];
+  const returnFromTarget = workspace.keyframes.at(-1).target_rad;
+  const returnJointDelta = maximumArmJointDelta(returnFromTarget, DEFAULT_ARM_POSE_RAD);
+  const returnTransitionSpeed = armTransitionSpeedForDuration(
+    returnFromTarget,
+    DEFAULT_ARM_POSE_RAD,
+    workspace.return_transition_seconds,
+  );
   const previewFrames = useMemo(() => buildArmMotionFrames(workspace), [workspace]);
   const robotTrajectory = useMemo(() => createRobotTrajectoryTargets(workspace), [workspace]);
   const timeline = useMemo(() => getArmMotionTimeline(workspace), [workspace]);
@@ -256,7 +282,12 @@ export default function ArmMotionPlanner({
       const frames = current.keyframes.map((frame, index) => (
         index === safeSelectedIndex ? { ...frame, target_rad: target } : frame
       ));
-      const safe = ensureSafeTiming(frames, current.transitions, current.ending);
+      const safe = ensureSafeTiming(
+        frames,
+        current.transitions,
+        current.ending,
+        current.return_transition_seconds,
+      );
       return { ...current, ...safe };
     });
   };
@@ -271,7 +302,15 @@ export default function ArmMotionPlanner({
       const frames = current.keyframes.map((frame) => (
         frame.id === selectedFrame.id ? { ...frame, target_rad: target } : frame
       ));
-      return { ...current, ...ensureSafeTiming(frames, current.transitions, current.ending) };
+      return {
+        ...current,
+        ...ensureSafeTiming(
+          frames,
+          current.transitions,
+          current.ending,
+          current.return_transition_seconds,
+        ),
+      };
     });
     setMessage(`Mirrored ${sourceSide} arm to ${sourceSide === 'left' ? 'right' : 'left'} arm in this pose.`);
   };
@@ -334,6 +373,92 @@ export default function ArmMotionPlanner({
     }));
   };
 
+  const updateReturnTransition = (value) => {
+    if (!Number.isFinite(value)) return;
+    const from = workspace.keyframes.at(-1).target_rad;
+    const minimum = minimumArmTransitionSeconds(from, DEFAULT_ARM_POSE_RAD);
+    updateWorkspace(setWorkspace, (current) => ({
+      ...current,
+      return_transition_seconds: Math.min(3600, Math.max(minimum, value)),
+    }));
+  };
+
+  const updateReturnTransitionSpeed = (speed) => {
+    if (!Number.isFinite(speed)) return;
+    const from = workspace.keyframes.at(-1).target_rad;
+    const minimumSpeed = Math.max(
+      Number.EPSILON,
+      maximumArmJointDelta(from, DEFAULT_ARM_POSE_RAD) / 3600,
+    );
+    const boundedSpeed = Math.min(
+      ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+      Math.max(minimumSpeed, speed),
+    );
+    updateWorkspace(setWorkspace, (current) => ({
+      ...current,
+      return_transition_seconds: armTransitionDurationForSpeed(
+        from,
+        DEFAULT_ARM_POSE_RAD,
+        boundedSpeed,
+      ),
+    }));
+  };
+
+  const selectMotionType = (motionType) => {
+    if (motionType === workspace.motion_type) return;
+    if (motionType === 'pose') {
+      if (workspace.keyframes.length > 1 && !window.confirm(
+        'Create a pose from the selected frame? Other gesture frames will be discarded, and the pose will need a new physical test and teacher approval.',
+      )) return;
+      const frame = selectedFrame;
+      const transition = workspace.transitions[safeSelectedIndex];
+      updateWorkspace(setWorkspace, (current) => ({
+        ...current,
+        motion_type: 'pose',
+        ...ensureSafeTiming(
+          [frame],
+          [transition],
+          current.ending,
+          current.return_transition_seconds,
+        ),
+      }));
+      setSelectedId(frame.id);
+      setPlaybackTime(0);
+      return;
+    }
+
+    if (workspace.keyframes.length > 1) {
+      updateWorkspace(setWorkspace, (current) => ({ ...current, motion_type: 'gesture' }));
+      return;
+    }
+    const first = workspace.keyframes[0];
+    const second = {
+      id: `keyframe-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
+      target_rad: [...DEFAULT_ARM_POSE_RAD],
+      hold_seconds: 1,
+    };
+    const frames = [first, second];
+    const transitions = [
+      workspace.transitions[0],
+      {
+        id: `transition-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
+        from_keyframe_id: first.id,
+        to_keyframe_id: second.id,
+        duration_seconds: defaultArmTransitionSeconds(first.target_rad, second.target_rad),
+      },
+    ];
+    updateWorkspace(setWorkspace, (current) => ({
+      ...current,
+      motion_type: 'gesture',
+      ...ensureSafeTiming(
+        frames,
+        transitions,
+        current.ending,
+        current.return_transition_seconds,
+      ),
+    }));
+  };
+
   const addFrame = (duplicate = false) => {
     if (workspace.keyframes.length >= ARM_MAX_KEYFRAMES) return;
     const source = selectedFrame;
@@ -346,15 +471,26 @@ export default function ArmMotionPlanner({
     const nextIndex = safeSelectedIndex + 1;
     frames.splice(nextIndex, 0, newFrame);
     const transitions = [...workspace.transitions];
+    const previousTarget = nextIndex > 0
+      ? frames[nextIndex - 1].target_rad
+      : DEFAULT_ARM_POSE_RAD;
     transitions.splice(nextIndex, 0, {
       id: `transition-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
       from_keyframe_id: null,
       to_keyframe_id: newFrame.id,
-      duration_seconds: duplicate ? 1 : 0,
+      duration_seconds: duplicate
+        ? 1
+        : defaultArmTransitionSeconds(previousTarget, newFrame.target_rad),
     });
     updateWorkspace(setWorkspace, (current) => ({
       ...current,
-      ...ensureSafeTiming(frames, transitions, current.ending),
+      motion_type: 'gesture',
+      ...ensureSafeTiming(
+        frames,
+        transitions,
+        current.ending,
+        current.return_transition_seconds,
+      ),
     }));
     setSelectedId(newFrame.id);
   };
@@ -365,7 +501,15 @@ export default function ArmMotionPlanner({
     updateWorkspace(setWorkspace, (current) => {
       const frames = [...current.keyframes];
       [frames[safeSelectedIndex], frames[nextIndex]] = [frames[nextIndex], frames[safeSelectedIndex]];
-      return { ...current, ...ensureSafeTiming(frames, current.transitions, current.ending) };
+      return {
+        ...current,
+        ...ensureSafeTiming(
+          frames,
+          current.transitions,
+          current.ending,
+          current.return_transition_seconds,
+        ),
+      };
     });
   };
 
@@ -376,7 +520,13 @@ export default function ArmMotionPlanner({
     const next = frames[Math.min(safeSelectedIndex, frames.length - 1)];
     updateWorkspace(setWorkspace, (current) => ({
       ...current,
-      ...ensureSafeTiming(frames, transitions, current.ending),
+      motion_type: frames.length === 1 ? 'pose' : 'gesture',
+      ...ensureSafeTiming(
+        frames,
+        transitions,
+        current.ending,
+        current.return_transition_seconds,
+      ),
     }));
     setSelectedId(next.id);
   };
@@ -428,10 +578,9 @@ export default function ArmMotionPlanner({
       const result = await apiFetch('/api/robot/arm-target-test', {
         method: 'POST',
         body: JSON.stringify({
-          targets_rad: robotTrajectory.targets
-            .map((target) => target.target_rad),
-          transition_seconds: workspace.transitions.map((transition) => transition.duration_seconds),
-          hold_seconds_by_target: workspace.keyframes.map((frame) => frame.hold_seconds),
+          targets_rad: robotTrajectory.targets.map((target) => target.target_rad),
+          transition_seconds: robotTrajectory.targets.map((target) => target.transition_seconds),
+          hold_seconds_by_target: robotTrajectory.targets.map((target) => target.hold_seconds),
           candidate_id: workspace.id,
           catalog_id: workspace.catalog_source?.id || null,
           workspace,
@@ -598,7 +747,15 @@ export default function ArmMotionPlanner({
         if (!isG1ArmTargetCollisionFree(target)) return frame;
         return { ...frame, target_rad: target };
       });
-      return { ...current, ...ensureSafeTiming(frames, current.transitions, current.ending) };
+      return {
+        ...current,
+        ...ensureSafeTiming(
+          frames,
+          current.transitions,
+          current.ending,
+          current.return_transition_seconds,
+        ),
+      };
     });
   };
 
@@ -646,6 +803,23 @@ export default function ArmMotionPlanner({
               G1 upper-body motion planner · teacher workspace
               {workspace.catalog_source && ` · ${workspace.catalog_source.label}`}
             </p>
+          </div>
+          <div className="flex shrink-0 rounded-md border border-slate-300 p-0.5" aria-label="Create a pose or gesture">
+            {['pose', 'gesture'].map((motionType) => (
+              <button
+                key={motionType}
+                type="button"
+                aria-pressed={workspace.motion_type === motionType}
+                onClick={() => selectMotionType(motionType)}
+                className={`rounded px-2 py-1.5 text-xs font-semibold capitalize ${
+                  workspace.motion_type === motionType
+                    ? 'bg-cyan-800 text-white'
+                    : 'text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                Create {motionType}
+              </button>
+            ))}
           </div>
           <label className="min-w-32 text-xs text-slate-600 sm:min-w-48">
             Saved motions
@@ -702,7 +876,7 @@ export default function ArmMotionPlanner({
             />
             <div className="absolute bottom-3 left-3 right-3 rounded-xl border border-white/10 bg-slate-950/80 p-3 text-white shadow-xl backdrop-blur-sm">
               <div className="flex items-center justify-between gap-3 text-xs">
-                <span>Preview · {workspace.preview_sample_hz} samples/sec · robot test fixed at 50 Hz</span>
+                <span>Preview · {workspace.preview_sample_hz} samples/sec · robot test fixed at {ARM_SDK_TARGET_RATE_HZ} Hz</span>
                 <span>{playbackTime.toFixed(2)} / {duration.toFixed(2)} sec</span>
               </div>
               <input
@@ -741,7 +915,9 @@ export default function ArmMotionPlanner({
                     setSelectedId(promoted.editor.selected_keyframe_id);
                     setMessage('Generated sample promoted to an editable keyframe.');
                   }}
-                  disabled={workspace.keyframes.length >= ARM_MAX_KEYFRAMES || currentPreviewFrame.is_keyframe}
+                  disabled={workspace.keyframes.length >= ARM_MAX_KEYFRAMES
+                    || currentPreviewFrame.is_keyframe
+                    || currentPreviewFrame.editable === false}
                   className="ml-auto rounded border border-cyan-300/50 px-2 py-1 text-[11px] disabled:opacity-40"
                 >
                   Edit this generated sample
@@ -782,7 +958,7 @@ export default function ArmMotionPlanner({
               </p>
               <label className="text-xs font-medium text-slate-700">
                 {safeSelectedIndex === workspace.keyframes.length - 1
-                  ? 'Hold final pose before release (seconds)'
+                  ? 'Hold final pose before return (seconds)'
                   : 'Hold pose (seconds)'}
                 <input
                   type="text" inputMode="decimal" min="0" max="3600" step="0.1"
@@ -853,14 +1029,16 @@ export default function ArmMotionPlanner({
                 </select>
               </label>
               <p className="self-end rounded-md border border-sky-200 bg-sky-50 p-2 text-xs font-medium text-sky-950">
-                The arms hold the final pose for the duration above, then release control in that pose.
+                A pose holds for its configured time; poses and gestures then return to the relaxed default and release arm control.
               </p>
             </div>
           </aside>
           <section aria-label="Motion storyboard" className="min-w-0 border-t border-slate-200 bg-slate-50 p-3 lg:col-span-2 lg:row-start-2">
             <div className="flex flex-wrap items-center gap-1.5">
               <h2 className="mr-auto text-sm font-bold text-slate-900">Motion timeline</h2>
-              <span className="mr-2 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-800">{workspace.keyframes.length}/{ARM_MAX_KEYFRAMES} poses</span>
+              <span className="mr-2 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-800">
+                {workspace.motion_type === 'pose' ? 'Pose' : 'Gesture'} · {workspace.keyframes.length}/{ARM_MAX_KEYFRAMES} targets
+              </span>
               <button type="button" onClick={() => addFrame(false)} disabled={workspace.keyframes.length >= ARM_MAX_KEYFRAMES} className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"><Plus size={14} /> Add pose</button>
               <button type="button" onClick={() => addFrame(true)} disabled={workspace.keyframes.length >= ARM_MAX_KEYFRAMES} className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"><Copy size={13} /> Duplicate</button>
               <button type="button" onClick={() => moveFrame(-1)} disabled={safeSelectedIndex === 0} aria-label="Move pose earlier" className="rounded-md border border-slate-300 bg-white p-1.5 text-slate-800 hover:bg-slate-100 disabled:opacity-40"><ArrowUp size={14} /></button>
@@ -869,7 +1047,7 @@ export default function ArmMotionPlanner({
             </div>
             <p className="mt-2 text-[11px] text-slate-600">
               Set movement time on each transition segment; set pauses on poses. Arrival times are calculated from both.
-              Set either transition duration or peak joint speed. Speed is capped at 0.5 rad/s by the arm SDK.
+              New transitions default to {ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND} rad/s. You can set a different speed up to {ARM_MAX_JOINT_SPEED_RAD_PER_SECOND} rad/s.
             </p>
             <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
               {workspace.keyframes.map((frame, index) => {
@@ -980,6 +1158,73 @@ export default function ArmMotionPlanner({
                   </Fragment>
                 );
               })}
+              <div className="min-w-56 rounded-lg border border-violet-200 bg-violet-50 p-2 text-xs">
+                <span className="block font-semibold text-violet-950">
+                  Pose {workspace.keyframes.length} → relaxed default
+                </span>
+                <div className="mt-1 grid grid-cols-2 gap-1">
+                  <label className="block text-[10px] text-slate-700">
+                    Return (seconds)
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      min={minimumArmTransitionSeconds(returnFromTarget, DEFAULT_ARM_POSE_RAD).toFixed(2)}
+                      max="3600"
+                      step="0.01"
+                      value={numericInputValue(
+                        'return-duration',
+                        workspace.return_transition_seconds.toFixed(2),
+                      )}
+                      onFocus={(event) => event.currentTarget.select()}
+                      onChange={(event) => setNumericDraft('return-duration', event.target.value)}
+                      onBlur={() => commitNumericDraft(
+                        'return-duration',
+                        (value) => Math.min(
+                          3600,
+                          Math.max(minimumArmTransitionSeconds(returnFromTarget, DEFAULT_ARM_POSE_RAD), value),
+                        ),
+                        updateReturnTransition,
+                      )}
+                      onKeyDown={(event) => handleNumericKeyDown(event, 'return-duration')}
+                      aria-label="Return to relaxed default duration in seconds"
+                      className="mt-0.5 w-full rounded border border-violet-200 bg-white px-2 py-1 text-slate-900"
+                    />
+                  </label>
+                  <label className="block text-[10px] text-slate-700">
+                    Peak rate (rad/s)
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      min={returnJointDelta > 0 ? Math.max(Number.EPSILON, returnJointDelta / 3600) : 0}
+                      max={ARM_MAX_JOINT_SPEED_RAD_PER_SECOND}
+                      step="any"
+                      disabled={returnJointDelta === 0}
+                      value={numericInputValue(
+                        'return-speed',
+                        returnTransitionSpeed === 0
+                          ? '0'
+                          : String(Number(returnTransitionSpeed.toPrecision(4))),
+                      )}
+                      onFocus={(event) => event.currentTarget.select()}
+                      onChange={(event) => setNumericDraft('return-speed', event.target.value)}
+                      onBlur={() => commitNumericDraft(
+                        'return-speed',
+                        (speed) => Math.min(
+                          ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+                          Math.max(returnJointDelta / 3600, speed),
+                        ),
+                        updateReturnTransitionSpeed,
+                      )}
+                      onKeyDown={(event) => handleNumericKeyDown(event, 'return-speed')}
+                      aria-label="Return to relaxed default peak joint speed in radians per second"
+                      className="mt-0.5 w-full rounded border border-violet-200 bg-white px-2 py-1 text-slate-900 disabled:bg-slate-100"
+                    />
+                  </label>
+                </div>
+                <span className="mt-1 block text-[10px] text-slate-600">
+                  Return is included in the approved test and preview.
+                </span>
+              </div>
             </div>
           </section>
         </div>

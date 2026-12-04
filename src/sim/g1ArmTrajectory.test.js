@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ARM_CONTROL_PERIOD_SECONDS,
+  ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+  ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
   ARM_SDK_TARGET_RATE_HZ,
+  DEFAULT_ARM_POSE_RAD,
   armTransitionDurationForSpeed,
   armTransitionSpeedForDuration,
   buildArmMotionFrames,
+  defaultArmTransitionSeconds,
   createArmMotionWorkspace,
   createRobotTrajectoryTargets,
   getArmMotionFrameAtTime,
@@ -25,6 +29,11 @@ function twoPoseWorkspace() {
     target_rad: target,
     hold_seconds: 2,
   });
+  workspace.motion_type = 'gesture';
+  workspace.return_transition_seconds = defaultArmTransitionSeconds(
+    target,
+    DEFAULT_ARM_POSE_RAD,
+  );
   workspace.transitions.push({
     id: 'transition-2',
     from_keyframe_id: workspace.keyframes[0].id,
@@ -38,7 +47,11 @@ test('arm trajectory minimum duration follows the largest joint delta and safe s
   const workspace = createArmMotionWorkspace();
   const target = [...workspace.keyframes[0].target_rad];
   target[0] += 0.5;
-  assert.equal(minimumArmTransitionSeconds(workspace.keyframes[0].target_rad, target), 1);
+  assert.equal(ARM_SDK_TARGET_RATE_HZ, 250);
+  assert.equal(ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, 30);
+  assert.equal(ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND, 3);
+  assert.equal(minimumArmTransitionSeconds(workspace.keyframes[0].target_rad, target), 0.5 / 30);
+  assert.equal(defaultArmTransitionSeconds(workspace.keyframes[0].target_rad, target), 0.5 / 3);
   assert.equal(minimumArmTransitionSeconds(target, target), ARM_CONTROL_PERIOD_SECONDS);
 });
 
@@ -50,7 +63,15 @@ test('transition speed input maps to a duration within the SDK execution limit',
   const duration = armTransitionDurationForSpeed(from, target, 0.25);
   assert.equal(duration, 2);
   assert.equal(armTransitionSpeedForDuration(from, target, duration), 0.25);
-  assert.throws(() => armTransitionDurationForSpeed(from, target, 0.51), /no greater than/);
+  assert.equal(armTransitionDurationForSpeed(from, target, 30), 0.5 / 30);
+  assert.throws(() => armTransitionDurationForSpeed(from, target, 30.01), /no greater than/);
+});
+
+test('new arm workspaces use the default joint speed for pose transitions', () => {
+  const target = [...createArmMotionWorkspace().keyframes[0].target_rad];
+  target[0] += 0.6;
+  const workspace = createArmMotionWorkspace('Default-speed motion', { targets: [target] });
+  assert.equal(workspace.transitions[0].duration_seconds, 0.6 / ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND);
 });
 
 test('arm motion preview interpolates transition and hold samples at the selected density', () => {
@@ -58,21 +79,26 @@ test('arm motion preview interpolates transition and hold samples at the selecte
   workspace.preview_sample_hz = 5;
   const frames = buildArmMotionFrames(workspace);
   assert.equal(frames[0].time, ARM_CONTROL_PERIOD_SECONDS);
-  assert.equal(frames.at(-1).time, 4 + ARM_CONTROL_PERIOD_SECONDS);
-  assert.equal(frames.at(-1).joints_rad[0], workspace.keyframes[1].target_rad[0]);
+  assert.ok(Math.abs(frames.at(-1).time - (4 + ARM_CONTROL_PERIOD_SECONDS + 0.5 / 3)) < 0.0001);
+  assert.equal(frames.at(-1).kind, 'return');
+  assert.equal(frames.at(-1).joints_rad[0], DEFAULT_ARM_POSE_RAD[0]);
   assert.ok(frames.some((frame) => frame.kind === 'hold'));
 });
 
-test('robot trajectory ends by holding the final pose then releasing arm control', () => {
+test('robot gesture test trajectory includes its repeat path and return to relaxed default', () => {
   const workspace = twoPoseWorkspace();
   workspace.keyframes[1].hold_seconds = 3;
   const trajectory = createRobotTrajectoryTargets(workspace);
   assert.equal(trajectory.target_rate_hz, ARM_SDK_TARGET_RATE_HZ);
   assert.equal(trajectory.ending_behavior, 'release_in_final');
-  assert.equal(trajectory.targets.length, 2);
-  assert.equal(trajectory.targets.at(-1).keyframe_id, 'keyframe-2');
-  assert.equal(trajectory.targets.at(-1).hold_seconds, 3);
-  assert.deepEqual(trajectory.targets.at(-1).target_rad, workspace.keyframes[1].target_rad);
+  assert.equal(trajectory.targets.length, 4);
+  assert.equal(trajectory.targets.at(-3).keyframe_id, 'keyframe-2');
+  assert.equal(trajectory.targets.at(-3).hold_seconds, 3);
+  assert.equal(trajectory.targets.at(-2).keyframe_id, workspace.keyframes[0].id);
+  assert.equal(trajectory.targets.at(-2).kind, 'repeat');
+  assert.equal(trajectory.targets.at(-2).hold_seconds, 0);
+  assert.deepEqual(trajectory.targets.at(-1).target_rad, DEFAULT_ARM_POSE_RAD);
+  assert.equal(trajectory.targets.at(-1).kind, 'return');
 });
 
 test('legacy return endings migrate to a final-pose hold and release', () => {
@@ -128,7 +154,7 @@ test('promoting an in-between splits its transition and preserves the sampled ti
   const workspace = twoPoseWorkspace();
   const sample = buildArmMotionFrames(workspace).find((frame) => (
     frame.kind === 'transition' && frame.transition_id === workspace.transitions[1].id
-      && frame.time > 1 && frame.time < 2 && Math.abs(frame.time - 1.42) < 0.01
+      && frame.time > 1.2 && frame.time < 1.7
   ));
   assert.ok(sample);
   const next = promoteArmMotionFrame(workspace, sample);
@@ -153,7 +179,7 @@ test('hold scrubbing supports an exact editable time without generating hold-rat
 
 test('arm trajectory rejects impossible transition times and out-of-range values', () => {
   const workspace = twoPoseWorkspace();
-  workspace.transitions[1].duration_seconds = 0.1;
+  workspace.transitions[1].duration_seconds = 0.01;
   assert.throws(() => buildArmMotionFrames(workspace), /too short/);
   workspace.transitions[1].duration_seconds = 1;
   workspace.keyframes[1].target_rad[0] = 4;
@@ -168,6 +194,7 @@ test('arm trajectory rejects elbow poses that are within joint limits but unsafe
 
 test('arm workspaces support more than 32 editable poses up to the configured cap', () => {
   const workspace = createArmMotionWorkspace();
+  workspace.motion_type = 'gesture';
   const initialTarget = [...workspace.keyframes[0].target_rad];
   for (let index = 1; index < 128; index += 1) {
     workspace.keyframes.push({

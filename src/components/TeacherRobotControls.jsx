@@ -183,12 +183,17 @@ export default function TeacherRobotControls({
 
       <button
         type="button"
-        disabled={!connected || busy}
+        disabled={!connected || stopBusy}
         onClick={onStop}
         className="w-full rounded-md bg-red-700 px-3 py-2 text-sm font-bold text-white hover:bg-red-600 disabled:cursor-not-allowed disabled:opacity-40"
       >
         Stop robot motion
       </button>
+      <p className="text-[11px] text-amber-200">
+        {isDuet
+          ? 'DUET stop requests zero velocity and ends active arm leases; physical immobility is not verified.'
+          : 'Legacy stop requests locomotion stop and interrupts supported low-level arm sequences. Accepted arm presets or FSM/mode transitions may continue; use the independent emergency stop if movement persists.'}
+      </p>
     </div>
   );
 }
