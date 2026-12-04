@@ -101,7 +101,6 @@ Environment=UNITREE_INTERFACE=$UNITREE_INTERFACE
 Environment=UNI_EDU_PORT=5179
 Environment=DUET_CONTROL_DIR=$DUET_CONTROL_DIR
 Environment=DUET_EXPECTED_POLICY_ID=$DUET_EXPECTED_POLICY_ID
-ExecStartPre=/bin/bash $PROJECT_DIR/backend/build_frontend.sh
 ExecStart=$PYTHON $PROJECT_DIR/backend/server.py
 Restart=on-failure
 RestartSec=3
@@ -196,7 +195,9 @@ elif [[ -f "$LIDAR_ENV_FILE" ]]; then
   fi
 fi
 systemctl --user enable uni-edu-studio.service
-systemctl --user restart uni-edu-studio.service
+if ! systemctl --user restart uni-edu-studio.service; then
+  echo "WARNING: Uni EDU Studio service restart failed; checking readiness and collecting service logs." >&2
+fi
 APP_READY=0
 for attempt in {1..15}; do
   if "$PYTHON" -c \
