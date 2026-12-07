@@ -1472,10 +1472,40 @@ def init_db():
     project_columns = {
         row["name"] for row in conn.execute("PRAGMA table_info(projects)").fetchall()
     }
-    # Keep the historical table name so existing Legacy capture data remains in place.
+    if "duet_code" in project_columns:
+        conn.execute("DROP TABLE IF EXISTS projects_without_duet_code")
+        conn.execute(
+            """
+            CREATE TABLE projects_without_duet_code (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                name TEXT NOT NULL,
+                scene_objects TEXT NOT NULL DEFAULT '[]',
+                planner_waypoints TEXT NOT NULL DEFAULT '[]',
+                generated_code TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'approved',
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(username, name)
+            )
+            """
+        )
+        status_expression = "status" if "status" in project_columns else "'approved'"
+        conn.execute(
+            f"""
+            INSERT INTO projects_without_duet_code
+                (id, username, name, scene_objects, planner_waypoints, generated_code, status, updated_at)
+            SELECT id, username, name, scene_objects, planner_waypoints, generated_code,
+                   {status_expression}, updated_at
+            FROM projects
+            """
+        )
+        conn.execute("DROP TABLE projects")
+        conn.execute(
+            "ALTER TABLE projects_without_duet_code RENAME TO projects"
+        )
     conn.execute(
         """
-        CREATE TABLE IF NOT EXISTS duet_arm_recordings (
+        CREATE TABLE IF NOT EXISTS robot_motion_recordings (
             recording_id TEXT NOT NULL,
             username TEXT NOT NULL,
             name TEXT NOT NULL,
@@ -1493,6 +1523,47 @@ def init_db():
         )
         """
     )
+    existing_tables = {
+        row["name"]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    }
+    if "duet_arm_recordings" in existing_tables:
+        recording_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(duet_arm_recordings)").fetchall()
+        }
+        legacy_recording_migrations = (
+            ("controller_version", "TEXT NOT NULL DEFAULT ''"),
+            ("command", "TEXT NOT NULL DEFAULT ''"),
+            ("joint_names", "TEXT NOT NULL DEFAULT '[]'"),
+            ("capture_type", "TEXT NOT NULL DEFAULT 'motion'"),
+            ("captured_at", "TEXT NOT NULL DEFAULT ''"),
+            ("low_state_metadata", "TEXT NOT NULL DEFAULT '{}'"),
+            ("command_events", "TEXT NOT NULL DEFAULT '[]'"),
+        )
+        for column, definition in legacy_recording_migrations:
+            if column not in recording_columns:
+                conn.execute(
+                    f"ALTER TABLE duet_arm_recordings ADD COLUMN {column} {definition}"
+                )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO robot_motion_recordings
+                (recording_id, username, name, frames, controller_version, command,
+                 joint_names, capture_type, created_at, captured_at, low_state_metadata,
+                 command_events)
+            SELECT recording_id, username, name, frames, controller_version, command,
+                   joint_names, capture_type, created_at, captured_at, low_state_metadata,
+                   command_events
+            FROM duet_arm_recordings
+            WHERE controller_version = 'legacy'
+            """
+        )
+        conn.execute("DROP TABLE duet_arm_recordings")
+    if "duet_motions" in existing_tables:
+        conn.execute("DROP TABLE duet_motions")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS legacy_arm_workspaces (
@@ -1527,40 +1598,30 @@ def init_db():
         )
         """
     )
-    recording_columns = {
-        row["name"] for row in conn.execute("PRAGMA table_info(duet_arm_recordings)").fetchall()
-    }
-    if "controller_version" not in recording_columns:
-        conn.execute(
-            "ALTER TABLE duet_arm_recordings ADD COLUMN controller_version TEXT NOT NULL DEFAULT ''"
-        )
-    if "command" not in recording_columns:
-        conn.execute(
-            "ALTER TABLE duet_arm_recordings ADD COLUMN command TEXT NOT NULL DEFAULT ''"
-        )
-    if "joint_names" not in recording_columns:
-        conn.execute(
-            "ALTER TABLE duet_arm_recordings ADD COLUMN joint_names TEXT NOT NULL DEFAULT '[]'"
-        )
-    if "capture_type" not in recording_columns:
-        conn.execute(
-            "ALTER TABLE duet_arm_recordings ADD COLUMN capture_type TEXT NOT NULL DEFAULT 'motion'"
-        )
-    if "captured_at" not in recording_columns:
-        conn.execute(
-            "ALTER TABLE duet_arm_recordings ADD COLUMN captured_at TEXT NOT NULL DEFAULT ''"
-        )
-    if "low_state_metadata" not in recording_columns:
-        conn.execute(
-            "ALTER TABLE duet_arm_recordings ADD COLUMN low_state_metadata TEXT NOT NULL DEFAULT '{}'"
-        )
-    if "command_events" not in recording_columns:
-        conn.execute(
-            "ALTER TABLE duet_arm_recordings ADD COLUMN command_events TEXT NOT NULL DEFAULT '[]'"
-        )
     conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS starter_motions (
+            motion_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            controller_version TEXT NOT NULL CHECK (controller_version = 'legacy'),
+            code TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (controller_version, name COLLATE NOCASE)
+        )
+        """
+    )
+    starter_motions_sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'starter_motions'"
+    ).fetchone()["sql"]
+    if "check (controller_version = 'legacy')" not in " ".join(
+        starter_motions_sql.lower().split()
+    ):
+        conn.execute("DROP TABLE IF EXISTS starter_motions_legacy_only")
+        conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS starter_motions (
+            CREATE TABLE starter_motions_legacy_only (
                 motion_id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 controller_version TEXT NOT NULL CHECK (controller_version = 'legacy'),
@@ -1571,7 +1632,21 @@ def init_db():
                 UNIQUE (controller_version, name COLLATE NOCASE)
             )
             """
-    )
+        )
+        conn.execute(
+            """
+            INSERT INTO starter_motions_legacy_only
+                (motion_id, name, controller_version, code, created_by, created_at, updated_at)
+            SELECT motion_id, name, controller_version, code, created_by, created_at, updated_at
+            FROM starter_motions
+            WHERE controller_version = 'legacy'
+            """
+        )
+        conn.execute("DROP TABLE starter_motions")
+        conn.execute(
+            "ALTER TABLE starter_motions_legacy_only RENAME TO starter_motions"
+        )
+    conn.execute("DELETE FROM queue WHERE lower(controller_version) = 'duet'")
     if "status" not in project_columns:
         conn.execute(
             "ALTER TABLE projects ADD COLUMN status TEXT NOT NULL DEFAULT 'approved'"
@@ -2180,7 +2255,7 @@ def list_robot_motion_recordings_for_user(username: str) -> list[dict]:
     rows = conn.execute(
         """
         SELECT recording_id, name, frames, created_at, captured_at, controller_version, command, joint_names, capture_type, low_state_metadata, command_events
-        FROM duet_arm_recordings
+        FROM robot_motion_recordings
         WHERE username = ? AND controller_version = 'legacy'
         ORDER BY name COLLATE NOCASE, recording_id
         """,
@@ -2409,7 +2484,7 @@ def save_robot_motion_recording_for_user(
     existing_names = {
         row["name"].casefold()
         for row in conn.execute(
-            "SELECT name FROM duet_arm_recordings WHERE username = ?",
+            "SELECT name FROM robot_motion_recordings WHERE username = ?",
             (username,),
         ).fetchall()
     }
@@ -2423,7 +2498,7 @@ def save_robot_motion_recording_for_user(
     recording_id = f"capture_{uuid.uuid4().hex[:12]}"
     conn.execute(
         """
-        INSERT INTO duet_arm_recordings
+        INSERT INTO robot_motion_recordings
             (recording_id, username, name, frames, controller_version, command, joint_names, captured_at, capture_type, low_state_metadata, command_events)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
@@ -2449,7 +2524,7 @@ def save_robot_motion_recording_for_user(
     row = conn.execute(
         """
         SELECT recording_id, name, frames, created_at, captured_at, controller_version, command, joint_names, capture_type, low_state_metadata, command_events
-        FROM duet_arm_recordings
+        FROM robot_motion_recordings
         WHERE username = ? AND recording_id = ?
         """,
         (username, recording_id),
@@ -2473,7 +2548,7 @@ def save_robot_motion_recording_for_user(
 def delete_robot_motion_recording_for_user(username: str, recording_id: str) -> bool:
     conn = get_db_connection()
     result = conn.execute(
-        "DELETE FROM duet_arm_recordings WHERE username = ? AND recording_id = ? AND controller_version = 'legacy'",
+        "DELETE FROM robot_motion_recordings WHERE username = ? AND recording_id = ?",
         (username, recording_id),
     )
     conn.commit()

@@ -82,7 +82,7 @@ class ServerClassroomTests(unittest.TestCase):
         self.assertEqual(sum(entry["name"] == "turn-around-180" for entry in starters), 1)
         self.assertTrue(all(entry["builtin"] for entry in starters))
 
-    def test_existing_duet_database_rows_are_preserved_but_not_exposed(self):
+    def test_existing_duet_data_is_removed_and_legacy_recordings_are_migrated(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = os.path.join(temp_dir, "classroom.db")
             conn = sqlite3.connect(db_path)
@@ -101,12 +101,20 @@ class ServerClassroomTests(unittest.TestCase):
                     'old-recording', 'teacher', 'Old capture', '[]', 'created', '',
                     '{}', '[]', 'duet', 'old code', '[]', 'motion'
                 );
+                INSERT INTO duet_arm_recordings VALUES (
+                    'legacy-recording', 'teacher', 'Legacy capture', '[]', 'created', '',
+                    '{}', '[]', 'legacy', 'robot.walk(1)', '[]', 'motion'
+                );
                 CREATE TABLE starter_motions (
-                    motion_id TEXT PRIMARY KEY, name TEXT, controller_version TEXT, code TEXT,
+                    motion_id TEXT PRIMARY KEY, name TEXT,
+                    controller_version TEXT CHECK (controller_version IN ('legacy', 'duet')), code TEXT,
                     created_by TEXT, created_at TEXT, updated_at TEXT
                 );
                 INSERT INTO starter_motions VALUES (
                     'old-starter', 'Old starter', 'duet', 'duet.walk(1)', 'teacher', 'created', 'updated'
+                );
+                INSERT INTO starter_motions VALUES (
+                    'legacy-starter', 'Legacy starter', 'legacy', 'robot.walk(1)', 'teacher', 'created', 'updated'
                 );
                 CREATE TABLE queue (
                     id TEXT PRIMARY KEY, student TEXT, name TEXT, code TEXT, status TEXT,
@@ -116,6 +124,10 @@ class ServerClassroomTests(unittest.TestCase):
                 INSERT INTO queue VALUES (
                     'old-queue', 'teacher', 'Old queued motion', 'duet.walk(1)', 'queued',
                     'created', 'duet', NULL, NULL, NULL, NULL
+                );
+                INSERT INTO queue VALUES (
+                    'legacy-queue', 'teacher', 'Legacy queued motion', 'robot.walk(1)', 'queued',
+                    'created', 'legacy', NULL, NULL, NULL, NULL
                 );
                 CREATE TABLE projects (
                     id INTEGER PRIMARY KEY, username TEXT, name TEXT, scene_objects TEXT,
@@ -133,25 +145,47 @@ class ServerClassroomTests(unittest.TestCase):
             with patch.object(server, "DB_PATH", db_path):
                 server.init_db()
                 conn = server.get_db_connection()
+                tables = {
+                    row["name"]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                self.assertNotIn("duet_motions", tables)
+                self.assertNotIn("duet_arm_recordings", tables)
+                self.assertNotIn("duet_code", {
+                    row["name"] for row in conn.execute("PRAGMA table_info(projects)").fetchall()
+                })
+                starter_schema = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'starter_motions'"
+                ).fetchone()[0]
+                self.assertIn("CHECK (controller_version = 'legacy')", starter_schema)
+                self.assertNotIn("duet", starter_schema.lower())
                 self.assertEqual(
-                    tuple(conn.execute("SELECT motion_id, code FROM duet_motions").fetchone()),
-                    ("old-motion", "duet.walk(1)"),
+                    conn.execute("SELECT COUNT(*) FROM robot_motion_recordings").fetchone()[0],
+                    1,
                 )
                 self.assertEqual(
-                    tuple(conn.execute(
-                        "SELECT controller_version, captured_at, joint_names "
-                        "FROM duet_arm_recordings WHERE recording_id = 'old-recording'"
-                    ).fetchone()),
-                    ("duet", "", "[]"),
+                    conn.execute("SELECT recording_id FROM robot_motion_recordings").fetchone()[0],
+                    "legacy-recording",
                 )
                 self.assertEqual(
-                    conn.execute("SELECT duet_code FROM projects WHERE id = 1").fetchone()[0],
-                    "old source",
+                    conn.execute("SELECT id FROM queue").fetchone()[0],
+                    "legacy-queue",
                 )
                 conn.close()
-                self.assertEqual(server.list_robot_motion_recordings_for_user("teacher"), [])
-                self.assertEqual(server.list_shared_starter_motions(), [])
-                self.assertEqual(server.list_queue_items(), [])
+                self.assertEqual(
+                    [recording["id"] for recording in server.list_robot_motion_recordings_for_user("teacher")],
+                    ["legacy-recording"],
+                )
+                self.assertEqual(
+                    [motion["id"] for motion in server.list_shared_starter_motions()],
+                    ["legacy-starter"],
+                )
+                self.assertEqual(
+                    [item["id"] for item in server.list_queue_items()],
+                    ["legacy-queue"],
+                )
 
     def test_named_student_projects_wait_for_teacher_approval_and_never_overwrite(self):
         client = TestClient(app)
