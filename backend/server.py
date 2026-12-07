@@ -12,13 +12,13 @@ import re
 import secrets
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
 import uuid
 import zlib
 import logging
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Literal
@@ -59,27 +59,6 @@ try:
         stop_navigation_velocity,
         stop_robot,
         test_legacy_arm_targets,
-    )
-    from .duet_robot import (
-        DuetControllerError,
-        DuetProgramValidationError,
-        connect_controller as connect_duet_controller,
-        abort_commissioning as abort_duet_commissioning,
-        commissioning_evidence as duet_commissioning_evidence,
-        commissioning_status as duet_commissioning_status,
-        controller_owns_motion as duet_controller_owns_motion,
-        controller_status as duet_controller_status,
-        disconnect_controller as disconnect_duet_controller,
-        execute_program as execute_duet_program,
-        navigation_move as duet_navigation_move,
-        request_fsm_transition as request_duet_fsm_transition,
-        stop_navigation_motion as stop_duet_navigation_motion,
-        _require_hardware_acceptance as _require_duet_hardware_acceptance,
-        parse_duet_program,
-        review_commissioning_step as review_duet_commissioning_step,
-        run_commissioning_step as run_duet_commissioning_step,
-        start_commissioning as start_duet_commissioning,
-        stop_controller as stop_duet_controller,
     )
     from .camera_discovery import discover_camera_sources
     from .lidar_distance import distance_sensor_status
@@ -138,27 +117,6 @@ except ImportError:
         stop_robot,
         test_legacy_arm_targets,
     )
-    from duet_robot import (
-        DuetControllerError,
-        DuetProgramValidationError,
-        connect_controller as connect_duet_controller,
-        abort_commissioning as abort_duet_commissioning,
-        commissioning_evidence as duet_commissioning_evidence,
-        commissioning_status as duet_commissioning_status,
-        controller_owns_motion as duet_controller_owns_motion,
-        controller_status as duet_controller_status,
-        disconnect_controller as disconnect_duet_controller,
-        execute_program as execute_duet_program,
-        navigation_move as duet_navigation_move,
-        request_fsm_transition as request_duet_fsm_transition,
-        stop_navigation_motion as stop_duet_navigation_motion,
-        _require_hardware_acceptance as _require_duet_hardware_acceptance,
-        parse_duet_program,
-        review_commissioning_step as review_duet_commissioning_step,
-        run_commissioning_step as run_duet_commissioning_step,
-        start_commissioning as start_duet_commissioning,
-        stop_controller as stop_duet_controller,
-    )
     from camera_discovery import discover_camera_sources
     from lidar_distance import distance_sensor_status
     from safe_mode import SAFE_MODE_STOP_MARGIN_METERS
@@ -189,11 +147,6 @@ except ImportError:
     from map_alignment import MapAlignmentError, align_occupancy_maps, transform_pose_between_maps
 
 G1_JOINT_NAMES = tuple(name for name, _ in JOINT_MOTOR_INDICES)
-DUET_ARM_JOINT_NAMES = tuple(
-    name for name in G1_JOINT_NAMES
-    if name.startswith(("left_shoulder_", "right_shoulder_"))
-    or name.endswith(("_elbow_joint", "_wrist_roll_joint"))
-)
 
 # 确保 unitree_sdk2py 在路径中
 # 假设 backend 文件夹与 unitree_sdk2py 同级，或者已安装
@@ -245,21 +198,6 @@ class LegacyModeTransitionRequest(BaseModel):
     operator_confirmed_stable: Literal[True]
 
 
-class DuetProgramRequest(BaseModel):
-    code: str
-
-
-class DuetFsmTransitionRequest(BaseModel):
-    target: Literal["passive", "fixstand", "velocity"]
-    expected_fsm_id: int = Field(ge=1, le=4)
-    operator_confirmed_stable: Literal[True]
-
-
-class DuetMotionSaveRequest(BaseModel):
-    name: str
-    code: str
-
-
 class RobotPoseSample(BaseModel):
     frame_id: str = Field(min_length=1, max_length=128)
     base_frame: str = Field(min_length=1, max_length=128)
@@ -307,16 +245,11 @@ class G1LowStateCaptureMetadata(BaseModel):
     motor_joint_mapping: List[G1LowStateJointMapping] = Field(max_length=23)
 
 
-class DuetArmRecordingFrame(BaseModel):
+class RobotMotionRecordingFrame(BaseModel):
     time: float
     joints: List[float]
     pose: Optional[RobotPoseSample] = None
     low_state: Optional[G1LowStateSample] = None
-
-
-class DuetArmRecordingSaveRequest(BaseModel):
-    name: str
-    frames: List[DuetArmRecordingFrame] = Field(min_length=2, max_length=601)
 
 
 class G1CommandEvent(BaseModel):
@@ -328,26 +261,14 @@ class G1CommandEvent(BaseModel):
 
 class RobotMotionRecordingSaveRequest(BaseModel):
     name: str
-    controller_version: Literal["legacy", "duet"]
+    controller_version: Literal["legacy"] = "legacy"
     capture_type: Literal["motion", "position_calibration"] = "motion"
     command: str = Field(max_length=20_000)
     joint_names: List[str]
     captured_at: Optional[datetime] = None
-    frames: List[DuetArmRecordingFrame] = Field(min_length=2, max_length=54001)
+    frames: List[RobotMotionRecordingFrame] = Field(min_length=2, max_length=54001)
     low_state_metadata: Optional[G1LowStateCaptureMetadata] = None
     command_events: List[G1CommandEvent] = Field(default_factory=list, max_length=400)
-
-
-class DuetCommissioningReviewRequest(BaseModel):
-    step_index: int
-    passed: bool
-    observed: bool
-    observed_result: str
-    notes: str = ""
-
-
-class DuetCommissioningStepRequest(BaseModel):
-    step_index: int
 
 
 class ConnectRobotRequest(BaseModel):
@@ -386,10 +307,6 @@ class ArmMotionApprovalRequest(BaseModel):
     observation_notes: str = Field(default="", max_length=1000)
 
 
-class DuetLegacyHandoffRequest(BaseModel):
-    operator_confirmed_passive: bool
-
-
 class HFTextMotionRequest(BaseModel):
     prompt: str
 
@@ -404,7 +321,7 @@ class SaveCodeRequest(BaseModel):
 
 
 class QueueSubmissionRequest(SaveCodeRequest):
-    controller_version: Literal["legacy", "duet"] = "legacy"
+    controller_version: Literal["legacy"] = "legacy"
     planner_request: Optional[dict] = None
     project_snapshot: Optional[dict] = None
 
@@ -418,7 +335,6 @@ class ProjectSaveRequest(BaseModel):
     sceneObjects: List[dict] = []
     plannerWaypoints: List[dict] = []
     generatedCode: str = ""
-    duetCode: Optional[str] = None
     plannerMode: Optional[str] = None
     plannerLabel: Optional[str] = None
     plannerVariants: Optional[dict] = None
@@ -443,7 +359,7 @@ class ProjectDeleteRequest(BaseModel):
 class StarterMotionCreateRequest(BaseModel):
     name: str
     code: str
-    controller_version: Literal["legacy", "duet"]
+    controller_version: Literal["legacy"] = "legacy"
 
 
 class StarterMotionUpdateRequest(BaseModel):
@@ -991,7 +907,7 @@ def _navigation_operation_is_terminal(operation_id: str, operation_kind: str) ->
 
 
 def _reserve_navigation_motion(operation_id: str, operation_kind: str, mode: str) -> None:
-    if mode not in {"legacy", "duet"} or operation_kind not in {"route", "scan"}:
+    if mode != "legacy" or operation_kind not in {"route", "scan"}:
         raise HTTPException(status_code=409, detail="Navigation motion reservation is invalid.")
     with _NAVIGATION_MOTION_LOCK:
         pin = _navigation_motion_pin()
@@ -1046,7 +962,6 @@ def _set_navigation_motion_state(operation_id: str, state: str, error: str | Non
         raise HTTPException(status_code=409, detail="Navigation operation does not own the motion reservation.")
 
 
-DUET_CONTROLLER_UNIT = "duet-g1-controller.service"
 
 
 def _navigation_motion_gate() -> None:
@@ -1066,107 +981,42 @@ def _navigation_motion_gate() -> None:
 def _select_navigation_controller_mode() -> str:
     _navigation_motion_gate()
     sdk = robot_status()
-    duet = duet_controller_status()
-    try:
-        service_state = duet_controller_service_state()
-    except DuetControllerError as error:
-        raise HTTPException(
-            status_code=409,
-            detail=f"DUET service/ownership cannot be verified; refusing navigation: {error}",
-        ) from error
-    if sdk.get("running") or duet.get("programActive"):
+    if sdk.get("running"):
         raise HTTPException(status_code=409, detail="A robot program already owns locomotion.")
-    duet_owns = (
-        service_state == "active"
-        and duet.get("connected") is True
-        and duet.get("ready") is True
-        and duet.get("controlLease") is True
-        and duet.get("motionOwner") == "duet"
-    )
-    if duet_owns:
-        try:
-            _require_duet_hardware_acceptance()
-        except DuetControllerError as error:
-            raise HTTPException(
-                status_code=409,
-                detail=f"DUET navigation requires supervised hardware acceptance: {error}",
-            ) from error
-        return "duet"
-    sdk_owns = (
-        sdk.get("sdkAvailable") is True
-        and service_state in {"inactive", "dead"}
-        and duet.get("motionOwner") == "none"
-        and duet.get("controlLease") is not True
-        and duet.get("motionActive") is not True
-    )
-    if sdk_owns:
+    if sdk.get("sdkAvailable") is True:
         return "legacy"
-    raise HTTPException(
-        status_code=409,
-        detail="Neither exactly one verified SDK or DUET locomotion mode is ready; navigation was not started.",
-    )
+    raise HTTPException(status_code=409, detail="The Legacy SDK is not ready; navigation was not started.")
 
 
 def _verify_pinned_navigation_mode(mode: str) -> None:
     sdk = robot_status()
-    duet = duet_controller_status()
-    try:
-        service_state = duet_controller_service_state()
-    except DuetControllerError as error:
-        raise HTTPException(status_code=409, detail=f"Controller ownership became unverifiable: {error}") from error
-    if sdk.get("running") or duet.get("programActive"):
+    if mode != "legacy":
+        raise HTTPException(status_code=409, detail="The pinned navigation owner is unsupported.")
+    if sdk.get("running"):
         raise HTTPException(status_code=409, detail="A robot program conflicts with the pinned navigation owner.")
-    if mode == "legacy":
-        ready = (
-            sdk.get("sdkAvailable") is True
-            and service_state in {"inactive", "dead"}
-            and duet.get("motionOwner") == "none"
-            and duet.get("controlLease") is not True
-        )
-    else:
-        ready = (
-            service_state == "active"
-            and duet.get("connected") is True
-            and duet.get("ready") is True
-            and duet.get("controlLease") is True
-            and duet.get("motionOwner") == "duet"
-        )
-    if not ready:
+    if sdk.get("sdkAvailable") is not True:
         raise HTTPException(
             status_code=409,
-            detail=f"The pinned {mode} locomotion owner is no longer uniquely verified.",
+            detail="The pinned Legacy SDK navigation owner is no longer ready.",
         )
 
 
 def _verify_navigation_stop_owner(mode: str) -> None:
     sdk = robot_status()
-    duet = duet_controller_status()
-    try:
-        service_state = duet_controller_service_state()
-    except DuetControllerError as error:
-        raise HTTPException(status_code=409, detail=f"Controller ownership became unverifiable: {error}") from error
-    if sdk.get("running") or duet.get("programActive"):
+    if mode != "legacy":
+        raise HTTPException(status_code=409, detail="The navigation stop owner is unsupported.")
+    if sdk.get("running"):
         raise HTTPException(status_code=409, detail="A robot program conflicts with navigation stop ownership.")
-    if mode == "legacy":
-        ready = (
-            sdk.get("sdkAvailable") is True
-            and service_state in {"inactive", "dead"}
-            and duet.get("motionOwner") == "none"
-        )
-    else:
-        ready = service_state == "active" and duet.get("motionOwner") == "duet"
-    if not ready:
+    if sdk.get("sdkAvailable") is not True:
         raise HTTPException(
             status_code=409,
-            detail=f"Cannot verify sole {mode} ownership for the navigation stop request.",
+            detail="Cannot verify the Legacy SDK owns the navigation stop request.",
         )
 
 
 def _stop_navigation_controller(mode: str) -> dict:
     if mode == "legacy":
         return stop_navigation_velocity()
-    if mode == "duet":
-        return stop_duet_navigation_motion()
     raise HTTPException(status_code=503, detail="Navigation controller mode is unknown; stop is unconfirmed.")
 
 
@@ -1183,7 +1033,7 @@ def _stop_navigation_motion(operation_id: str, *, terminal: bool = False, reason
             result = _stop_navigation_controller(pin["controller_mode"])
         _set_navigation_motion_state(operation_id, "stopped")
         return {**result, "operation_id": operation_id, "reason": reason, "confirmed": True}
-    except G1ArmSdkError as error:
+    except Exception as error:
         try:
             _set_navigation_motion_state(operation_id, "latched", str(error))
         except Exception:
@@ -1194,200 +1044,19 @@ def _stop_navigation_motion(operation_id: str, *, terminal: bool = False, reason
         ) from error
 
 
-def _validated_duet_controller_unit() -> Path:
-    project_dir = Path(__file__).resolve().parents[1]
-    controller_dir = project_dir / "vendor" / "DUET" / "deploy" / "robots" / "g1_23dof"
-    unit_path = Path.home() / ".config" / "systemd" / "user" / DUET_CONTROLLER_UNIT
-    expected_control_dir = os.getenv("DUET_CONTROL_DIR", "").strip()
-    if not expected_control_dir:
-        expected_control_dir = str(Path.home() / ".cache" / "uni-edu-duet")
-    control_dir_path = Path(expected_control_dir).expanduser()
-    if not control_dir_path.is_absolute():
-        raise DuetControllerError("DUET_CONTROL_DIR must be absolute before starting the DUET controller.")
-    try:
-        expected_control_dir = str(control_dir_path.resolve(strict=False))
-    except OSError as error:
-        raise DuetControllerError(f"Could not resolve DUET_CONTROL_DIR: {error}") from error
-    if unit_path.is_symlink() or not unit_path.is_file():
-        raise DuetControllerError(
-            "The manual DUET controller unit is not installed for this user. "
-            "Run backend/install_g1_service.sh on the G1 host first."
-        )
-    try:
-        unit = unit_path.read_text(encoding="utf-8")
-    except OSError as error:
-        raise DuetControllerError(f"Could not inspect the installed DUET controller unit: {error}") from error
-    required = (
-        f"WorkingDirectory={controller_dir}",
-        f"ExecStart={controller_dir}/build/g1_ctrl --network ",
-        f"Environment=DUET_CONTROL_DIR={expected_control_dir}",
-        "Environment=DUET_GATEWAY_ENABLED=true",
-        "Restart=no",
-    )
-    if any(entry not in unit for entry in required):
-        raise DuetControllerError(
-            "The installed DUET controller unit does not match this checkout or the backend "
-            "DUET_CONTROL_DIR. Review the unit and rerun G1 setup; it will not be started."
-        )
-    return unit_path
 
 
-def _duet_systemctl(*arguments: str) -> subprocess.CompletedProcess:
-    try:
-        return subprocess.run(
-            ["systemctl", "--user", *arguments],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise DuetControllerError(f"Could not query the DUET user service: {error}") from error
 
 
-def duet_controller_service_state() -> str:
-    _validated_duet_controller_unit()
-    result = _duet_systemctl("show", DUET_CONTROLLER_UNIT, "--property=ActiveState", "--value")
-    if result.returncode != 0:
-        reloaded = _duet_systemctl("daemon-reload")
-        if reloaded.returncode != 0:
-            detail = (reloaded.stderr or reloaded.stdout).strip()
-            raise DuetControllerError(f"Could not reload the installed DUET unit: {detail}")
-        result = _duet_systemctl("show", DUET_CONTROLLER_UNIT, "--property=ActiveState", "--value")
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
-        raise DuetControllerError(f"Could not read DUET controller service state: {detail}")
-    return result.stdout.strip()
 
 
-def start_duet_controller_service() -> str:
-    state = duet_controller_service_state()
-    if state == "active":
-        return state
-    if state not in {"inactive", "dead"}:
-        raise DuetControllerError(
-            f"DUET controller service is {state or 'in an unknown state'}; inspect its user journal "
-            "instead of retrying startup."
-        )
-    controller_dir = (
-        Path(__file__).resolve().parents[1]
-        / "vendor"
-        / "DUET"
-        / "deploy"
-        / "robots"
-        / "g1_23dof"
-    )
-    _validate_duet_handoff_build(controller_dir)
-    started = _duet_systemctl("start", DUET_CONTROLLER_UNIT)
-    if started.returncode != 0:
-        detail = (started.stderr or started.stdout).strip()
-        raise DuetControllerError(
-            f"Could not start the installed DUET controller service: {detail or 'systemctl failed'}"
-        )
-    state = duet_controller_service_state()
-    if state != "active":
-        raise DuetControllerError(
-            f"DUET controller service start did not reach active state (state: {state or 'unknown'}). "
-            f"Inspect: journalctl --user -u {DUET_CONTROLLER_UNIT}"
-        )
-    return state
 
 
-def stop_duet_controller_service() -> dict:
-    state = duet_controller_service_state()
-    if state == "active":
-        stopped = _duet_systemctl("stop", DUET_CONTROLLER_UNIT)
-        if stopped.returncode != 0:
-            detail = (stopped.stderr or stopped.stdout).strip()
-            raise DuetControllerError(
-                f"Could not stop the DUET controller service: {detail or 'systemctl failed'}"
-            )
-    elif state not in {"inactive", "dead"}:
-        raise DuetControllerError(
-            f"DUET controller service is {state or 'in an unknown state'}; refusing the handoff."
-        )
-
-    state = duet_controller_service_state()
-    if state not in {"inactive", "dead"}:
-        raise DuetControllerError(
-            f"DUET controller service did not become inactive (state: {state or 'unknown'})."
-        )
-    status = duet_controller_status()
-    if (
-        status.get("motionOwner") != "none"
-        or status.get("programActive") is True
-        or status.get("motionActive") is not False
-    ):
-        raise DuetControllerError(
-            "The DUET service is inactive, but the backend cannot confirm released DUET ownership. "
-            "Do not connect or run legacy motion; have an onsite operator inspect the G1 host."
-        )
-    return {
-        "controllerServiceActive": False,
-        "motionOwner": "none",
-        "motionActive": False,
-    }
 
 
-def _validate_duet_handoff_build(controller_dir: Path) -> None:
-    binary = controller_dir / "build" / "g1_ctrl"
-    deploy_include = controller_dir.parents[1] / "include"
-    sources = (
-        controller_dir / "CMakeLists.txt",
-        controller_dir / "main.cpp",
-        deploy_include / "FSM" / "State_Handoff.h",
-        deploy_include / "FSM" / "State_FixStand.h",
-        deploy_include / "FSM" / "State_RLBase.h",
-        deploy_include / "FSM" / "FSMState.h",
-        deploy_include / "FSM" / "CtrlFSM.h",
-        controller_dir / "include" / "Types.h",
-        deploy_include / "unitree_joystick_dsl.hpp",
-        controller_dir / "include" / "DuetCommandGateway.h",
-        deploy_include / "duet_command_gateway.h",
-        deploy_include / "isaaclab" / "envs" / "mdp" / "observations" / "observations.h",
-        controller_dir / "src" / "State_RLBase.cpp",
-        controller_dir / "src" / "DuetCommandGateway.cpp",
-    )
-    if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise DuetControllerError(
-            "The DUET controller binary is missing or not executable. Run the G1 setup installer to build it."
-        )
-    try:
-        newest_source = max(source.stat().st_mtime_ns for source in sources)
-        binary_mtime = binary.stat().st_mtime_ns
-    except OSError as error:
-        raise DuetControllerError(f"Could not verify the DUET no-command handoff build: {error}") from error
-    if binary_mtime < newest_source:
-        raise DuetControllerError(
-            "The DUET controller binary predates one or more current handoff, "
-            "handheld-mapping, or motion-gateway sources. Rebuild it on the G1 host "
-            "with `python3 backend/duet_setup.py --prepare`, then retry Connect. "
-            "No controller was started."
-        )
 
 
 def ensure_sdk_motion_available() -> None:
-    duet_owns_motion, duet_ownership_error = duet_controller_owns_motion()
-    if duet_owns_motion:
-        detail = duet_ownership_error or "DUET owns the G1 motion controller; disconnect DUET before using SDK or ROS motion."
-        raise HTTPException(status_code=409, detail=detail)
-    duet_unit_path = Path.home() / ".config" / "systemd" / "user" / DUET_CONTROLLER_UNIT
-    if duet_unit_path.exists() or duet_unit_path.is_symlink():
-        try:
-            duet_service_state = duet_controller_service_state()
-        except DuetControllerError as error:
-            raise HTTPException(
-                status_code=409,
-                detail=f"DUET service state cannot be verified; refusing SDK motion: {error}",
-            ) from error
-        if duet_service_state not in {"inactive", "dead"}:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"DUET controller service is {duet_service_state or 'in an unknown state'}; "
-                    "stop and verify DUET ownership before using legacy SDK motion."
-                ),
-            )
     operation = active_navigation_operation()
     if operation:
         raise HTTPException(
@@ -1794,26 +1463,16 @@ def init_db():
             scene_objects TEXT NOT NULL DEFAULT '[]',
             planner_waypoints TEXT NOT NULL DEFAULT '[]',
             generated_code TEXT NOT NULL DEFAULT '',
-            duet_code TEXT,
             status TEXT NOT NULL DEFAULT 'approved',
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(username, name)
         )
         """
     )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS duet_motions (
-            motion_id TEXT NOT NULL,
-            username TEXT NOT NULL,
-            name TEXT NOT NULL,
-            code TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (username, motion_id),
-            UNIQUE (username, name)
-        )
-        """
-    )
+    project_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(projects)").fetchall()
+    }
+    # Keep the historical table name so existing Legacy capture data remains in place.
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS duet_arm_recordings (
@@ -1821,6 +1480,10 @@ def init_db():
             username TEXT NOT NULL,
             name TEXT NOT NULL,
             frames TEXT NOT NULL,
+            controller_version TEXT NOT NULL DEFAULT 'legacy',
+            command TEXT NOT NULL DEFAULT '',
+            joint_names TEXT NOT NULL DEFAULT '[]',
+            capture_type TEXT NOT NULL DEFAULT 'motion',
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             captured_at TEXT NOT NULL DEFAULT '',
             low_state_metadata TEXT NOT NULL DEFAULT '{}',
@@ -1869,7 +1532,7 @@ def init_db():
     }
     if "controller_version" not in recording_columns:
         conn.execute(
-            "ALTER TABLE duet_arm_recordings ADD COLUMN controller_version TEXT NOT NULL DEFAULT 'duet'"
+            "ALTER TABLE duet_arm_recordings ADD COLUMN controller_version TEXT NOT NULL DEFAULT ''"
         )
     if "command" not in recording_columns:
         conn.execute(
@@ -1883,10 +1546,6 @@ def init_db():
         conn.execute(
             "ALTER TABLE duet_arm_recordings ADD COLUMN capture_type TEXT NOT NULL DEFAULT 'motion'"
         )
-    conn.execute(
-        "UPDATE duet_arm_recordings SET joint_names = ? WHERE joint_names = '[]'",
-        (json.dumps(DUET_ARM_JOINT_NAMES, separators=(",", ":")),),
-    )
     if "captured_at" not in recording_columns:
         conn.execute(
             "ALTER TABLE duet_arm_recordings ADD COLUMN captured_at TEXT NOT NULL DEFAULT ''"
@@ -1900,18 +1559,11 @@ def init_db():
             "ALTER TABLE duet_arm_recordings ADD COLUMN command_events TEXT NOT NULL DEFAULT '[]'"
         )
     conn.execute(
-        """
-        UPDATE duet_arm_recordings
-        SET captured_at = REPLACE(created_at, ' ', 'T') || 'Z'
-        WHERE captured_at = ''
-        """
-    )
-    conn.execute(
             """
             CREATE TABLE IF NOT EXISTS starter_motions (
                 motion_id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
-                controller_version TEXT NOT NULL CHECK (controller_version IN ('legacy', 'duet')),
+                controller_version TEXT NOT NULL CHECK (controller_version = 'legacy'),
                 code TEXT NOT NULL,
                 created_by TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -1920,11 +1572,6 @@ def init_db():
             )
             """
     )
-    project_columns = {
-        row["name"] for row in conn.execute("PRAGMA table_info(projects)").fetchall()
-    }
-    if "duet_code" not in project_columns:
-        conn.execute("ALTER TABLE projects ADD COLUMN duet_code TEXT")
     if "status" not in project_columns:
         conn.execute(
             "ALTER TABLE projects ADD COLUMN status TEXT NOT NULL DEFAULT 'approved'"
@@ -2074,7 +1721,6 @@ def _migrate_legacy_guest_group(conn: sqlite3.Connection) -> None:
                 ("queue", "student"),
                 ("navigation_operations", "username"),
                 ("lidar_scans", "username"),
-                ("duet_motions", "username"),
                 ("classroom_user_data_versions", "username"),
             ):
                 conn.execute(
@@ -2175,7 +1821,7 @@ def get_starter_motion_codes() -> list[dict]:
         if isinstance(entry, dict)
         and isinstance(entry.get("name"), str)
         and isinstance(entry.get("code"), str)
-        and entry.get("controller_version") in {"legacy", "duet"}
+        and entry.get("controller_version") == "legacy"
     ]
 
 
@@ -2184,7 +1830,7 @@ def list_queue_items():
     rows = conn.execute(
         "SELECT id, student, name, code, status, created_at, controller_version, planner_request, project_snapshot, "
         "result_project_owner, result_project_name "
-        "FROM queue ORDER BY created_at ASC"
+        "FROM queue WHERE controller_version = 'legacy' ORDER BY created_at ASC"
     ).fetchall()
     conn.close()
     items = []
@@ -2238,10 +1884,12 @@ def insert_queue_item(
     student: str,
     name: str,
     code: str,
-    controller_version: Literal["legacy", "duet"] = "legacy",
+    controller_version: Literal["legacy"] = "legacy",
     planner_request: Optional[dict] = None,
     project_snapshot: Optional[dict] = None,
 ):
+    if controller_version != "legacy":
+        raise HTTPException(status_code=400, detail="Only Legacy SDK queue items are supported.")
     item_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
     planner_request_json = (
@@ -2295,7 +1943,7 @@ def clear_queue_items():
 def list_projects_for_user(username: str):
     conn = get_db_connection()
     rows = conn.execute(
-        "SELECT id, username, name, scene_objects, planner_waypoints, generated_code, duet_code, status "
+        "SELECT id, username, name, scene_objects, planner_waypoints, generated_code, status "
         "FROM projects WHERE username = ? ORDER BY updated_at DESC",
         (username,),
     ).fetchall()
@@ -2308,18 +1956,18 @@ def list_all_projects(user: Optional[dict] = None):
     if user is None or user["role"] == "teacher":
         if user is None:
             rows = conn.execute(
-                "SELECT id, username, name, scene_objects, planner_waypoints, generated_code, duet_code, status "
+                "SELECT id, username, name, scene_objects, planner_waypoints, generated_code, status "
                 "FROM projects ORDER BY updated_at DESC"
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT id, username, name, scene_objects, planner_waypoints, generated_code, duet_code, status "
+                "SELECT id, username, name, scene_objects, planner_waypoints, generated_code, status "
                 "FROM projects WHERE status != 'private' OR username = ? ORDER BY updated_at DESC",
                 (user["username"],),
             ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT id, username, name, scene_objects, planner_waypoints, generated_code, duet_code, status "
+            "SELECT id, username, name, scene_objects, planner_waypoints, generated_code, status "
             "FROM projects WHERE status = 'approved' OR username = ? ORDER BY updated_at DESC",
             (user["username"],),
         ).fetchall()
@@ -2338,7 +1986,6 @@ def _serialize_project_row(row: sqlite3.Row) -> dict:
         "generatedCode": generated_code.split("\n", 1)[1]
         if generated_code.startswith("# __PLANNER_META__") and "\n" in generated_code
         else generated_code,
-        "duetCode": row["duet_code"] or "",
         "status": row["status"],
         **_project_planner_metadata(generated_code),
     }
@@ -2385,7 +2032,7 @@ def _project_planner_metadata(code: str) -> dict:
 def get_project_for_user(username: str, name: str = "default"):
     conn = get_db_connection()
     row = conn.execute(
-        "SELECT id, username, name, scene_objects, planner_waypoints, generated_code, duet_code, status "
+        "SELECT id, username, name, scene_objects, planner_waypoints, generated_code, status "
         "FROM projects WHERE username = ? AND name = ?",
         (username, name),
     ).fetchone()
@@ -2401,13 +2048,12 @@ def save_project_for_user(username: str, payload: dict, status: str = "approved"
     conn = get_db_connection()
     conn.execute(
         """
-        INSERT INTO projects (username, name, scene_objects, planner_waypoints, generated_code, duet_code, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO projects (username, name, scene_objects, planner_waypoints, generated_code, status)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(username, name)
         DO UPDATE SET scene_objects = excluded.scene_objects,
                       planner_waypoints = excluded.planner_waypoints,
                       generated_code = excluded.generated_code,
-                      duet_code = COALESCE(excluded.duet_code, projects.duet_code),
                       updated_at = CURRENT_TIMESTAMP
         """,
         (
@@ -2416,7 +2062,6 @@ def save_project_for_user(username: str, payload: dict, status: str = "approved"
             json.dumps(payload.get("sceneObjects", [])),
             json.dumps(payload.get("plannerWaypoints", [])),
             generated_code,
-            payload.get("duetCode"),
             status,
         ),
     )
@@ -2444,7 +2089,7 @@ def save_named_project(user: dict, payload: dict, project_id: Optional[int] = No
                 """
                 UPDATE projects
                 SET name = ?, scene_objects = ?, planner_waypoints = ?, generated_code = ?,
-                    duet_code = ?, status = 'approved', updated_at = CURRENT_TIMESTAMP
+                    status = 'approved', updated_at = CURRENT_TIMESTAMP
                 WHERE id = ?
                 """,
                 (
@@ -2452,7 +2097,6 @@ def save_named_project(user: dict, payload: dict, project_id: Optional[int] = No
                     json.dumps(payload.get("sceneObjects", [])),
                     json.dumps(payload.get("plannerWaypoints", [])),
                     generated_code,
-                    payload.get("duetCode"),
                     project_id,
                 ),
             )
@@ -2481,7 +2125,7 @@ def save_named_project(user: dict, payload: dict, project_id: Optional[int] = No
                 conn.execute(
                     """
                     UPDATE projects
-                    SET scene_objects = ?, planner_waypoints = ?, generated_code = ?, duet_code = ?,
+                    SET scene_objects = ?, planner_waypoints = ?, generated_code = ?,
                         status = 'pending', updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                     """,
@@ -2489,7 +2133,6 @@ def save_named_project(user: dict, payload: dict, project_id: Optional[int] = No
                         json.dumps(payload.get("sceneObjects", [])),
                         json.dumps(payload.get("plannerWaypoints", [])),
                         _annotate_generated_code(payload.get("generatedCode", ""), payload),
-                        payload.get("duetCode"),
                         private_copy["id"],
                     ),
                 )
@@ -2504,8 +2147,8 @@ def save_named_project(user: dict, payload: dict, project_id: Optional[int] = No
                 cursor = conn.execute(
                     """
                     INSERT INTO projects
-                        (username, name, scene_objects, planner_waypoints, generated_code, duet_code, status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                        (username, name, scene_objects, planner_waypoints, generated_code, status)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
                         owner,
@@ -2513,7 +2156,6 @@ def save_named_project(user: dict, payload: dict, project_id: Optional[int] = No
                         json.dumps(payload.get("sceneObjects", [])),
                         json.dumps(payload.get("plannerWaypoints", [])),
                         generated_code,
-                        payload.get("duetCode"),
                         status,
                     ),
                 )
@@ -2527,126 +2169,23 @@ def save_named_project(user: dict, payload: dict, project_id: Optional[int] = No
     raise HTTPException(status_code=409, detail="Could not generate a unique project name.")
 
 
-def _validate_duet_motion_name(name: str) -> str:
-    if not isinstance(name, str):
-        raise HTTPException(status_code=400, detail="Motion name must be text.")
-    normalized = name.strip()
-    if (
-        not normalized
-        or len(normalized) > 40
-        or any(ord(character) < 32 or ord(character) == 127 for character in normalized)
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Motion names must contain 1 to 40 printable characters.",
-        )
-    return normalized
 
 
-def list_duet_motions_for_user(username: str) -> list[dict]:
+
+
+
+
+def list_robot_motion_recordings_for_user(username: str) -> list[dict]:
     conn = get_db_connection()
     rows = conn.execute(
         """
-        SELECT motion_id, name, code, created_at
-        FROM duet_motions
-        WHERE username = ?
-        ORDER BY name COLLATE NOCASE, motion_id
+        SELECT recording_id, name, frames, created_at, captured_at, controller_version, command, joint_names, capture_type, low_state_metadata, command_events
+        FROM duet_arm_recordings
+        WHERE username = ? AND controller_version = 'legacy'
+        ORDER BY name COLLATE NOCASE, recording_id
         """,
         (username,),
     ).fetchall()
-    conn.close()
-    return [
-        {
-            "id": row["motion_id"],
-            "name": row["name"],
-            "code": row["code"],
-            "created_at": row["created_at"],
-        }
-        for row in rows
-    ]
-
-
-def save_duet_motion_for_user(username: str, name: str, code: str) -> dict:
-    normalized_name = _validate_duet_motion_name(name)
-    if not isinstance(code, str) or len(code) > 20_000:
-        raise HTTPException(
-            status_code=400,
-            detail="DUET motion code must be text no longer than 20,000 characters.",
-        )
-    try:
-        commands = parse_duet_program(code)
-    except DuetProgramValidationError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    if not commands:
-        raise HTTPException(status_code=400, detail="Add a supported DUET command before saving.")
-
-    conn = get_db_connection()
-    existing_names = {
-        row["name"].casefold()
-        for row in conn.execute(
-            "SELECT name FROM duet_motions WHERE username = ?",
-            (username,),
-        ).fetchall()
-    }
-    if normalized_name.casefold() in existing_names:
-        conn.close()
-        raise HTTPException(status_code=409, detail=f"A DUET motion named {normalized_name!r} already exists.")
-    if len(existing_names) >= 50:
-        conn.close()
-        raise HTTPException(status_code=409, detail="The DUET motion library is limited to 50 items.")
-
-    ascii_name = normalized_name.encode("ascii", "ignore").decode("ascii").lower()
-    slug = re.sub(r"[^a-z0-9]+", "_", ascii_name).strip("_")[:30]
-    if not slug or not slug[0].isalpha():
-        slug = f"motion_{slug}" if slug else "motion"
-    motion_id = f"{slug}_{uuid.uuid4().hex[:8]}"
-    conn.execute(
-        "INSERT INTO duet_motions (motion_id, username, name, code) VALUES (?, ?, ?, ?)",
-        (motion_id, username, normalized_name, code.strip()),
-    )
-    conn.commit()
-    row = conn.execute(
-        """
-        SELECT motion_id, name, code, created_at
-        FROM duet_motions
-        WHERE username = ? AND motion_id = ?
-        """,
-        (username, motion_id),
-    ).fetchone()
-    conn.close()
-    return {
-        "id": row["motion_id"],
-        "name": row["name"],
-        "code": row["code"],
-        "created_at": row["created_at"],
-    }
-
-
-def list_robot_motion_recordings_for_user(
-    username: str,
-    controller_version: str | None = None,
-) -> list[dict]:
-    conn = get_db_connection()
-    if controller_version:
-        rows = conn.execute(
-            """
-            SELECT recording_id, name, frames, created_at, captured_at, controller_version, command, joint_names, capture_type, low_state_metadata, command_events
-            FROM duet_arm_recordings
-            WHERE username = ? AND controller_version = ?
-            ORDER BY name COLLATE NOCASE, recording_id
-            """,
-            (username, controller_version),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """
-            SELECT recording_id, name, frames, created_at, captured_at, controller_version, command, joint_names, capture_type, low_state_metadata, command_events
-            FROM duet_arm_recordings
-            WHERE username = ?
-            ORDER BY name COLLATE NOCASE, recording_id
-            """,
-            (username,),
-        ).fetchall()
     conn.close()
     return [
         {
@@ -2666,8 +2205,20 @@ def list_robot_motion_recordings_for_user(
     ]
 
 
-def list_duet_arm_recordings_for_user(username: str) -> list[dict]:
-    return list_robot_motion_recordings_for_user(username, "duet")
+def _validate_robot_motion_name(name: str) -> str:
+    if not isinstance(name, str):
+        raise HTTPException(status_code=400, detail="Motion name must be text.")
+    normalized = name.strip()
+    if (
+        not normalized
+        or len(normalized) > 40
+        or any(ord(character) < 32 or ord(character) == 127 for character in normalized)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Motion names must contain 1 to 40 printable characters.",
+        )
+    return normalized
 
 
 def save_robot_motion_recording_for_user(
@@ -2676,22 +2227,18 @@ def save_robot_motion_recording_for_user(
     controller_version: str,
     command: str,
     joint_names: list[str],
-    frames: list[DuetArmRecordingFrame],
+    frames: list[RobotMotionRecordingFrame],
     captured_at: datetime | None = None,
     capture_type: str = "motion",
     low_state_metadata: G1LowStateCaptureMetadata | None = None,
     command_events: List[G1CommandEvent] | None = None,
 ) -> dict:
-    normalized_name = _validate_duet_motion_name(name)
-    if controller_version not in {"legacy", "duet"}:
+    normalized_name = _validate_robot_motion_name(name)
+    if controller_version != "legacy":
         raise HTTPException(status_code=400, detail="Recording controller version is unsupported.")
     if capture_type not in {"motion", "position_calibration"}:
         raise HTTPException(status_code=400, detail="Recording capture type is unsupported.")
-    expected_joint_names = (
-        G1_JOINT_NAMES
-        if capture_type == "position_calibration" or controller_version == "legacy"
-        else DUET_ARM_JOINT_NAMES
-    )
+    expected_joint_names = G1_JOINT_NAMES
     if joint_names != list(expected_joint_names):
         raise HTTPException(status_code=400, detail="Recording joint names do not match the selected controller.")
     maximum_samples = 54001 if capture_type == "position_calibration" else 601
@@ -2923,25 +2470,10 @@ def save_robot_motion_recording_for_user(
     }
 
 
-def save_duet_arm_recording_for_user(
-    username: str,
-    name: str,
-    frames: list[DuetArmRecordingFrame],
-) -> dict:
-    return save_robot_motion_recording_for_user(
-        username,
-        name,
-        "duet",
-        "",
-        list(DUET_ARM_JOINT_NAMES),
-        frames,
-    )
-
-
-def delete_duet_arm_recording_for_user(username: str, recording_id: str) -> bool:
+def delete_robot_motion_recording_for_user(username: str, recording_id: str) -> bool:
     conn = get_db_connection()
     result = conn.execute(
-        "DELETE FROM duet_arm_recordings WHERE username = ? AND recording_id = ?",
+        "DELETE FROM duet_arm_recordings WHERE username = ? AND recording_id = ? AND controller_version = 'legacy'",
         (username, recording_id),
     )
     conn.commit()
@@ -2950,63 +2482,10 @@ def delete_duet_arm_recording_for_user(username: str, recording_id: str) -> bool
     return deleted
 
 
-def expand_duet_motion_calls(code: str, username: str) -> str:
-    if not isinstance(code, str) or len(code) > 20_000:
-        raise DuetProgramValidationError("DUET program must be text no longer than 20,000 characters.")
-    try:
-        tree = ast.parse(code or "", mode="exec")
-    except SyntaxError:
-        return code
 
-    class MotionExpander(ast.NodeTransformer):
-        def visit_Expr(self, node):
-            call = node.value
-            if not (
-                isinstance(call, ast.Call)
-                and isinstance(call.func, ast.Attribute)
-                and isinstance(call.func.value, ast.Name)
-                and call.func.value.id == "duet"
-                and call.func.attr == "saved_motion"
-            ):
-                return self.generic_visit(node)
-            if (
-                len(call.args) != 1
-                or call.keywords
-                or not isinstance(call.args[0], ast.Constant)
-                or not isinstance(call.args[0].value, str)
-                or not re.fullmatch(r"[a-z][a-z0-9_]{0,48}", call.args[0].value)
-            ):
-                raise DuetProgramValidationError(
-                    f"Saved motion call on line {node.lineno} requires one valid motion ID."
-                )
-            motion_id = call.args[0].value
-            conn = get_db_connection()
-            motion = conn.execute(
-                "SELECT code FROM duet_motions WHERE username = ? AND motion_id = ?",
-                (username, motion_id),
-            ).fetchone()
-            if not motion:
-                motion = conn.execute(
-                    "SELECT code FROM starter_motions WHERE motion_id = ? AND controller_version = 'duet'",
-                    (motion_id,),
-                ).fetchone()
-            conn.close()
-            if not motion:
-                raise DuetProgramValidationError(
-                    f"Saved DUET motion {motion_id!r} is not available in this classroom."
-                )
-            try:
-                saved_tree = ast.parse(motion["code"], mode="exec")
-            except SyntaxError as error:
-                raise DuetProgramValidationError("Saved DUET motion contains invalid syntax.") from error
-            return self.visit(saved_tree).body
 
-    expanded = MotionExpander().visit(tree)
-    ast.fix_missing_locations(expanded)
-    expanded_code = ast.unparse(expanded)
-    if len(expanded_code) > 20_000:
-        raise DuetProgramValidationError("Expanded DUET program exceeds 20,000 characters.")
-    return expanded_code
+
+
 
 
 def list_shared_starter_motions(*, published_only: bool = False) -> list[dict]:
@@ -3015,6 +2494,7 @@ def list_shared_starter_motions(*, published_only: bool = False) -> list[dict]:
         """
         SELECT motion_id, name, controller_version, code, created_by, created_at, updated_at
         FROM starter_motions
+        WHERE controller_version = 'legacy'
         ORDER BY controller_version, name COLLATE NOCASE, motion_id
         """
     ).fetchall()
@@ -3079,7 +2559,7 @@ def list_shared_starter_motions(*, published_only: bool = False) -> list[dict]:
 def expand_shared_motion_calls(code: str, controller_version: str) -> str:
     if not isinstance(code, str) or len(code) > 40_000:
         raise HTTPException(status_code=400, detail="Program must be text no longer than 40,000 characters.")
-    if controller_version not in {"legacy", "duet"}:
+    if controller_version != "legacy":
         raise HTTPException(status_code=400, detail="Unsupported controller version.")
 
     def expand(source: str, stack: tuple[str, ...] = ()) -> str:
@@ -3106,7 +2586,7 @@ def expand_shared_motion_calls(code: str, controller_version: str) -> str:
             if (
                 not isinstance(call.func, ast.Attribute)
                 or not isinstance(call.func.value, ast.Name)
-                or call.func.value.id != ("robot" if controller_version == "legacy" else "duet")
+                or call.func.value.id != "robot"
                 or call.func.attr != "shared_motion"
                 or len(call.args) != 1
                 or call.keywords
@@ -3147,7 +2627,7 @@ def expand_shared_motion_calls(code: str, controller_version: str) -> str:
     return expand(code)
 
 
-def _validate_starter_motion_code(name: str, code: str, version: str, username: str) -> tuple[str, str]:
+def _validate_starter_motion_code(name: str, code: str, version: str) -> tuple[str, str]:
     normalized_name = name.strip() if isinstance(name, str) else ""
     if (
         not normalized_name
@@ -3157,14 +2637,12 @@ def _validate_starter_motion_code(name: str, code: str, version: str, username: 
         raise HTTPException(status_code=400, detail="Motion names must contain 1 to 80 printable characters.")
     if not isinstance(code, str) or not code.strip() or len(code) > 20_000:
         raise HTTPException(status_code=400, detail="Motion code must be non-empty text no longer than 20,000 characters.")
+    if version != "legacy":
+        raise HTTPException(status_code=400, detail="Only Legacy SDK starter motions are supported.")
     try:
         expanded = expand_shared_motion_calls(code, version)
-        if version == "duet":
-            expanded = expand_duet_motion_calls(expanded, username)
-            commands = parse_duet_program(expanded)
-        else:
-            commands = parse_robot_program(expanded)
-    except (CommandValidationError, DuetProgramValidationError) as error:
+        commands = parse_robot_program(expanded)
+    except CommandValidationError as error:
         raise HTTPException(status_code=400, detail=f"Motion sequence is invalid: {error}") from error
     if not commands:
         raise HTTPException(status_code=400, detail="Add at least one supported motion command before saving.")
@@ -3177,7 +2655,7 @@ def create_shared_starter_motion(
     version: str,
     username: str,
 ) -> dict:
-    normalized_name, expanded_code = _validate_starter_motion_code(name, code, version, username)
+    normalized_name, expanded_code = _validate_starter_motion_code(name, code, version)
     motion_id = f"sm_{uuid.uuid4().hex}"
     conn = get_db_connection()
     try:
@@ -3226,15 +2704,14 @@ def save_unique_project_for_user(
             candidate = base_name if suffix == 1 else f"{base_name} ({suffix})"
             try:
                 conn.execute(
-                    "INSERT INTO projects (username, name, scene_objects, planner_waypoints, generated_code, duet_code) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO projects (username, name, scene_objects, planner_waypoints, generated_code) "
+                    "VALUES (?, ?, ?, ?, ?)",
                     (
                         username,
                         candidate,
                         json.dumps(payload.get("sceneObjects", [])),
                         json.dumps(payload.get("plannerWaypoints", [])),
                         generated_code,
-                        payload.get("duetCode"),
                     ),
                 )
                 if queue_item_id:
@@ -3529,7 +3006,6 @@ def update_starter_motion(
         request.name,
         request.code,
         existing["controller_version"],
-        user["username"],
     )
     conn = get_db_connection()
     try:
@@ -3593,7 +3069,10 @@ def delete_starter_motion(motion_id: str, user: dict = Depends(auth_required)):
     if user["role"] != "teacher":
         raise HTTPException(status_code=403, detail="Teacher role required")
     conn = get_db_connection()
-    result = conn.execute("DELETE FROM starter_motions WHERE motion_id = ?", (motion_id,))
+    result = conn.execute(
+        "DELETE FROM starter_motions WHERE motion_id = ? AND controller_version = 'legacy'",
+        (motion_id,),
+    )
     conn.commit()
     conn.close()
     if result.rowcount == 0:
@@ -3719,7 +3198,6 @@ def _validated_project_snapshot(value: Optional[dict]) -> Optional[dict]:
         "sceneObjects",
         "plannerWaypoints",
         "generatedCode",
-        "duetCode",
         "plannerMode",
         "plannerLabel",
         "plannerVariants",
@@ -3735,7 +3213,7 @@ def _validated_project_snapshot(value: Optional[dict]) -> Optional[dict]:
         raise HTTPException(status_code=400, detail="Project scene objects are invalid.")
     if not isinstance(waypoints, list) or len(waypoints) > 200 or any(not isinstance(item, dict) for item in waypoints):
         raise HTTPException(status_code=400, detail="Project planner waypoints are invalid.")
-    for field in ("generatedCode", "duetCode", "plannerLabel"):
+    for field in ("generatedCode", "plannerLabel"):
         field_value = value.get(field, "")
         if not isinstance(field_value, str) or len(field_value) > 40000:
             raise HTTPException(status_code=400, detail=f"Project {field} is invalid or too large.")
@@ -3761,7 +3239,6 @@ def _validated_project_snapshot(value: Optional[dict]) -> Optional[dict]:
         "sceneObjects": scene_objects,
         "plannerWaypoints": waypoints,
         "generatedCode": value.get("generatedCode", ""),
-        "duetCode": value.get("duetCode", ""),
         "plannerMode": mode,
         "plannerLabel": value.get("plannerLabel", ""),
         "plannerVariants": variants,
@@ -3909,6 +3386,8 @@ def run_next(request: QueueRunRequest, user: dict = Depends(auth_required)):
                 status_code=404,
                 detail="The approved queue item is not waiting, paused, failed, or previously completed.",
             )
+        if item["controller_version"] != "legacy":
+            raise HTTPException(status_code=409, detail="Queue item uses an unsupported robot controller.")
         planner_request = item.get("planner_request") or {}
         if planner_request.get("planner_mode") == "sensor_corrected":
             if item["controller_version"] != "legacy":
@@ -3941,7 +3420,6 @@ def run_next(request: QueueRunRequest, user: dict = Depends(auth_required)):
                             "sceneObjects": snapshot.get("sceneObjects", []),
                             "plannerWaypoints": planner_request.get("planner_waypoints", []),
                             "generatedCode": corrected_code,
-                            "duetCode": snapshot.get("duetCode", ""),
                             "plannerMode": "sensor_corrected",
                             "plannerLabel": project_label,
                             "plannerVariants": {
@@ -3987,40 +3465,20 @@ def run_next(request: QueueRunRequest, user: dict = Depends(auth_required)):
             item["status"] = "completed" if result.get("status") == "completed" else "running"
             set_queue_item_status(item["id"], item["status"])
             return {"status": item["status"], "item": item, "operation": result}
-        if item["controller_version"] not in {"legacy", "duet"}:
-            raise HTTPException(status_code=409, detail="Queue item uses an unsupported robot controller.")
         set_queue_item_status(item["id"], "running")
         item["status"] = "running"
         try:
-            if item["controller_version"] == "duet":
-                with _MOTION_START_LOCK:
-                    if active_navigation_operation() or active_lidar_scan() or robot_status().get("running"):
-                        raise HTTPException(status_code=409, detail="Another robot operation currently owns motion.")
-                    shared_code = expand_shared_motion_calls(item["code"], "duet")
-                    expanded_code = expand_duet_motion_calls(shared_code, user["username"])
-                    result = execute_duet_program(
-                        expanded_code,
-                        safe_mode=teacher_safe_mode_enabled(user["username"]),
-                        safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
-                    )
-            else:
-                with _MOTION_START_LOCK:
-                    ensure_sdk_motion_available()
-                    result = execute_robot_program(
-                        expand_shared_motion_calls(item["code"], "legacy"),
-                        arm_motion_provider=get_published_arm_workspace,
-                        safe_mode=teacher_safe_mode_enabled(user["username"]),
-                        safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
-                    )
+            with _MOTION_START_LOCK:
+                ensure_sdk_motion_available()
+                result = execute_robot_program(
+                    expand_shared_motion_calls(item["code"], "legacy"),
+                    arm_motion_provider=get_published_arm_workspace,
+                    safe_mode=teacher_safe_mode_enabled(user["username"]),
+                    safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
+                )
         except HTTPException as error:
             set_queue_status_after_motion_error(item["id"], error)
             raise
-        except DuetProgramValidationError as error:
-            set_queue_item_status(item["id"], "failed")
-            raise HTTPException(status_code=400, detail=str(error)) from error
-        except DuetControllerError as error:
-            set_queue_item_status(item["id"], "queued")
-            raise HTTPException(status_code=503, detail=str(error)) from error
         item["status"] = "paused" if result.get("status") == "stopped" else "completed"
         set_queue_item_status(item["id"], item["status"])
         return {"status": item["status"], "item": item, "process": result}
@@ -4358,7 +3816,6 @@ def _reset_classroom_group_data(group_number: int, remove_accounts: bool = False
             ("queue", "student"),
             ("navigation_operations", "username"),
             ("lidar_scans", "username"),
-            ("duet_motions", "username"),
         ):
             cursor = conn.execute(
                 f"DELETE FROM {table} WHERE {owner_column} IN ({placeholders})",
@@ -6090,293 +5547,22 @@ def get_robot_pose(response: Response, user: dict = Depends(auth_required)):
     }
 
 
-@app.post("/api/duet/connect")
-def duet_connect(user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    if not _MOTION_START_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Another robot motion operation is starting.")
-    try:
-        sdk_status = robot_status()
-        if sdk_status.get("running"):
-            raise HTTPException(status_code=409, detail="Stop the active SDK robot program before connecting DUET.")
-        current = duet_controller_status()
-        if current.get("controlLease") and current.get("ready") and current.get("motionOwner") == "duet":
-            return current
-        if current.get("programActive"):
-            raise HTTPException(status_code=409, detail="Stop the active DUET program before connecting.")
-        if active_navigation_operation():
-            raise HTTPException(status_code=409, detail="ROS navigation owns locomotion; stop it before connecting DUET.")
-        scan = active_lidar_scan()
-        if scan:
-            raise HTTPException(
-                status_code=409,
-                detail=f"LiDAR scan {scan['job_id']} is capturing the room; stop it before connecting DUET.",
-            )
-        if current.get("motionOwner") == "unknown":
-            service_state = duet_controller_service_state()
-            if service_state == "active":
-                return {
-                    **current,
-                    "status": "service_active_gateway_unavailable",
-                    "operatorActionRequired": True,
-                    "message": (
-                        "The DUET controller service is already running, but its motion gateway "
-                        "is unavailable and its controller startup state cannot be verified. "
-                        "Do not send commands or attempt a mode transition based on this status. "
-                        "Have an onsite operator verify the controller build, service logs, and "
-                        "the robot's physical state before taking further action."
-                    ),
-                }
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    current.get("error")
-                    or "DUET ownership is unknown; refusing to connect or change controller ownership."
-                ),
-            )
-        if current.get("motionOwner") == "duet":
-            if current.get("ready") is not True:
-                raise HTTPException(
-                    status_code=409,
-                    detail="DUET owns the low-command channel, but its gateway is not ready; refusing a controller transition.",
-                )
-            return connect_duet_controller()
-        if current.get("motionOwner") not in {"none", None}:
-            raise HTTPException(
-                status_code=409,
-                detail="DUET controller ownership is not confirmed released; refusing to connect.",
-            )
-
-        service_state = duet_controller_service_state()
-        service_started = False
-        if service_state in {"inactive", "dead"}:
-            start_duet_controller_service()
-            service_started = True
-        elif service_state != "active":
-            raise HTTPException(
-                status_code=409,
-                detail=f"DUET controller service is {service_state or 'in an unknown state'}; inspect its journal.",
-            )
-
-        current = duet_controller_status()
-        if current.get("motionOwner") in {"unknown", "none"}:
-            return {
-                **current,
-                "status": "service_active_gateway_unavailable",
-                "operatorActionRequired": True,
-                "message": (
-                    (
-                        "The DUET controller service started in its no-command handoff state. "
-                        "It did not publish low-level commands or change the FSM. Do not switch to "
-                        "FixStand if the robot is already in Velocity. Leave it there and press Connect "
-                        "again when the gateway is ready. A missing gateway does not establish the "
-                        "robot's actual FSM or posture. Do not attempt a mode transition based only on "
-                        "this status. A qualified onsite operator must verify the controller and robot "
-                        "state and follow the model-specific procedure before deciding whether "
-                        "FixStand then Velocity is appropriate."
-                        if service_started
-                        else "The DUET controller service is active, but its command gateway is unavailable "
-                        "and its startup state cannot be verified. Do not attempt a mode transition based "
-                        "on this status; have an onsite operator verify the controller build, logs, and "
-                        "robot's physical state."
-                    )
-                ),
-            }
-        if current.get("ready") is not True:
-            raise HTTPException(status_code=409, detail=current.get("error") or "DUET gateway is not ready.")
-        return connect_duet_controller()
-    except DuetProgramValidationError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    except DuetControllerError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
-    finally:
-        _MOTION_START_LOCK.release()
 
 
-@app.post("/api/duet/disconnect")
-def duet_disconnect(user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    if not _MOTION_START_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Another robot motion operation is starting.")
-    try:
-        if active_navigation_operation() or active_lidar_scan():
-            raise HTTPException(
-                status_code=409,
-                detail="A navigation route or scan owns locomotion; stop and confirm it before disconnecting DUET.",
-            )
-        return disconnect_duet_controller()
-    except DuetControllerError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
-    finally:
-        _MOTION_START_LOCK.release()
 
 
-@app.post("/api/duet/handoff-to-legacy")
-def duet_handoff_to_legacy(
-    request: DuetLegacyHandoffRequest,
-    user: dict = Depends(auth_required),
-):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    if request.operator_confirmed_passive is not True:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Before switching, an onsite operator must verify the G1 is stable and press L1+A "
-                "to select DUET's damped Passive state (not zero torque). "
-                "The backend cannot verify physical stability or Passive state."
-            ),
-        )
-    if not _MOTION_START_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Another robot motion operation is starting.")
-    try:
-        sdk_status = robot_status()
-        if sdk_status.get("running"):
-            raise HTTPException(status_code=409, detail="Stop the active legacy SDK program before switching controllers.")
-        duet_status = duet_controller_status()
-        if duet_status.get("programActive") is True or duet_status.get("motionActive") is True:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "DUET still reports an active program or motion. Stop it and have the onsite operator "
-                    "verify the robot is stable and in Passive before retrying."
-                ),
-            )
-        if active_navigation_operation():
-            raise HTTPException(status_code=409, detail="Stop and confirm the active navigation operation before switching controllers.")
-        scan = active_lidar_scan()
-        if scan:
-            raise HTTPException(
-                status_code=409,
-                detail=f"LiDAR scan {scan['job_id']} is active; stop it before switching controllers.",
-            )
-        try:
-            handoff = stop_duet_controller_service()
-        except DuetControllerError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        return {
-            "status": "handoff_complete",
-            **handoff,
-            "operatorConfirmedPassive": True,
-            "physicalPassiveVerified": False,
-        }
-    finally:
-        _MOTION_START_LOCK.release()
 
 
-@app.get("/api/duet/status")
-def get_duet_status(response: Response, user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    response.headers["Cache-Control"] = "no-store, max-age=0"
-    status = duet_controller_status()
-    unit_path = Path.home() / ".config" / "systemd" / "user" / DUET_CONTROLLER_UNIT
-    if not unit_path.exists() and not unit_path.is_symlink():
-        return {**status, "controllerServiceActive": False}
-    try:
-        service_state = duet_controller_service_state()
-    except DuetControllerError as error:
-        return {
-            **status,
-            "controllerServiceActive": None,
-            "controllerServiceError": str(error),
-        }
-    return {
-        **status,
-        "controllerServiceActive": service_state not in {"inactive", "dead"},
-    }
 
 
-@app.post("/api/duet/run")
-def run_duet_code(request: DuetProgramRequest, user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    if not _MOTION_START_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Another robot motion operation is starting.")
-    try:
-        if active_navigation_operation():
-            raise HTTPException(status_code=409, detail="ROS navigation owns locomotion; stop it before running DUET.")
-        scan = active_lidar_scan()
-        if scan:
-            raise HTTPException(
-                status_code=409,
-                detail=f"LiDAR scan {scan['job_id']} is capturing the room; stop it before running DUET.",
-            )
-        if robot_status().get("running"):
-            raise HTTPException(status_code=409, detail="An SDK robot program is already running.")
-        shared_code = expand_shared_motion_calls(request.code, "duet")
-        expanded_code = expand_duet_motion_calls(shared_code, user["username"])
-        return execute_duet_program(
-            expanded_code,
-            safe_mode=teacher_safe_mode_enabled(user["username"]),
-            safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
-        )
-    except DuetProgramValidationError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    except DuetControllerError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
-    finally:
-        _MOTION_START_LOCK.release()
 
 
-@app.post("/api/duet/fsm-transition")
-def run_duet_fsm_transition(
-    request: DuetFsmTransitionRequest,
-    user: dict = Depends(auth_required),
-):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    if not _MOTION_START_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Another robot operation is active.")
-    try:
-        if active_navigation_operation():
-            raise HTTPException(status_code=409, detail="Stop ROS navigation before changing the DUET FSM.")
-        scan = active_lidar_scan()
-        if scan:
-            raise HTTPException(
-                status_code=409,
-                detail=f"LiDAR scan {scan['job_id']} is capturing the room; stop it before changing the DUET FSM.",
-            )
-        if robot_status().get("running"):
-            raise HTTPException(status_code=409, detail="Stop the active SDK program before changing the DUET FSM.")
-        status = duet_controller_status()
-        if status.get("programActive") is True:
-            raise HTTPException(status_code=409, detail="Stop the active DUET program before changing its FSM.")
-        if status.get("currentFsmId") != request.expected_fsm_id:
-            raise HTTPException(status_code=409, detail="The DUET FSM changed; refresh its status before trying again.")
-        try:
-            return request_duet_fsm_transition(
-                request.target,
-                request.expected_fsm_id,
-                request.operator_confirmed_stable,
-            )
-        except DuetControllerError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-    finally:
-        _MOTION_START_LOCK.release()
 
 
-@app.get("/api/duet/motions")
-def get_duet_motions(user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    return {"motions": list_duet_motions_for_user(user["username"])}
 
 
-@app.post("/api/duet/motions")
-def create_duet_motion(request: DuetMotionSaveRequest, user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    return {"motion": save_duet_motion_for_user(user["username"], request.name, request.code)}
 
 
-@app.get("/api/duet/recordings")
-def get_duet_arm_recordings(user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    return {"recordings": list_duet_arm_recordings_for_user(user["username"])}
 
 
 @app.get("/api/robot/recordings")
@@ -6409,135 +5595,27 @@ def create_robot_motion_recording(
 @app.delete("/api/robot/recordings/{recording_id}")
 def delete_robot_motion_recording(recording_id: str, user: dict = Depends(auth_required)):
     _require_teacher(user)
-    if not delete_duet_arm_recording_for_user(user["username"], recording_id):
+    if not delete_robot_motion_recording_for_user(user["username"], recording_id):
         raise HTTPException(status_code=404, detail="Recorded motion not found.")
     return {"deleted": True}
 
 
-@app.post("/api/duet/recordings")
-def create_duet_arm_recording(
-    request: DuetArmRecordingSaveRequest,
-    user: dict = Depends(auth_required),
-):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    recording = save_duet_arm_recording_for_user(user["username"], request.name, request.frames)
-    return {"recording": recording}
 
 
-@app.delete("/api/duet/recordings/{recording_id}")
-def delete_duet_arm_recording(recording_id: str, user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    if not delete_duet_arm_recording_for_user(user["username"], recording_id):
-        raise HTTPException(status_code=404, detail="Recorded motion not found.")
-    return {"deleted": True}
 
 
-@app.post("/api/duet/stop")
-def stop_duet_code(user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    try:
-        return stop_duet_controller()
-    except DuetControllerError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
 
 
-@app.get("/api/duet/commissioning")
-def get_duet_commissioning(user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    try:
-        return duet_commissioning_status()
-    except DuetControllerError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
 
 
-@app.get("/api/duet/commissioning/evidence")
-def get_duet_commissioning_evidence(user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    try:
-        return duet_commissioning_evidence()
-    except DuetControllerError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
 
 
-@app.post("/api/duet/commissioning/start")
-def start_duet_commissioning_route(user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    if not _MOTION_START_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Another robot motion operation is starting.")
-    try:
-        if active_navigation_operation():
-            raise HTTPException(status_code=409, detail="Stop ROS navigation before starting DUET commissioning.")
-        if active_lidar_scan():
-            raise HTTPException(status_code=409, detail="Stop LiDAR scanning before starting DUET commissioning.")
-        if robot_status().get("running"):
-            raise HTTPException(status_code=409, detail="Stop the legacy SDK program before DUET commissioning.")
-        return start_duet_commissioning(user["username"])
-    except DuetProgramValidationError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    except DuetControllerError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    finally:
-        _MOTION_START_LOCK.release()
 
 
-@app.post("/api/duet/commissioning/step")
-def run_duet_commissioning_route(request: DuetCommissioningStepRequest, user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    if not _MOTION_START_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Another robot motion operation is starting.")
-    try:
-        if active_navigation_operation():
-            raise HTTPException(status_code=409, detail="Stop ROS navigation before running a DUET test step.")
-        if active_lidar_scan():
-            raise HTTPException(status_code=409, detail="Stop LiDAR scanning before running a DUET test step.")
-        if robot_status().get("running"):
-            raise HTTPException(status_code=409, detail="Stop the legacy SDK program before running a DUET test step.")
-        return run_duet_commissioning_step(request.step_index)
-    except DuetProgramValidationError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    except DuetControllerError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    finally:
-        _MOTION_START_LOCK.release()
 
 
-@app.post("/api/duet/commissioning/review")
-def review_duet_commissioning_route(
-    request: DuetCommissioningReviewRequest,
-    user: dict = Depends(auth_required),
-):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    try:
-        return review_duet_commissioning_step(
-            request.step_index,
-            request.passed,
-            request.observed,
-            user["username"],
-            request.observed_result,
-            notes=request.notes,
-        )
-    except DuetProgramValidationError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    except DuetControllerError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
-@app.post("/api/duet/commissioning/abort")
-def abort_duet_commissioning_route(user: dict = Depends(auth_required)):
-    if user["role"] != "teacher":
-        raise HTTPException(status_code=403, detail="Teacher role required")
-    try:
-        return abort_duet_commissioning(user["username"])
-    except DuetControllerError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 def _require_teacher(user):
@@ -7609,7 +6687,7 @@ def start_navigation(request: NavigationStartRequest, user: dict = Depends(auth_
 def preview_navigation_route(request: NavigationStartRequest, user: dict = Depends(auth_required)):
     if active_navigation_operation() or active_lidar_scan():
         raise HTTPException(status_code=409, detail="A route preview is unavailable while navigation owns locomotion.")
-    if robot_status().get("running") or duet_controller_status().get("programActive"):
+    if robot_status().get("running"):
         raise HTTPException(status_code=409, detail="Stop the active robot program before requesting a route preview.")
     try:
         static_map_snapshot = None
@@ -7742,7 +6820,6 @@ def get_navigation_operation(operation_id: str, user: dict = Depends(auth_requir
                         "sceneObjects": snapshot.get("sceneObjects", []),
                         "plannerWaypoints": waypoints,
                         "generatedCode": generated_code,
-                        "duetCode": snapshot.get("duetCode", ""),
                         "plannerMode": "autonomous",
                         "plannerLabel": project_label,
                         "plannerVariants": {"corrected": generated_code, "final": generated_code},
@@ -7834,12 +6911,6 @@ def navigation_motion_velocity(
             _verify_pinned_navigation_mode(pin["controller_mode"])
             if pin["controller_mode"] == "legacy":
                 result = navigation_set_velocity(request.vx, request.vyaw)
-            elif pin["controller_mode"] == "duet":
-                result = duet_navigation_move(
-                    request.vx,
-                    request.vyaw,
-                    hardware_acceptance_verified=True,
-                )
             else:
                 raise HTTPException(status_code=503, detail="Pinned navigation controller mode is invalid.")
             return {**result, "operation_id": operation_id, "controller_mode": pin["controller_mode"]}

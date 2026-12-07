@@ -315,7 +315,7 @@ class NavigationGatewayScanTests(unittest.TestCase):
         self.assertFalse(controller_ownership_ready("other_controller", True, True))
         self.assertFalse(controller_ownership_ready("nav2_via_legacy_sdk", False, True))
         self.assertFalse(controller_ownership_ready("nav2_via_single_unitree_bridge", True, True))
-        self.assertTrue(controller_ownership_ready("nav2_via_duet_controller", True, True))
+        self.assertFalse(controller_ownership_ready("other_controller", True, True))
 
 
 if __name__ == "__main__":

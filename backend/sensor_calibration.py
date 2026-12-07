@@ -16,14 +16,9 @@ DEFAULT_URDF_PATH = os.path.join(
     "g1_23dof.urdf.txt",
 )
 DEFAULT_GEOMETRY_PATH = os.path.join(
-    REPO_ROOT,
-    "vendor",
-    "DUET",
-    "src",
-    "assets",
-    "robots",
-    "unitree_g1",
-    "xmls",
+    os.path.dirname(__file__),
+    "static",
+    "g1",
     "g1_23dof.xml",
 )
 FALLBACK_GEOMETRY_PATH = os.path.join(

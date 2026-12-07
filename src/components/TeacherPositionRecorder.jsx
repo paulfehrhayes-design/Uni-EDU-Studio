@@ -6,10 +6,7 @@ import {
   downloadG1MotionRecording,
   downloadG1MotionRecordings,
 } from '../sim/g1RecordingExport.js';
-import {
-  validateDuetPositionCapture,
-  validateLegacyPositionCapture,
-} from '../sim/g1PositionCaptureCommands.js';
+import { validateLegacyPositionCapture } from '../sim/g1PositionCaptureCommands.js';
 import {
   scheduleNextPositionCaptureSample,
   selectPositionCapturePose,
@@ -35,30 +32,12 @@ const RATE_SWEEP_PHASE_MAX_SECONDS = 8;
 const RATE_SWEEP_MAX_ATTEMPTS = 2;
 const RATE_SWEEP_TIMEOUT_SECONDS = 120;
 
-function isDuetReady(status) {
-  return status?.ready === true
-    && status.connected === true
-    && status.controlLease === true
-    && status.capabilities?.includes('arm_feedback')
-    && Array.isArray(status.measuredJoints)
-    && status.measuredJoints.length === 10
-    && status.measuredJoints.every(Number.isFinite);
-}
-
-function isDuetIdle(status) {
-  return isDuetReady(status)
-    && status.programActive === false
-    && status.motionActive === false;
-}
-
 function isLegacyIdle(status) {
   return status?.sdkAvailable === true && status.running === false;
 }
 
-function hasLocomotionCapability(status, controllerVersion) {
-  return controllerVersion === 'duet'
-    ? status?.capabilities?.includes('base_velocity') === true
-    : status?.capabilities?.locomotion === true;
+function hasLocomotionCapability(status) {
+  return status?.capabilities?.locomotion === true;
 }
 
 function hasCompleteG1JointSample(sample) {
@@ -158,16 +137,12 @@ function captureFilename(name) {
   return `${safeName || 'g1-position-capture'}.json`;
 }
 
-function defaultCommand(controllerVersion) {
-  return controllerVersion === 'duet'
-    ? 'duet.walk(1)\nduet.turn_left(1)'
-    : 'robot.walktime(1)\nrobot.turn("left", 90)';
+function defaultCommand() {
+  return 'robot.walktime(1)\nrobot.turn("left", 90)';
 }
 
-function rateSweepCommand(controllerVersion) {
-  return controllerVersion === 'duet'
-    ? 'duet.walk(1)\nduet.backward(1)'
-    : 'robot.walktime(1)\nrobot.backwardtime(1)';
+function rateSweepCommand() {
+  return 'robot.walktime(1)\nrobot.backwardtime(1)';
 }
 
 function wait(milliseconds) {
@@ -271,7 +246,6 @@ function summarizeRateSweepPhase(readings, targetHz) {
 
 export default function TeacherPositionRecorder({
   connection,
-  controllerVersion,
   onBusyChange,
   onPreview,
   selectedRecordingId = null,
@@ -282,10 +256,10 @@ export default function TeacherPositionRecorder({
   const [isReady, setIsReady] = useState(false);
   const [readinessMessage, setReadinessMessage] = useState('Checking robot and full-body sensor feedback…');
   const [name, setName] = useState('');
-  const [code, setCode] = useState(() => defaultCommand(controllerVersion));
+  const [code, setCode] = useState(defaultCommand);
   const [confirmClearArea, setConfirmClearArea] = useState(false);
   const [captureLowState, setCaptureLowState] = useState(false);
-  const useLocomotionSeries = controllerVersion === 'legacy';
+  const useLocomotionSeries = true;
   const [selectedCalibrationBatchIndex, setSelectedCalibrationBatchIndex] = useState(0);
   const [isStarting, setIsStarting] = useState(false);
   const [isCapturing, setIsCapturing] = useState(false);
@@ -304,10 +278,10 @@ export default function TeacherPositionRecorder({
   const stopFailureRef = useRef(null);
 
   useEffect(() => {
-    setCode(defaultCommand(controllerVersion));
+    setCode(defaultCommand());
     setConfirmClearArea(false);
     setCaptureLowState(false);
-  }, [controllerVersion]);
+  }, []);
 
   useEffect(() => {
     onBusyChange(isStarting || isCapturing || isStopping || isMeasuringRates);
@@ -347,17 +321,13 @@ export default function TeacherPositionRecorder({
         ]);
         if (!active) return;
         const pose = selectPositionCapturePose(poseSnapshot);
-        const controllerIdle = controllerVersion === 'duet'
-          ? isDuetIdle(status)
-          : isLegacyIdle(status);
+        const controllerIdle = isLegacyIdle(status);
         const jointFeedbackReady = hasCompleteG1JointSample(jointSample);
         setIsReady(controllerIdle && jointFeedbackReady && !blockedByOtherMotion);
         setReadinessMessage(blockedByOtherMotion
           ? 'Another robot operation is active; finish it before starting a capture.'
           : !controllerIdle
-          ? controllerVersion === 'duet'
-            ? 'Connect an idle DUET v2 controller with fresh arm feedback before starting a capture.'
-            : 'Connect an idle legacy SDK robot before starting a capture.'
+          ? 'Connect an idle legacy SDK robot before starting a capture.'
           : !jointFeedbackReady
             ? 'Fresh, complete 23-joint ROS telemetry is unavailable.'
             : `Ready to capture ${pose.frame_id} → ${pose.base_frame} ${pose.source} pose and all 23 measured joints.`);
@@ -375,7 +345,7 @@ export default function TeacherPositionRecorder({
       active = false;
       window.clearInterval(timer);
     };
-  }, [connection, controllerVersion, isCapturing, isMeasuringRates, blockedByOtherMotion]);
+  }, [connection, isCapturing, isMeasuringRates, blockedByOtherMotion]);
 
   const handleMeasureSensorRates = async () => {
     if (isStarting || isCapturing || isStopping || isMeasuringRates) return;
@@ -393,19 +363,15 @@ export default function TeacherPositionRecorder({
 
     setIsMeasuringRates(true);
     try {
-      const sweepCommand = rateSweepCommand(controllerVersion);
-      const captureProgram = controllerVersion === 'duet'
-        ? validateDuetPositionCapture('G1 sensor-rate sweep', sweepCommand)
-        : validateLegacyPositionCapture('G1 sensor-rate sweep', sweepCommand);
+      const sweepCommand = rateSweepCommand();
+      const captureProgram = validateLegacyPositionCapture('G1 sensor-rate sweep', sweepCommand);
       const initialStatus = await connection.status();
-      const idle = controllerVersion === 'duet'
-        ? isDuetIdle(initialStatus)
-        : isLegacyIdle(initialStatus);
+      const idle = isLegacyIdle(initialStatus);
       if (!idle) {
         throw new Error('Connect the selected controller and stop all active motion before starting a rate sweep.');
       }
       if (
-        !hasLocomotionCapability(initialStatus, controllerVersion)
+        !hasLocomotionCapability(initialStatus)
         || !captureProgram.usesLocomotion
       ) {
         throw new Error('The selected controller must be ready for locomotion before starting a rate sweep.');
@@ -445,7 +411,7 @@ export default function TeacherPositionRecorder({
           let phaseTimeoutReached = false;
           let nextRequestAt = attemptStartedAt;
           const runPromise = connection.run(captureProgram.code, {
-            prepareLocomotion: controllerVersion === 'legacy' && captureProgram.usesLocomotion,
+            prepareLocomotion: captureProgram.usesLocomotion,
           }).then(
             (result) => {
               runResult = result;
@@ -609,7 +575,7 @@ export default function TeacherPositionRecorder({
         format: 'uni-edu-studio/g1-sensor-rate-sweep',
         version: 1,
         started_at: startedAtIso,
-        controller_version: controllerVersion,
+        controller_version: 'legacy',
         commanded_motion: true,
         movement_program: captureProgram.code,
         movement_cycle_count: runResults.length,
@@ -645,7 +611,7 @@ export default function TeacherPositionRecorder({
   const handleRunAndCapture = async (event) => {
     event.preventDefault();
     if (startingRef.current || isCapturing || isStopping || isMeasuringRates) return;
-    const includeLowStateCapture = controllerVersion === 'legacy' && captureLowState;
+    const includeLowStateCapture = captureLowState;
     setError('');
     setMessage('');
     setSampleCount(0);
@@ -672,9 +638,6 @@ export default function TeacherPositionRecorder({
     let firstJointSample;
     try {
       if (useLocomotionSeries) {
-        if (controllerVersion !== 'legacy') {
-          throw new Error('The selected section is available only through the validated Legacy SDK command mappings.');
-        }
         const batch = buildG1LocomotionCalibrationSeries().batches[selectedCalibrationBatchIndex];
         captureBatches = [{
           ...validateLegacyPositionCapture(name.trim() || 'G1 locomotion calibration', batch.code),
@@ -689,20 +652,16 @@ export default function TeacherPositionRecorder({
           usesLocomotion: true,
         };
       } else {
-        captureProgram = controllerVersion === 'duet'
-          ? validateDuetPositionCapture(name, code)
-          : validateLegacyPositionCapture(name, code);
+        captureProgram = validateLegacyPositionCapture(name, code);
       }
       initialStatus = await connection.status();
-      const idle = controllerVersion === 'duet'
-        ? isDuetIdle(initialStatus)
-        : isLegacyIdle(initialStatus);
+      const idle = isLegacyIdle(initialStatus);
       if (!idle) {
         throw new Error('Connect the selected controller and stop all active motion before starting a capture.');
       }
       if (
         captureProgram.usesLocomotion
-        && !hasLocomotionCapability(initialStatus, controllerVersion)
+        && !hasLocomotionCapability(initialStatus)
       ) {
         throw new Error('The selected controller does not report locomotion capability for this command sequence.');
       }
@@ -790,9 +749,9 @@ export default function TeacherPositionRecorder({
       : null);
     setMessage(useLocomotionSeries
       ? `Preparing walking-ready posture, then starting selected calibration section: ${captureBatches[0].label}.`
-      : controllerVersion === 'legacy' && captureProgram.usesLocomotion
+      : captureProgram.usesLocomotion
         ? 'Preparing walking-ready posture if needed, then running the approved Legacy SDK sequence while recording pose and all 23 joints.'
-        : `Running the approved ${controllerVersion === 'duet' ? 'DUET' : 'legacy SDK'} sequence while recording pose and all 23 joints.`);
+        : 'Running the approved legacy SDK sequence while recording pose and all 23 joints.');
 
     let runSettled = false;
     let samplingError = null;
@@ -847,15 +806,15 @@ export default function TeacherPositionRecorder({
     const executeCaptureProgram = async () => {
       if (!captureBatches) {
         return connection.run(captureProgram.code, {
-          prepareLocomotion: controllerVersion === 'legacy' && captureProgram.usesLocomotion,
-          includeCommandEvents: controllerVersion === 'legacy',
+          prepareLocomotion: captureProgram.usesLocomotion,
+          includeCommandEvents: true,
         });
       }
       const batch = captureBatches[0];
       await prepareCaptureSection(batch);
       return connection.run(batch.code, {
         prepareLocomotion: true,
-        includeCommandEvents: controllerVersion === 'legacy',
+        includeCommandEvents: true,
       });
     };
     const addSample = (pose, jointSample) => {
@@ -945,7 +904,7 @@ export default function TeacherPositionRecorder({
       const command = `${section.batch.code}\n\n# Calibration section: ${section.batch.label}`;
       const saved = await connection.saveRecording({
         name: savedName,
-        controller_version: controllerVersion,
+        controller_version: 'legacy',
         capture_type: 'position_calibration',
         command: partial ? `${command}\n\n# Partial recording: ${reason}` : command,
         joint_names: firstJointSample.jointNames,
@@ -983,7 +942,7 @@ export default function TeacherPositionRecorder({
       const partialName = partialRecordingName(captureProgram.name, recordings, partialTimestamp);
       const saved = await connection.saveRecording({
         name: partialName,
-        controller_version: controllerVersion,
+        controller_version: 'legacy',
         capture_type: 'position_calibration',
         command: getRecordingCommand(),
         joint_names: firstJointSample.jointNames,
@@ -1175,7 +1134,7 @@ export default function TeacherPositionRecorder({
 
       const saved = await connection.saveRecording({
         name: captureProgram.name,
-        controller_version: controllerVersion,
+        controller_version: 'legacy',
         capture_type: 'position_calibration',
         command: getRecordingCommand(),
         joint_names: firstJointSample.jointNames,
@@ -1275,7 +1234,7 @@ export default function TeacherPositionRecorder({
     }
   };
 
-  const controllerLabel = controllerVersion === 'duet' ? 'DUET v2' : 'legacy SDK';
+  const controllerLabel = 'legacy SDK';
   return (
     <section className="rounded-xl border border-cyan-300 bg-cyan-50 p-4">
       <h3 className="text-sm font-semibold text-cyan-950">Record movement for calibration</h3>
@@ -1302,26 +1261,22 @@ export default function TeacherPositionRecorder({
           The robot moves only after I explicitly select a run button.
         </span>
       </label>
-      {controllerVersion === 'legacy' && (
-        <>
-          <p className="mt-3 rounded-lg border border-cyan-200 bg-white p-3 text-xs leading-5 text-slate-800">
-            Legacy locomotion calibration always runs one selected section per press. Each section is measured and saved independently; there is no all-at-once run.
-          </p>
-          <label className="mt-2 flex items-start gap-2 rounded-lg border border-cyan-200 bg-white p-3 text-xs leading-5 text-slate-800">
-            <input
-              type="checkbox"
-              aria-label="Include ROS LowState telemetry"
-              checked={captureLowState}
-              onChange={(event) => setCaptureLowState(event.target.checked)}
-              disabled={isStarting || isCapturing || isStopping || isMeasuringRates}
-              className="mt-1 h-4 w-4 shrink-0 accent-cyan-800"
-            />
-            <span>
-              Also record optional ROS LowState motor and IMU telemetry (up to 10 Hz). This uses the existing ROS LowState bridge, not a new Unitree SDK reader. Missing or stale LowState samples are marked partial and do not stop pose/joint recording.
-            </span>
-          </label>
-        </>
-      )}
+      <p className="mt-3 rounded-lg border border-cyan-200 bg-white p-3 text-xs leading-5 text-slate-800">
+        Legacy locomotion calibration always runs one selected section per press. Each section is measured and saved independently; there is no all-at-once run.
+      </p>
+      <label className="mt-2 flex items-start gap-2 rounded-lg border border-cyan-200 bg-white p-3 text-xs leading-5 text-slate-800">
+        <input
+          type="checkbox"
+          aria-label="Include ROS LowState telemetry"
+          checked={captureLowState}
+          onChange={(event) => setCaptureLowState(event.target.checked)}
+          disabled={isStarting || isCapturing || isStopping || isMeasuringRates}
+          className="mt-1 h-4 w-4 shrink-0 accent-cyan-800"
+        />
+        <span>
+          Also record optional ROS LowState motor and IMU telemetry (up to 10 Hz). This uses the existing ROS LowState bridge, not a new Unitree SDK reader. Missing or stale LowState samples are marked partial and do not stop pose/joint recording.
+        </span>
+      </label>
       {useLocomotionSeries && (
         <div className="mt-2 rounded-lg border border-cyan-200 bg-white p-3 text-[11px] leading-4 text-slate-600">
           <p>

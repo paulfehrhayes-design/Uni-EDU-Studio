@@ -3,15 +3,26 @@ import assert from 'node:assert/strict';
 import * as Blockly from 'blockly';
 import { pythonGenerator } from 'blockly/python';
 import recordedMotions from '../../g1-recorded-motions.json' with { type: 'json' };
-import { flattenG1Commands, formatG1Program, G1_COMMANDS, G1_EXECUTABLE_COMMANDS, G1_NOMINAL_LATERAL_METERS_PER_SECOND, G1_NOMINAL_STEP_METERS, LEGACY_ARM_ACTIONS_THAT_HOLD, getG1BlocklyCommandBlocks, getG1BlocklyConcurrentBlock, getG1BlocklyConditionBlocks, parseG1Program } from './g1Commands.js';
+import {
+  flattenG1Commands,
+  formatG1Program,
+  G1_COMMANDS,
+  G1_EXECUTABLE_COMMANDS,
+  G1_ESTIMATED_SIDESTEP_LEFT_SPEED_METERS_PER_SECOND,
+  G1_ESTIMATED_SIDESTEP_RIGHT_SPEED_METERS_PER_SECOND,
+  G1_NOMINAL_STEP_METERS,
+  LEGACY_ARM_ACTIONS_THAT_HOLD,
+  getG1BlocklyCommandBlocks,
+  getG1BlocklyConcurrentBlock,
+  getG1BlocklyConditionBlocks,
+  parseG1Program,
+} from './g1Commands.js';
 import {
   compileLegacyApprovedMotionPrompt,
-  compileLegacyVisionMotion,
   compileMotionPrompt,
 } from './textToMotion.js';
 import { buildG1SimulationFrames } from './g1Edu23Env.js';
 import { DEFAULT_ARM_POSE_RAD } from './g1ArmTrajectory.js';
-import { getDuetArmCatalog, getDuetArmPoseTarget } from './duetArmCatalog.js';
 import { G1_MESH_ARM_JOINT_NAMES } from './g1MeshRigAxes.js';
 
 test('G1 command catalog emits matching bounded Blockly commands', () => {
@@ -124,16 +135,11 @@ test('G1 command catalog emits matching bounded Blockly commands', () => {
     blocks.find((block) => block.armPreset === 'hands up').codeTemplate,
     'robot.arm_action("hands up")\n',
   );
-  assert.ok(!blocks.some((block) => block.type === G1_COMMANDS.find((entry) => entry.method === 'simulate_arm_action').blockType));
   assert.match(armPreset.description, /Stop cannot cancel an arm preset/);
   assert.match(armPreset.description, /recorded action runtime plus 20 seconds.*Release Arm/);
   assert.match(G1_EXECUTABLE_COMMANDS.find((command) => command.method === 'playstop').description, /placeholder app name, not a sound/);
   assert.equal(
     blocks.find((block) => block.type === 'g1_command_arm_action_hands_up').tooltip.startsWith('Raise both hands.'),
-    true,
-  );
-  assert.equal(
-    getG1BlocklyCommandBlocks(G1_COMMANDS).find((block) => block.type === 'g1_command_waveleft').tooltip.endsWith('This action is only available in the simulator.'),
     true,
   );
 });
@@ -153,20 +159,6 @@ test('Legacy arm prompts select only one published arm motion and reject unappro
     /run on their own/,
   );
   assert.equal(compileLegacyApprovedMotionPrompt('Walk forward 3 steps'), null);
-});
-
-test('Legacy vision matching emits only an existing approved shared-motion reference', () => {
-  const motion = {
-    id: 'sm_0123456789abcdef0123456789abcdef',
-    name: 'High wave left',
-    controller_version: 'legacy',
-    arm_workspace: { keyframes: [], ending: {} },
-  };
-  const matched = compileLegacyVisionMotion('duet.wave_left("high", 1)', [motion]);
-  assert.equal(matched.code, `robot.shared_motion("${motion.id}")`);
-  assert.equal(matched.observed_action_count, 1);
-  assert.match(compileLegacyVisionMotion('duet.wave_left("high", 1)', []).unknown[0], /No approved Legacy/);
-  assert.equal(compileLegacyVisionMotion('duet.reset_arms()', [motion]).code, '');
 });
 
 test('Legacy shared-motion calls parse as stable references for Blockly and IDE previews', () => {
@@ -331,8 +323,8 @@ test('all step-count Blocks use a whole-number range of 1 through 20', () => {
 });
 
 test('G1 program formatter preserves executable loop structure', () => {
-  const nodes = parseG1Program('for _ in range(2):\n    robot.waveleft("high")\n');
-  assert.equal(formatG1Program(nodes), 'for _ in range(2):\n    robot.waveleft("high")');
+  const nodes = parseG1Program('for _ in range(2):\n    robot.walk(2)\n');
+  assert.equal(formatG1Program(nodes), 'for _ in range(2):\n    robot.walk(2)');
 });
 
 test('distance conditions preserve if/then and if/then/else branches in IDE code', () => {
@@ -501,11 +493,11 @@ test('simulator applies the selected number of left and right sidesteps', () => 
   const right = buildG1SimulationFrames('robot.sidestep("right", 2)').at(-1);
   assert.ok(Math.abs(left.y - 3 * G1_NOMINAL_STEP_METERS) < 1e-9);
   assert.ok(Math.abs(
-    left.time - (3 * G1_NOMINAL_STEP_METERS) / G1_NOMINAL_LATERAL_METERS_PER_SECOND,
+    left.time - (3 * G1_NOMINAL_STEP_METERS) / G1_ESTIMATED_SIDESTEP_LEFT_SPEED_METERS_PER_SECOND,
   ) < 1e-9);
   assert.ok(Math.abs(right.y + 2 * G1_NOMINAL_STEP_METERS) < 1e-9);
   assert.ok(Math.abs(
-    right.time - (2 * G1_NOMINAL_STEP_METERS) / G1_NOMINAL_LATERAL_METERS_PER_SECOND,
+    right.time - (2 * G1_NOMINAL_STEP_METERS) / G1_ESTIMATED_SIDESTEP_RIGHT_SPEED_METERS_PER_SECOND,
   ) < 1e-9);
 });
 
@@ -648,7 +640,8 @@ test('prompt output uses only shared catalog commands', () => {
   const result = compileMotionPrompt('Walk backward for 2 seconds, turn right 45 degrees, and wave high');
   assert.match(result.code, /robot\.backwardtime\(2\)/);
   assert.match(result.code, /robot\.turn\("right", 45\)/);
-  assert.match(result.code, /robot\.waveleft\("high"\)/);
+  assert.doesNotMatch(result.code, /robot\.wave/);
+  assert.match(result.unknown.join(' '), /published, teacher-approved arm motion/);
   assert.doesNotThrow(() => parseG1Program(result.code));
 
   const longerSteps = compileMotionPrompt('Walk forward 18 steps');
@@ -739,6 +732,7 @@ test('legacy arm presets replay measured trajectories and explicit release recor
     'robot.arm_action("hands up")\n'
     + 'for _ in range(2):\n'
     + '    robot.wait(10)\n'
+    + 'robot.wait(1)\n'
     + 'robot.arm_action("release arm")',
   );
   const firstRecordedFrame = pairedFrames[1];
@@ -751,7 +745,7 @@ test('legacy arm presets replay measured trajectories and explicit release recor
     recording.command === 'robot.arm_action("hands up")'
   )).frames.at(-1).time_s;
   const pairedFinalFrame = pairedFrames.at(-1);
-  const catalog = getDuetArmCatalog();
+  const armJointNames = G1_MESH_ARM_JOINT_NAMES;
 
   assert.equal(finalFrame.actions.at(-1).label, 'Release Arm');
   assert.match(measuredMotionFrame.actions.at(-1).summary, /46 samples/);
@@ -759,19 +753,19 @@ test('legacy arm presets replay measured trajectories and explicit release recor
     finalFrame.time >= recordedActionRuntime + 20,
     'a held legacy preset should remain posed for 20 seconds after its measured motion',
   );
-  catalog.jointOrder.forEach((joint) => {
+  armJointNames.forEach((joint) => {
     assert.equal(finalFrame.joints[joint], 0, `the gesture should finish with ${joint} down`);
   });
   assert.ok(heldPoseFrame, 'the paired capture should include the held pose');
-  assert.equal(pairedFinalFrame.actions.at(-1).label, 'Arm preset preview: release arm');
+  assert.equal(pairedFinalFrame.actions.at(-1).label, 'Arm preset: release arm');
   assert.ok(
     pairedFinalFrame.time > recordedActionRuntime,
     'the paired recording should preserve its measured release interval',
   );
-  assert.ok(catalog.jointOrder.some((joint) => (
+  assert.ok(armJointNames.some((joint) => (
     Math.abs(Number(heldPoseFrame.joints[joint]) - Number(firstRecordedFrame.joints[joint])) > 20
   )), 'the paired recording should hold a raised pose before release');
-  catalog.jointOrder.forEach((joint) => {
+  armJointNames.forEach((joint) => {
     assert.equal(pairedFinalFrame.joints[joint], 0, `the paired recording should return ${joint} to neutral`);
   });
 
@@ -782,10 +776,13 @@ test('legacy arm presets replay measured trajectories and explicit release recor
 
     const presetFrames = buildG1SimulationFrames(`robot.arm_action(${JSON.stringify(preset)})`);
     const presetPose = presetFrames.find((frame) => frame.time > 0)?.joints;
-    assert.ok(presetPose, `${preset} should preview its first pose`);
     if (preset === 'release arm') {
-      assert.ok(presetFrames.at(-1).time > 0, 'release arm should retain its simulator transition');
+      assert.match(
+        presetFrames.at(-1).actions.at(-1).summary,
+        /No measured Legacy recording is available/,
+      );
     } else {
+      assert.ok(presetPose, `${preset} should preview its first pose`);
       assert.ok(
         presetFrames.at(-1).actions.some(({ summary }) => /Measured legacy SDK motion/.test(summary)),
         `${preset} should preview its measured legacy action`,
@@ -807,38 +804,21 @@ test('legacy arm presets replay measured trajectories and explicit release recor
           assert.equal(presetFrames.at(-1).joints[joint], 0, `${preset} should end with ${joint} down`);
         });
       }
-    }
-    presetFrames.forEach(({ joints }) => {
-      assert.equal(Object.keys(joints).length, 23, `${preset} frame uses exactly 23 joint states`);
-      G1_MESH_ARM_JOINT_NAMES.forEach((joint) => {
-        assert.ok(Object.hasOwn(joints, joint), `${preset} frame includes ${joint}`);
-        assert.ok(Number.isFinite(Number(joints[joint])), `${preset} ${joint} stays finite`);
+      presetFrames.forEach(({ joints }) => {
+        assert.equal(Object.keys(joints).length, 23, `${preset} frame uses exactly 23 joint states`);
+        G1_MESH_ARM_JOINT_NAMES.forEach((joint) => {
+          assert.ok(Object.hasOwn(joints, joint), `${preset} frame includes ${joint}`);
+          assert.ok(Number.isFinite(Number(joints[joint])), `${preset} ${joint} stays finite`);
+        });
       });
-    });
-    for (const side of ['left', 'right']) {
-      const elbow = presetPose[`${side}_elbow_joint`];
-      if (elbow !== undefined) {
-        assert.ok(elbow >= 0 && elbow <= 120, `${preset} ${side} elbow should use the G1 positive-flexion range`);
+      for (const side of ['left', 'right']) {
+        const elbow = presetPose[`${side}_elbow_joint`];
+        if (elbow !== undefined) {
+          assert.ok(elbow >= 0 && elbow <= 120, `${preset} ${side} elbow should use the G1 positive-flexion range`);
+        }
       }
     }
   });
-});
-
-test('legacy raise and wave motions animate catalog shoulder, elbow, and wrist targets', () => {
-  const raised = buildG1SimulationFrames('robot.raiseleftarm("high")').at(-1).joints;
-  const raiseTarget = getDuetArmPoseTarget('left_raise_high');
-  const order = getDuetArmCatalog().jointOrder;
-  order.slice(0, 5).forEach((joint, index) => {
-    assert.ok(Math.abs(
-      Number(raised[joint]) - raiseTarget[index] * 180 / Math.PI,
-    ) < 0.01, `raise should target catalog joint ${joint}`);
-  });
-  assert.ok(raised.left_shoulder_roll_joint > 30, 'raised arm should move out from the torso');
-  assert.ok(raised.left_elbow_joint > 40, 'raised arm should bend its elbow');
-
-  const wave = buildG1SimulationFrames('robot.waveleft("high")');
-  assert.ok(wave.some((frame) => Math.abs(frame.joints.left_wrist_roll_joint) > 20), 'wave should animate wrist roll');
-  assert.ok(wave.at(-1).joints.left_shoulder_roll_joint > 30, 'wave should keep the shoulder out from the torso');
 });
 
 test('legacy face and high wave presets use the SDK right-arm side', () => {
@@ -884,20 +864,14 @@ test('arm preset parsing preserves only explicitly requested releases', () => {
   );
 });
 
-test('timed arm pose block uses supported static presets and previews the requested hold time', () => {
+test('timed arm pose block preserves the request without inventing an unmeasured Legacy pose', () => {
   const program = parseG1Program('robot.hold_arm("hands up", 3)');
   assert.deepEqual(program[0].values, ['hands up', 3]);
   assert.equal(program[0].code, 'robot.hold_arm("hands up", 3)');
 
   const frames = buildG1SimulationFrames(program[0].code);
-  assert.ok(Math.abs(frames.at(-1).time - 3.8) < 1e-9);
-  const handsUp = getDuetArmPoseTarget('both_hands_up');
-  getDuetArmCatalog().jointOrder.forEach((joint, index) => {
-    assert.ok(Math.abs(
-      Number(frames.at(-1).joints[joint]) - handsUp[index] * 180 / Math.PI,
-    ) < 0.01, `hold arm should hold catalog joint ${joint}`);
-  });
-  assert.equal(frames.at(-1).actions.at(-1).label, 'Hold arm pose');
+  assert.equal(frames.at(-1).time, 0);
+  assert.match(frames.at(-1).actions.at(-1).summary, /No measured Legacy recording is available/);
 
   for (const code of [
     'robot.hold_arm("release arm", 3)',

@@ -47,255 +47,19 @@ class ServerClassroomTests(unittest.TestCase):
         self.assertEqual(result["status"], "input_sent")
         send_input.assert_called_once_with("zero_movement", True)
 
-    def test_duet_service_connect_is_teacher_only(self):
-        with self.assertRaises(HTTPException) as raised:
-            server.duet_connect({"role": "student"})
 
-        self.assertEqual(raised.exception.status_code, 403)
 
-    def test_duet_connect_starts_no_command_handoff_and_waits_for_operator(self):
-        passive_status = {"motionOwner": "none", "controlLease": False, "programActive": False}
-        handoff_status = {"motionOwner": "none", "controlLease": False, "programActive": False}
-        with patch.object(server, "robot_status", return_value={"sdkAvailable": True, "running": False}), \
-                patch.object(server, "duet_controller_status", side_effect=[passive_status, handoff_status]), \
-                patch.object(server, "active_navigation_operation", return_value=None), \
-                patch.object(server, "active_lidar_scan", return_value=None), \
-                patch.object(server, "duet_controller_service_state", return_value="inactive"), \
-                patch.object(server, "start_duet_controller_service", return_value="active") as start_service, \
-                patch.object(server, "connect_duet_controller") as connect:
-            response = server.duet_connect({"role": "teacher"})
 
-        self.assertEqual(response["status"], "service_active_gateway_unavailable")
-        self.assertTrue(response["operatorActionRequired"])
-        self.assertIn("no-command handoff state", response["message"])
-        self.assertIn("Do not switch to FixStand if the robot is already in Velocity", response["message"])
-        self.assertIn("A missing gateway does not establish the robot's actual FSM or posture", response["message"])
-        self.assertIn("Do not attempt a mode transition based only on this status", response["message"])
-        start_service.assert_called_once_with()
-        connect.assert_not_called()
 
-    def test_duet_connect_refuses_while_legacy_sdk_program_is_running(self):
-        with patch.object(
-            server, "robot_status", return_value={"sdkAvailable": True, "running": True}
-        ), patch.object(server, "duet_controller_status") as duet_status, \
-                patch.object(server, "duet_controller_service_state") as service_state, \
-                patch.object(server, "connect_duet_controller") as connect:
-            with self.assertRaises(HTTPException) as raised:
-                server.duet_connect({"role": "teacher"})
 
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertIn("Stop the active SDK robot program", raised.exception.detail)
-        duet_status.assert_not_called()
-        service_state.assert_not_called()
-        connect.assert_not_called()
 
-    def test_duet_connect_acquires_lease_when_duet_velocity_already_owns_lowcmd(self):
-        velocity_status = {
-            "connected": True,
-            "ready": True,
-            "controlLease": False,
-            "motionOwner": "duet",
-            "programActive": False,
-        }
-        connected = {**velocity_status, "controlLease": True}
-        with patch.object(
-            server, "robot_status", return_value={"sdkAvailable": True, "running": False}
-        ), patch.object(server, "duet_controller_status", return_value=velocity_status), \
-                patch.object(server, "connect_duet_controller", return_value=connected) as acquire, \
-                patch.object(server, "start_duet_controller_service") as start_service:
-            response = server.duet_connect({"role": "teacher"})
 
-        self.assertEqual(response, connected)
-        acquire.assert_called_once_with()
-        start_service.assert_not_called()
 
-    def test_duet_connect_never_starts_an_already_active_but_unavailable_controller(self):
-        unavailable = {
-            "status": "unavailable",
-            "connected": False,
-            "ready": False,
-            "motionOwner": "unknown",
-            "programActive": False,
-            "error": "gateway unavailable",
-        }
-        with patch.object(server, "duet_controller_status", return_value=unavailable), \
-                patch.object(server, "robot_status", return_value={"sdkAvailable": False, "running": False}), \
-                patch.object(server, "active_navigation_operation", return_value=None), \
-                patch.object(server, "active_lidar_scan", return_value=None), \
-                patch.object(server, "duet_controller_service_state", return_value="active") as service_state, \
-                patch.object(server, "connect_duet_controller") as acquire:
-            response = server.duet_connect({"role": "teacher"})
 
-        self.assertEqual(response["status"], "service_active_gateway_unavailable")
-        self.assertTrue(response["operatorActionRequired"])
-        service_state.assert_called_once_with()
-        acquire.assert_not_called()
 
-    def test_duet_connect_resource_interlock_prevents_connection(self):
-        status = {
-            "status": "disconnected",
-            "connected": False,
-            "ready": False,
-            "controlLease": False,
-            "motionOwner": "none",
-            "motionActive": False,
-            "programActive": False,
-        }
-        with patch.object(server, "duet_controller_status", return_value=status), \
-                patch.object(server, "robot_status", return_value={"sdkAvailable": False, "running": True}):
-            with self.assertRaises(HTTPException) as raised:
-                server.duet_connect({"role": "teacher"})
 
-        self.assertEqual(raised.exception.status_code, 409)
 
-    def test_duet_connect_starts_only_installed_manual_controller_unit(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            home = os.path.join(temp_dir, "teacher")
-            os.makedirs(os.path.join(home, ".config", "systemd", "user"))
-            project = os.path.dirname(os.path.dirname(os.path.abspath(server.__file__)))
-            controller = os.path.join(project, "vendor", "DUET", "deploy", "robots", "g1_23dof")
-            control_dir = os.path.join(home, ".cache", "uni-edu-duet")
-            unit_path = os.path.join(home, ".config", "systemd", "user", server.DUET_CONTROLLER_UNIT)
-            with open(unit_path, "w", encoding="utf-8") as unit_file:
-                unit_file.write(
-                    f"WorkingDirectory={controller}\n"
-                    f"ExecStart={controller}/build/g1_ctrl --network eth0\n"
-                    f"Environment=DUET_CONTROL_DIR={control_dir}\n"
-                    "Environment=DUET_GATEWAY_ENABLED=true\nRestart=no\n"
-                )
-            completed = subprocess.CompletedProcess([], 0, "active\n", "")
-            responses = [
-                subprocess.CompletedProcess([], 0, "inactive\n", ""),
-                subprocess.CompletedProcess([], 0, "", ""),
-                completed,
-            ]
-            with patch.object(server.Path, "home", return_value=server.Path(home)), \
-                    patch.dict(os.environ, {"DUET_CONTROL_DIR": control_dir}), \
-                    patch.object(server, "_validate_duet_handoff_build"), \
-                    patch.object(server.subprocess, "run", side_effect=responses) as run:
-                state = server.start_duet_controller_service()
-
-        self.assertEqual(state, "active")
-        commands = [call.args[0] for call in run.call_args_list]
-        self.assertIn(["systemctl", "--user", "start", server.DUET_CONTROLLER_UNIT], commands)
-        self.assertFalse(any("enable" in command for command in commands))
-
-    def test_duet_handoff_build_requires_binary_newer_than_all_runtime_sources(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            controller = server.Path(temp_dir) / "vendor" / "DUET" / "deploy" / "robots" / "g1_23dof"
-            build_dir = controller / "build"
-            include_dir = controller.parents[1] / "include"
-            runtime_config = controller / "config" / "config.yaml"
-            source_paths = (
-                controller / "CMakeLists.txt",
-                controller / "main.cpp",
-                include_dir / "FSM" / "State_Handoff.h",
-                include_dir / "FSM" / "State_FixStand.h",
-                include_dir / "FSM" / "State_RLBase.h",
-                include_dir / "FSM" / "FSMState.h",
-                include_dir / "FSM" / "CtrlFSM.h",
-                include_dir / "unitree_joystick_dsl.hpp",
-                include_dir / "duet_command_gateway.h",
-                include_dir / "isaaclab" / "envs" / "mdp" / "observations" / "observations.h",
-                controller / "include" / "Types.h",
-                controller / "include" / "DuetCommandGateway.h",
-                controller / "src" / "State_RLBase.cpp",
-                controller / "src" / "DuetCommandGateway.cpp",
-            )
-            for source in (*source_paths, runtime_config):
-                source.parent.mkdir(parents=True, exist_ok=True)
-                source.write_text("source", encoding="utf-8")
-            build_dir.mkdir(parents=True)
-            binary = build_dir / "g1_ctrl"
-            binary.write_text("binary", encoding="utf-8")
-            binary.chmod(0o755)
-            source_mtime = max(source.stat().st_mtime_ns for source in source_paths)
-            os.utime(binary, ns=(source_mtime + 1, source_mtime + 1))
-
-            # config.yaml is loaded at process startup and is not embedded in
-            # g1_ctrl; editing the handheld mapping must not require a needless
-            # binary rebuild or block Connect.
-            os.utime(
-                runtime_config,
-                ns=(source_mtime + 2, source_mtime + 2),
-            )
-            server._validate_duet_handoff_build(controller)
-
-            # This controller implementation used to be omitted from the
-            # startup freshness check, even though its binary is what Connect
-            # would launch.
-            newer_runtime_source = controller / "src" / "State_RLBase.cpp"
-            os.utime(
-                newer_runtime_source,
-                ns=(source_mtime + 3, source_mtime + 3),
-            )
-            with self.assertRaisesRegex(server.DuetControllerError, "predates one or more"):
-                server._validate_duet_handoff_build(controller)
-
-            os.utime(binary, ns=(source_mtime + 4, source_mtime + 4))
-            server._validate_duet_handoff_build(controller)
-
-    def test_duet_start_refuses_a_stale_handoff_binary_before_systemctl(self):
-        with patch.object(server, "duet_controller_service_state", return_value="inactive"), \
-                patch.object(
-                    server,
-                    "_validate_duet_handoff_build",
-                    side_effect=server.DuetControllerError("stale handoff binary"),
-                ), patch.object(server, "_duet_systemctl") as systemctl:
-            with self.assertRaisesRegex(server.DuetControllerError, "stale handoff binary"):
-                server.start_duet_controller_service()
-
-        systemctl.assert_not_called()
-
-    def test_duet_stop_service_verifies_inactive_state_and_released_ownership(self):
-        with patch.object(
-            server, "duet_controller_service_state", side_effect=["active", "inactive"]
-        ), patch.object(
-            server,
-            "_duet_systemctl",
-            return_value=subprocess.CompletedProcess([], 0, "", ""),
-        ) as systemctl, patch.object(
-            server,
-            "duet_controller_status",
-            return_value={"motionOwner": "none", "motionActive": False, "programActive": False},
-        ):
-            result = server.stop_duet_controller_service()
-
-        self.assertEqual(result["controllerServiceActive"], False)
-        self.assertEqual(result["motionOwner"], "none")
-        systemctl.assert_called_once_with("stop", server.DUET_CONTROLLER_UNIT)
-
-    def test_duet_stop_service_fails_closed_when_ownership_is_not_released(self):
-        with patch.object(
-            server, "duet_controller_service_state", side_effect=["active", "inactive"]
-        ), patch.object(
-            server,
-            "_duet_systemctl",
-            return_value=subprocess.CompletedProcess([], 0, "", ""),
-        ), patch.object(
-            server,
-            "duet_controller_status",
-            return_value={"motionOwner": "unknown", "motionActive": None, "programActive": False},
-        ):
-            with self.assertRaisesRegex(server.DuetControllerError, "cannot confirm released DUET ownership"):
-                server.stop_duet_controller_service()
-
-    def test_sdk_motion_is_blocked_while_duet_handoff_service_is_active(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            home = server.Path(temp_dir)
-            unit_dir = home / ".config" / "systemd" / "user"
-            unit_dir.mkdir(parents=True)
-            (unit_dir / server.DUET_CONTROLLER_UNIT).write_text("[Service]\n", encoding="utf-8")
-            with patch.object(server.Path, "home", return_value=home), \
-                    patch.object(server, "duet_controller_owns_motion", return_value=(False, None)), \
-                    patch.object(server, "duet_controller_service_state", return_value="active"):
-                with self.assertRaises(HTTPException) as raised:
-                    server.ensure_sdk_motion_available()
-
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertIn("DUET controller service is active", raised.exception.detail)
-
-    def test_classroom_code_library_includes_built_in_legacy_and_duet_starters(self):
+    def test_classroom_code_library_includes_only_legacy_starters(self):
         client = TestClient(app)
         with tempfile.TemporaryDirectory() as temp_dir, patch.object(
             server, "DB_PATH", os.path.join(temp_dir, "classroom.db")
@@ -313,13 +77,81 @@ class ServerClassroomTests(unittest.TestCase):
         payload = response.json()
         starters = payload["starter_codes"]
         self.assertEqual(response.status_code, 200)
-        self.assertEqual({entry["controller_version"] for entry in starters}, {"legacy", "duet"})
-        self.assertEqual(len(starters), 24)
-        self.assertEqual(
-            sum(entry["name"] == "turn-around-180" for entry in starters),
-            2,
-        )
+        self.assertEqual({entry["controller_version"] for entry in starters}, {"legacy"})
+        self.assertEqual(len(starters), 15)
+        self.assertEqual(sum(entry["name"] == "turn-around-180" for entry in starters), 1)
         self.assertTrue(all(entry["builtin"] for entry in starters))
+
+    def test_existing_duet_database_rows_are_preserved_but_not_exposed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = os.path.join(temp_dir, "classroom.db")
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE duet_motions (
+                    motion_id TEXT, username TEXT, name TEXT, code TEXT, created_at TEXT
+                );
+                INSERT INTO duet_motions VALUES ('old-motion', 'teacher', 'Old', 'duet.walk(1)', 'created');
+                CREATE TABLE duet_arm_recordings (
+                    recording_id TEXT, username TEXT, name TEXT, frames TEXT, created_at TEXT,
+                    captured_at TEXT, low_state_metadata TEXT, command_events TEXT,
+                    controller_version TEXT, command TEXT, joint_names TEXT, capture_type TEXT
+                );
+                INSERT INTO duet_arm_recordings VALUES (
+                    'old-recording', 'teacher', 'Old capture', '[]', 'created', '',
+                    '{}', '[]', 'duet', 'old code', '[]', 'motion'
+                );
+                CREATE TABLE starter_motions (
+                    motion_id TEXT PRIMARY KEY, name TEXT, controller_version TEXT, code TEXT,
+                    created_by TEXT, created_at TEXT, updated_at TEXT
+                );
+                INSERT INTO starter_motions VALUES (
+                    'old-starter', 'Old starter', 'duet', 'duet.walk(1)', 'teacher', 'created', 'updated'
+                );
+                CREATE TABLE queue (
+                    id TEXT PRIMARY KEY, student TEXT, name TEXT, code TEXT, status TEXT,
+                    created_at TEXT, controller_version TEXT, planner_request TEXT,
+                    project_snapshot TEXT, result_project_owner TEXT, result_project_name TEXT
+                );
+                INSERT INTO queue VALUES (
+                    'old-queue', 'teacher', 'Old queued motion', 'duet.walk(1)', 'queued',
+                    'created', 'duet', NULL, NULL, NULL, NULL
+                );
+                CREATE TABLE projects (
+                    id INTEGER PRIMARY KEY, username TEXT, name TEXT, scene_objects TEXT,
+                    planner_waypoints TEXT, generated_code TEXT, duet_code TEXT, status TEXT,
+                    updated_at TEXT
+                );
+                INSERT INTO projects VALUES (
+                    1, 'teacher', 'Old project', '[]', '[]', '', 'old source', 'approved', 'updated'
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            with patch.object(server, "DB_PATH", db_path):
+                server.init_db()
+                conn = server.get_db_connection()
+                self.assertEqual(
+                    tuple(conn.execute("SELECT motion_id, code FROM duet_motions").fetchone()),
+                    ("old-motion", "duet.walk(1)"),
+                )
+                self.assertEqual(
+                    tuple(conn.execute(
+                        "SELECT controller_version, captured_at, joint_names "
+                        "FROM duet_arm_recordings WHERE recording_id = 'old-recording'"
+                    ).fetchone()),
+                    ("duet", "", "[]"),
+                )
+                self.assertEqual(
+                    conn.execute("SELECT duet_code FROM projects WHERE id = 1").fetchone()[0],
+                    "old source",
+                )
+                conn.close()
+                self.assertEqual(server.list_robot_motion_recordings_for_user("teacher"), [])
+                self.assertEqual(server.list_shared_starter_motions(), [])
+                self.assertEqual(server.list_queue_items(), [])
 
     def test_named_student_projects_wait_for_teacher_approval_and_never_overwrite(self):
         client = TestClient(app)
@@ -344,7 +176,6 @@ class ServerClassroomTests(unittest.TestCase):
                 "name": "Classroom route",
                 "sceneObjects": [{"id": "chair"}],
                 "generatedCode": "robot.walk(1)",
-                "duetCode": "",
             }
             saved = client.post(
                 "/api/classroom/project/save-named",
@@ -403,7 +234,7 @@ class ServerClassroomTests(unittest.TestCase):
                 ],
             )
 
-    def test_teacher_shared_motions_are_versioned_validated_editable_and_expandable(self):
+    def test_teacher_shared_motions_are_validated_editable_and_expandable(self):
         client = TestClient(app)
         with tempfile.TemporaryDirectory() as temp_dir, patch.object(
             server, "DB_PATH", os.path.join(temp_dir, "classroom.db")
@@ -429,20 +260,18 @@ class ServerClassroomTests(unittest.TestCase):
                     "controller_version": "legacy",
                 },
             )
-            duet = client.post(
+            unsupported_controller = client.post(
                 "/api/classroom/starter-motions",
                 headers=teacher_headers,
                 json={
-                    "name": "DUET walk",
+                    "name": "Unsupported walk",
                     "code": "duet.walk(1)",
                     "controller_version": "duet",
                 },
             )
             self.assertEqual(legacy.status_code, 200)
-            self.assertEqual(duet.status_code, 200)
+            self.assertEqual(unsupported_controller.status_code, 422)
             legacy_motion = legacy.json()["motion"]
-            duet_motion = duet.json()["motion"]
-            self.assertNotEqual(legacy_motion["id"], duet_motion["id"])
             self.assertEqual(
                 server.expand_shared_motion_calls(
                     f'robot.shared_motion("{legacy_motion["id"]}")',
@@ -450,6 +279,11 @@ class ServerClassroomTests(unittest.TestCase):
                 ),
                 "robot.stand()\nrobot.walk(2)",
             )
+            with self.assertRaisesRegex(HTTPException, "Unsupported controller version"):
+                server.expand_shared_motion_calls(
+                    f'duet.shared_motion("{legacy_motion["id"]}")',
+                    "duet",
+                )
             self.assertEqual(
                 client.post(
                     "/api/classroom/starter-motions",
@@ -466,15 +300,7 @@ class ServerClassroomTests(unittest.TestCase):
                 "/api/classroom/codes",
                 headers=student_headers,
             ).json()["shared_motions"]
-            self.assertEqual(
-                {motion["controller_version"] for motion in motions},
-                {"legacy", "duet"},
-            )
-            with self.assertRaisesRegex(HTTPException, "unavailable for duet mode"):
-                server.expand_shared_motion_calls(
-                    f'duet.shared_motion("{legacy_motion["id"]}")',
-                    "duet",
-                )
+            self.assertEqual({motion["controller_version"] for motion in motions}, {"legacy"})
 
             updated = client.put(
                 f"/api/classroom/starter-motions/{legacy_motion['id']}",
@@ -651,7 +477,7 @@ class ServerClassroomTests(unittest.TestCase):
             saved = client.put(
                 "/api/classroom/command-visibility",
                 headers=teacher_headers,
-                json={"hidden_command_types": ["g1_command_turn", "g1_command_turn", "duet_command_wave"]},
+                json={"hidden_command_types": ["g1_command_turn", "g1_command_turn"]},
             )
             student_setting = client.get(
                 "/api/classroom/command-visibility",
@@ -673,7 +499,7 @@ class ServerClassroomTests(unittest.TestCase):
         self.assertEqual(saved.status_code, 200)
         self.assertEqual(
             saved.json(),
-            {"hidden_command_types": ["g1_command_turn", "duet_command_wave"], "configured": True},
+            {"hidden_command_types": ["g1_command_turn"], "configured": True},
         )
         self.assertEqual(student_setting.json(), saved.json())
         self.assertEqual(student_write.status_code, 403)
@@ -1573,8 +1399,8 @@ class ServerClassroomTests(unittest.TestCase):
                 source='odometry',
             )
             frames = [
-                server.DuetArmRecordingFrame(time=0, joints=[0.0] * 23, pose=pose),
-                server.DuetArmRecordingFrame(
+                server.RobotMotionRecordingFrame(time=0, joints=[0.0] * 23, pose=pose),
+                server.RobotMotionRecordingFrame(
                     time=0.1,
                     joints=[0.1] * 23,
                     pose=pose.model_copy(update={'x': 0.2}),
@@ -1610,22 +1436,21 @@ class ServerClassroomTests(unittest.TestCase):
                 ),
                 1,
             )
-            duet_saved = server.save_robot_motion_recording_for_user(
-                'teacher',
-                'DUET position capture',
-                'duet',
-                'supervised movement',
-                list(server.G1_JOINT_NAMES),
-                frames,
-                captured_at,
-                'position_calibration',
-            )
-            self.assertEqual(duet_saved['controller_version'], 'duet')
-            self.assertEqual(len(duet_saved['joint_names']), 23)
             self.assertEqual(
                 server.list_robot_motion_recordings_for_user('teacher')[0]['capture_type'],
                 'position_calibration',
             )
+            with self.assertRaisesRegex(HTTPException, "controller version is unsupported"):
+                server.save_robot_motion_recording_for_user(
+                    'teacher',
+                    'Unsupported controller capture',
+                    'duet',
+                    'supervised movement',
+                    list(server.G1_JOINT_NAMES),
+                    frames,
+                    captured_at,
+                    'position_calibration',
+                )
             with self.assertRaises(HTTPException) as raised:
                 server.save_robot_motion_recording_for_user(
                     'teacher',
@@ -1635,7 +1460,7 @@ class ServerClassroomTests(unittest.TestCase):
                     list(server.G1_JOINT_NAMES),
                     [
                         frames[0],
-                        server.DuetArmRecordingFrame(time=0.1, joints=[0.1] * 23),
+                        server.RobotMotionRecordingFrame(time=0.1, joints=[0.1] * 23),
                     ],
                     captured_at,
                     'position_calibration',
@@ -1649,7 +1474,7 @@ class ServerClassroomTests(unittest.TestCase):
                 list(server.G1_JOINT_NAMES),
                 [
                     frames[0],
-                    server.DuetArmRecordingFrame(
+                    server.RobotMotionRecordingFrame(
                         time=1800,
                         joints=[0.1] * 23,
                         pose=pose,
@@ -1668,7 +1493,7 @@ class ServerClassroomTests(unittest.TestCase):
                     list(server.G1_JOINT_NAMES),
                     [
                         frames[0],
-                        server.DuetArmRecordingFrame(
+                        server.RobotMotionRecordingFrame(
                             time=1800.001,
                             joints=[0.1] * 23,
                             pose=pose,
@@ -1728,13 +1553,13 @@ class ServerClassroomTests(unittest.TestCase):
                 ),
             )
             frames = [
-                server.DuetArmRecordingFrame(
+                server.RobotMotionRecordingFrame(
                     time=0,
                     joints=[0.0] * 23,
                     pose=pose,
                     low_state=sample,
                 ),
-                server.DuetArmRecordingFrame(
+                server.RobotMotionRecordingFrame(
                     time=0.1,
                     joints=[0.1] * 23,
                     pose=pose.model_copy(update={'x': 0.2}),
@@ -2516,33 +2341,20 @@ class NavigationMotionControlTests(unittest.TestCase):
         self.db_patcher.stop()
         self.temp_dir.cleanup()
 
-    def test_controller_mode_is_selected_from_unique_live_ownership(self):
+    def test_navigation_uses_only_a_ready_idle_legacy_sdk(self):
         sdk = {"sdkAvailable": True, "running": False}
-        no_duet = {
-            "connected": False, "ready": False, "controlLease": False,
-            "motionOwner": "none", "motionActive": False, "programActive": False,
-        }
-        with patch.object(server, "robot_status", return_value=sdk), \
-                patch.object(server, "duet_controller_status", return_value=no_duet), \
-                patch.object(server, "duet_controller_service_state", return_value="inactive"):
+        with patch.object(server, "robot_status", return_value=sdk):
             self.assertEqual(server._select_navigation_controller_mode(), "legacy")
 
-        duet = {
-            "connected": True, "ready": True, "controlLease": True,
-            "motionOwner": "duet", "motionActive": False, "programActive": False,
-        }
-        with patch.object(server, "robot_status", return_value=sdk), \
-                patch.object(server, "duet_controller_status", return_value=duet), \
-                patch.object(server, "duet_controller_service_state", return_value="active"), \
-                patch.object(server, "_require_duet_hardware_acceptance"):
-            self.assertEqual(server._select_navigation_controller_mode(), "duet")
-
-        unknown = {**no_duet, "motionOwner": "unknown"}
-        with patch.object(server, "robot_status", return_value=sdk), \
-                patch.object(server, "duet_controller_status", return_value=unknown), \
-                patch.object(server, "duet_controller_service_state", return_value="active"), \
-                self.assertRaisesRegex(HTTPException, "Neither exactly one"):
+        with patch.object(server, "robot_status", return_value={"sdkAvailable": False, "running": False}), \
+                self.assertRaisesRegex(HTTPException, "Legacy SDK is not ready"):
             server._select_navigation_controller_mode()
+
+        with patch.object(server, "robot_status", return_value={"sdkAvailable": True, "running": True}), \
+                self.assertRaisesRegex(HTTPException, "already owns locomotion"):
+            server._select_navigation_controller_mode()
+        with self.assertRaisesRegex(HTTPException, "reservation is invalid"):
+            server._reserve_navigation_motion(str(uuid.uuid4()), "route", "duet")
 
     def test_velocity_endpoint_is_operation_bound_authenticated_and_bounded(self):
         operation_id = str(uuid.uuid4())
@@ -2610,14 +2422,6 @@ class NavigationMotionControlTests(unittest.TestCase):
 
         self.assertEqual(server._navigation_motion_pin()["operation_id"], next_operation_id)
 
-    def test_duet_disconnect_is_blocked_while_navigation_owns_motion(self):
-        operation_id = str(uuid.uuid4())
-        server.save_navigation_operation(
-            {"operation_id": operation_id, "status": "running"}, "teacher", {}
-        )
-        with self.assertRaises(HTTPException) as raised:
-            server.duet_disconnect({"role": "teacher"})
-        self.assertEqual(raised.exception.status_code, 409)
 
 
 class AccountManagementTests(unittest.TestCase):

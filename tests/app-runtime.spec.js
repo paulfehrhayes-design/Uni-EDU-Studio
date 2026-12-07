@@ -1,6 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { getG1BlocklyCommandBlocks, G1_EXECUTABLE_COMMANDS, parseG1Program } from '../src/sim/g1Commands.js';
-import { getDuetBlocklyCommandBlocks, parseDuetProgram } from '../src/sim/duetCommands.js';
+import { getG1BlocklyCommandBlocks, G1_EXECUTABLE_COMMANDS } from '../src/sim/g1Commands.js';
 import { buildG1LocomotionCalibrationSeries } from '../src/sim/g1LocomotionCalibration.js';
 
 const G1_JOINT_NAMES = [
@@ -111,16 +110,6 @@ test('login starts blank and determines role from the account', async ({ page })
     password: 'classroom-password',
   });
   await expect(page.getByRole('button', { name: 'Open queue' })).toHaveCount(0);
-});
-
-test('legacy and DUET expose the same approximate in-place 180-degree turn name', () => {
-  const legacy = parseG1Program('robot.turn_around_180()');
-  const duet = parseDuetProgram('duet.turn_around_180()');
-  expect(legacy[0].method).toBe('turn_around_180');
-  expect(duet[0].method).toBe('turn_around_180');
-  expect(duet[0].code).toBe('duet.turn_around_180()');
-  expect(getG1BlocklyCommandBlocks().some((block) => block.type === 'g1_command_turn_around_180')).toBe(true);
-  expect(getDuetBlocklyCommandBlocks().some((block) => block.type === 'duet_command_turn_around_180')).toBe(true);
 });
 
 test('teacher robot connection opens from the top bar beside Settings', async ({ page }) => {
@@ -242,79 +231,6 @@ test('Legacy mode controls send the selected confirmed handheld input', async ({
   });
   await expect.poll(() => modeResponses).toEqual([200]);
   await expect(controls.getByText(/Zero movement input sent \(L2 \+ Y\)/)).toBeVisible();
-});
-
-test('teacher confirms Passive before the app stops DUET and switches to legacy', async ({ page }) => {
-  const requests = [];
-  let handoffConfirmation = '';
-  await page.addInitScript(() => {
-    localStorage.setItem('edu-classroom-session', JSON.stringify({
-      token: 'teacher-duet-legacy-handoff-token',
-      user: { role: 'teacher', username: 'teacher-handoff' },
-    }));
-  });
-  page.on('dialog', async (dialog) => {
-    handoffConfirmation = dialog.message();
-    await dialog.accept();
-  });
-  await page.route('**/api/**', async (route) => {
-    const request = route.request();
-    const path = new URL(request.url()).pathname;
-    requests.push(`${request.method()} ${path}`);
-    let body = {};
-    if (path === '/api/duet/status') {
-      body = {
-        connected: false,
-        ready: false,
-        controlLease: false,
-        motionOwner: 'none',
-        motionActive: false,
-        programActive: false,
-        controllerServiceActive: false,
-      };
-    } else if (path === '/api/duet/handoff-to-legacy') {
-      expect(request.postDataJSON()).toEqual({ operator_confirmed_passive: true });
-      body = {
-        status: 'handoff_complete',
-        controllerServiceActive: false,
-        motionOwner: 'none',
-        motionActive: false,
-        operatorConfirmedPassive: true,
-        physicalPassiveVerified: false,
-      };
-    } else if (path === '/api/robot/status') {
-      body = { sdkAvailable: false, running: false };
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(body),
-    });
-  });
-
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Open app settings' }).click();
-  const controllerToggle = page.getByRole('checkbox', { name: 'Enable DUET version two' });
-  await controllerToggle.check();
-  await expect(controllerToggle).toBeChecked();
-  await controllerToggle.uncheck();
-
-  await expect(controllerToggle).not.toBeChecked();
-  expect(handoffConfirmation).toContain('press L1+A');
-  expect(handoffConfirmation).toContain('damped Passive state (not zero torque)');
-  expect(handoffConfirmation).toContain('cannot verify the robot’s physical stability or Passive state');
-  expect(requests).toContain('POST /api/duet/handoff-to-legacy');
-  expect(requests).not.toContain('POST /api/duet/disconnect');
-  expect(requests).not.toContain('POST /api/duet/run');
-  await page.getByRole('button', { name: 'Close', exact: true }).click();
-  await page.getByRole('button', { name: 'Open robot connection' }).click();
-  await expect(page.getByRole('status').filter({
-    hasText: 'DUET service inactive and backend ownership released',
-  })).toContainText('Software did not verify physical stability or Passive');
-  await expect(page.getByRole('status').filter({
-    hasText: 'press Connect to initialize and probe the SDK',
-  })).toBeVisible();
-  await expect(page.getByTestId('teacher-robot-settings').getByRole('button', { name: 'Connect' })).toBeVisible();
 });
 
 test('simulation preview controls are in app Settings, not the G1 simulator', async ({ page }) => {
@@ -494,197 +410,6 @@ test('teacher Settings runs the stationary calibration load diagnostic without m
   await expect.poll(() => diagnosticRequest).toEqual({ confirm_stationary: true, sample_hz: 10 });
   await expect(page.getByText('Motion commands sent: 0')).toBeVisible();
   await expect(page.getByText('GetFsmId under load: FSM 500, 2 ms')).toBeVisible();
-});
-
-test('teacher captures DUET command series with full-body pose telemetry', async ({ page }) => {
-  test.setTimeout(60000);
-  const savedPayloads = [];
-  const apiRequests = [];
-  await page.addInitScript(() => {
-    localStorage.setItem('edu-classroom-session', JSON.stringify({
-      token: 'teacher-arm-recording-token',
-      user: { role: 'teacher', username: 'teacher-arm-recording-test' },
-    }));
-  });
-  await page.route('**/api/**', async (route) => {
-    const request = route.request();
-    const path = new URL(request.url()).pathname;
-    apiRequests.push(`${request.method()} ${path}`);
-    let body = {};
-    if (path === '/api/duet/status') {
-      body = {
-        status: 'connected',
-        connected: true,
-        ready: true,
-        controlLease: true,
-        motionOwner: 'duet',
-        motionActive: false,
-        programActive: false,
-        robotModel: 'Unitree G1 EDU 23-DOF',
-        capabilities: ['base_velocity', 'arm_targets', 'arm_feedback'],
-        measuredJoints: Array(10).fill(0),
-      };
-    } else if (path === '/api/robot/pose') {
-      body = freshPoseSnapshot();
-    } else if (path === '/api/robot/joint-state') {
-      body = freshJointState();
-    } else if (path === '/api/robot/recordings' && request.method() === 'GET') {
-      body = { recordings: [] };
-    } else if (path === '/api/robot/recordings' && request.method() === 'POST') {
-      const payload = request.postDataJSON();
-      savedPayloads.push(payload);
-      body = {
-        recording: {
-          id: 'capture_test123456',
-          name: payload.name,
-          controller_version: payload.controller_version,
-          command: payload.command,
-          capture_type: payload.capture_type,
-          joint_names: payload.joint_names,
-          frames: payload.frames,
-          created_at: '2026-11-12 00:00:00',
-        },
-      };
-    } else if (path === '/api/duet/run') {
-      body = { status: 'completed', commandsExecuted: 1, armTelemetry: [] };
-    } else if (path === '/api/classroom/safe-mode') {
-      body = { enabled: false };
-    } else if (path === '/api/classroom/simulation-visibility') {
-      body = { show_simulation: true };
-    } else if (path === '/api/classroom/sidebar-settings') {
-      body = { locked_panels: [], configured: true };
-    } else if (path === '/api/classroom/me') {
-      body = { data_revision: 0 };
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(body),
-    });
-  });
-
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Open app settings' }).click();
-  await page.getByRole('checkbox', { name: 'Enable DUET version two' }).check();
-  await expect(page.getByText('Ready to capture odom → pelvis tf2 pose and all 23 measured joints.')).toBeVisible();
-  await page.getByRole('textbox', { name: 'Position capture name' }).fill('Measured walk and turn');
-  await page.getByRole('checkbox', { name: 'Confirm robot workspace is clear' }).check();
-  await page.getByRole('button', { name: 'Run & capture position' }).click();
-  await expect.poll(() => savedPayloads.length, { timeout: 8000 }).toBe(1);
-  await expect(page.getByText('Measured walk and turn', { exact: true })).toBeVisible();
-  expect(apiRequests).toContain('POST /api/duet/run');
-  expect(savedPayloads).toHaveLength(1);
-  expect(savedPayloads[0].name).toBe('Measured walk and turn');
-  expect(savedPayloads[0].controller_version).toBe('duet');
-  expect(savedPayloads[0].capture_type).toBe('position_calibration');
-  expect(savedPayloads[0].command).toBe('duet.walk(1)\nduet.turn_left(1)');
-  expect(savedPayloads[0].frames.length).toBeGreaterThanOrEqual(2);
-  expect(savedPayloads[0].joint_names).toEqual(G1_JOINT_NAMES);
-  expect(savedPayloads[0].frames[0].joints).toHaveLength(23);
-  expect(savedPayloads[0].frames[0].pose.frame_id).toBe('odom');
-  await page.getByRole('button', {
-    name: 'Play recording Measured walk and turn in simulator',
-  }).click();
-  await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toHaveCount(0);
-});
-
-test('teacher rate sweep tests ten polling rates during a bounded DUET walk cycle and exports results', async ({ page }) => {
-  test.setTimeout(180000);
-  const apiRequests = [];
-  let poseReadCount = 0;
-  let jointReadCount = 0;
-  const sweepCodes = [];
-  let injectStaleJointSample = true;
-  await page.addInitScript(() => {
-    localStorage.setItem('edu-classroom-session', JSON.stringify({
-      token: 'teacher-rate-sweep-token',
-      user: { role: 'teacher', username: 'teacher-rate-sweep-test' },
-    }));
-  });
-  await page.route('**/api/**', async (route) => {
-    const request = route.request();
-    const path = new URL(request.url()).pathname;
-    apiRequests.push(`${request.method()} ${path}`);
-    let body = {};
-    if (path === '/api/duet/status') {
-      body = {
-        status: 'connected',
-        connected: true,
-        ready: true,
-        controlLease: true,
-        motionOwner: 'duet',
-        motionActive: false,
-        programActive: false,
-        robotModel: 'Unitree G1 EDU 23-DOF',
-        capabilities: ['base_velocity', 'arm_targets', 'arm_feedback'],
-        measuredJoints: Array(10).fill(0),
-      };
-    } else if (path === '/api/robot/pose') {
-      poseReadCount += 1;
-      body = freshPoseSnapshot();
-      body.poses[0].timestamp = new Date(Date.parse('2026-11-12T00:00:00Z') + poseReadCount * 10).toISOString();
-      body.poses[0].x = poseReadCount * 0.001;
-    } else if (path === '/api/robot/joint-state') {
-      jointReadCount += 1;
-      body = freshJointState();
-      body.received_at = new Date(Date.parse('2026-11-12T00:00:00Z') + jointReadCount * 5).toISOString();
-      body.positions_rad[0] = jointReadCount * 0.001;
-      if (sweepCodes.length === 5 && injectStaleJointSample) {
-        body.age_ms = 1000;
-        injectStaleJointSample = false;
-      }
-    } else if (path === '/api/robot/recordings' && request.method() === 'GET') {
-      body = { recordings: [] };
-    } else if (path === '/api/duet/run') {
-      sweepCodes.push(request.postDataJSON().code);
-      body = { status: 'completed', commandsExecuted: 2, armTelemetry: [] };
-    } else if (path === '/api/classroom/safe-mode') {
-      body = { enabled: false };
-    } else if (path === '/api/classroom/simulation-visibility') {
-      body = { show_simulation: true };
-    } else if (path === '/api/classroom/sidebar-settings') {
-      body = { locked_panels: [], configured: true };
-    } else if (path === '/api/classroom/me') {
-      body = { data_revision: 0 };
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(body),
-    });
-  });
-
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Open app settings' }).click();
-  await page.getByRole('checkbox', { name: 'Enable DUET version two' }).check();
-  await expect(page.getByText('Ready to capture odom → pelvis tf2 pose and all 23 measured joints.')).toBeVisible();
-  const sweepButton = page.getByRole('button', { name: 'Run sensor-rate sweep' });
-  await expect(sweepButton).toBeDisabled();
-  await expect(page.getByText('Confirm the workspace is clear above to enable the sweep.')).toBeVisible();
-  await page.getByRole('checkbox', { name: 'Confirm robot workspace is clear' }).check();
-  await expect(sweepButton).toBeEnabled();
-  await sweepButton.click();
-  await expect(page.getByRole('button', { name: 'Preview sweep report' })).toBeVisible({ timeout: 150000 });
-
-  expect(sweepCodes).toHaveLength(11);
-  expect(sweepCodes.every((code) => code === 'duet.walk(1)\nduet.backward(1)')).toBe(true);
-  expect(apiRequests.filter((request) => request === 'POST /api/duet/run')).toHaveLength(11);
-  await page.getByRole('button', { name: 'Preview sweep report' }).click();
-  const reportPreview = page.getByRole('dialog', { name: 'File preview: g1-sensor-rate-sweep.json' });
-  const report = JSON.parse(await reportPreview.locator('pre').textContent());
-  expect(report.commanded_motion).toBe(true);
-  expect(report.status).toBe('complete');
-  expect(report.phases).toHaveLength(10);
-  expect(report.phases.every((phase) => phase.measurable)).toBe(true);
-  expect(report.phases[4].attempts).toBe(2);
-  expect(report.phases.at(-1).target_rate_hz).toBe(200);
-  expect(report.readings[0].joint_positions_rad).toHaveLength(23);
-  await page.getByRole('button', { name: 'Close preview' }).click({ force: true });
-  const [download] = await Promise.all([
-    page.waitForEvent('download'),
-    page.getByRole('button', { name: 'Export sweep report JSON' }).click(),
-  ]);
-  expect(download.suggestedFilename()).toBe('g1-sensor-rate-sweep.json');
 });
 
 test('teacher captures legacy command series with pose and all 23 joint samples', async ({ page }) => {
@@ -1163,7 +888,7 @@ test('starter motion library is visible to students and loading an example does 
       });
       return;
     }
-    if (['/api/run', '/api/duet/run', '/api/classroom/submit-code'].includes(url.pathname)) {
+    if (['/api/run', '/api/classroom/submit-code'].includes(url.pathname)) {
       loadRequests.push(url.pathname);
     }
     await route.fulfill({
@@ -1195,7 +920,7 @@ test('shared motion preview loads the sequence and closes Library without runnin
   await page.route('**/api/**', async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
-    if (['/api/run', '/api/duet/run', '/api/classroom/submit-code'].includes(path)) {
+    if (['/api/run', '/api/classroom/submit-code'].includes(path)) {
       loadRequests.push(path);
     }
     await route.fulfill({
@@ -1254,7 +979,6 @@ test('student can name a project save and is told that teacher approval is requi
             sceneObjects: [{ id: 'box-1' }],
             plannerWaypoints: [],
             generatedCode: 'robot.walk(1)',
-            duetCode: '',
           },
         }),
       });
@@ -1593,7 +1317,6 @@ test('guest data revision clears a cached workspace after a teacher reset', asyn
     }));
     localStorage.setItem('edu-classroom-data-revision:101', '0');
     localStorage.setItem('edu-scene-objects:101', JSON.stringify([{ id: 'old-guest-object' }]));
-    localStorage.setItem('uni-edu-duet-arm-motions:101', '[]');
   });
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
@@ -1619,9 +1342,6 @@ test('guest data revision clears a cached workspace after a teacher reset', asyn
   await expect.poll(() => page.evaluate(
     () => localStorage.getItem('edu-classroom-data-revision:101'),
   )).toBe('1');
-  await expect.poll(() => page.evaluate(
-    () => localStorage.getItem('uni-edu-duet-arm-motions:101'),
-  )).toBeNull();
 });
 
 test('teacher can hide Blocks and IDE tabs and restore them from settings', async ({ page }) => {
@@ -1805,7 +1525,6 @@ test('teacher can review and rerun a completed queued request', async ({ page })
       sceneObjects: [{ id: 'box-1', type: 'box', x: 1, y: 2 }],
       plannerWaypoints: [{ id: 'a', x: 0, y: 0 }, { id: 'b', x: 1, y: 0 }],
       generatedCode: 'robot.walktime(1)',
-      duetCode: 'duet.move(0.1, 0, 0, 0.5)',
       plannerMode: 'manual',
       plannerLabel: 'student route',
       plannerVariants: { initial: 'robot.walktime(1)' },
@@ -1968,81 +1687,6 @@ test('teacher can explicitly retry a failed queue item', async ({ page }) => {
   await expect.poll(() => runRequests).toEqual([failedItem.id]);
 });
 
-test('teacher can save a completed queued DUET program as a named command', async ({ page }) => {
-  const savedMotions = [];
-  let queuedItem = {
-    id: 'queued-duet-motion',
-    name: 'student-wave',
-    student: 'student1',
-    status: 'queued',
-    controller_version: 'duet',
-    code: 'duet.wave_left("mid", 1)',
-    planner_request: null,
-    project_snapshot: {},
-  };
-  await page.addInitScript(() => {
-    localStorage.setItem('edu-classroom-session', JSON.stringify({
-      token: 'teacher-duet-save-token',
-      user: { role: 'teacher', username: 'teacher' },
-    }));
-  });
-  await page.route('**/api/**', async (route) => {
-    const request = route.request();
-    const path = new URL(request.url()).pathname;
-    if (path === '/api/classroom/run-next' && request.method() === 'POST') {
-      queuedItem = { ...queuedItem, status: 'completed' };
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ status: 'completed', item: queuedItem, process: { status: 'completed' } }),
-      });
-      return;
-    }
-    if (path === '/api/duet/motions' && request.method() === 'POST') {
-      const requestBody = request.postDataJSON();
-      savedMotions.push(requestBody);
-      await route.fulfill({
-        status: 201,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          motion: { id: 'teacher-wave-a1b2c3d4', name: requestBody.name, code: requestBody.code },
-        }),
-      });
-      return;
-    }
-    const responses = {
-      '/api/classroom/codes': { codes: [] },
-      '/api/classroom/queue': { items: [queuedItem] },
-      '/api/classroom/users': { users: [{ username: 'teacher', role: 'teacher' }] },
-      '/api/classroom/status': { status: 'idle' },
-      '/api/classroom/projects/all': { projects: [] },
-      '/api/classroom/project': { project: { name: 'default', sceneObjects: [], plannerWaypoints: [], generatedCode: '' } },
-      '/api/planner/settings': { active_mode: 'manual' },
-      '/api/robot/status': { sdkAvailable: false, running: false },
-    };
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(responses[path] || {}),
-    });
-  });
-
-  await page.goto('/');
-  await page.getByRole('button', { name: 'IDE', exact: true }).click();
-  await page.getByRole('button', { name: 'Open queue' }).click();
-  await page.getByRole('button', { name: 'Review request' }).click();
-  const dialog = page.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Approve & run queued request' }).click();
-  await expect(dialog.getByText('Request completed. Physical movement is not independently verified.')).toBeVisible();
-  await dialog.getByLabel('I reviewed the completed motion and it matched the intended result.').check();
-  await dialog.getByLabel('Name the successful DUET motion').fill('Teacher wave');
-  await page.getByRole('button', { name: 'Save command' }).click();
-  await expect.poll(() => savedMotions).toEqual([{
-    name: 'Teacher wave',
-    code: 'duet.wave_left("mid", 1)',
-  }]);
-});
-
 test('student can open a shared mode-2 project as a private copy with its original route visible', async ({ page }) => {
   const projectSaves = [];
   const sharedProject = {
@@ -2051,7 +1695,6 @@ test('student can open a shared mode-2 project as a private copy with its origin
     sceneObjects: [{ id: 'box-1', type: 'box', x: 1, y: 2 }],
     plannerWaypoints: [{ id: 'start', x: 0, y: 0 }, { id: 'goal', x: 1, y: 0 }],
     generatedCode: 'robot.walktime(1.2)',
-    duetCode: '',
     plannerMode: 'sensor_corrected',
     plannerLabel: 'Checkpoint route',
     plannerVariants: {
@@ -2208,225 +1851,6 @@ test('student view does not expose teacher account management', async ({ page })
   await expect(page.getByLabel('New student username')).toHaveCount(0);
 });
 
-test('device camera preview remains local and stops when leaving Vision to Motion', async ({ page }) => {
-  const apiRequests = [];
-  await page.addInitScript(() => {
-    localStorage.setItem('edu-classroom-session', JSON.stringify({
-      token: 'teacher-camera-preview-token',
-      user: { role: 'teacher', username: 'teacher' },
-    }));
-    let stopCount = 0;
-    window.cameraPreviewTestState = {
-      requestCount: 0,
-      stopCount: () => stopCount,
-    };
-    Object.defineProperty(navigator, 'mediaDevices', {
-      configurable: true,
-      value: {
-        getUserMedia: async () => {
-          window.cameraPreviewTestState.requestCount += 1;
-          return {
-            getTracks: () => [{ stop: () => { stopCount += 1; } }],
-          };
-        },
-      },
-    });
-    Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
-      configurable: true,
-      get() { return this.testSrcObject; },
-      set(value) { this.testSrcObject = value; },
-    });
-    HTMLMediaElement.prototype.play = () => Promise.resolve();
-  });
-  await page.route('**/api/**', async (route) => {
-    apiRequests.push(new URL(route.request().url()).pathname);
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({}),
-    });
-  });
-
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Vision to Motion' }).click();
-  const legacyCameraNotice = page.getByText(/Camera-to-motion pose inference is not implemented/);
-  await legacyCameraNotice.scrollIntoViewIfNeeded();
-  await expect(legacyCameraNotice).toBeVisible();
-  await page.getByRole('button', { name: 'Start preview' }).click();
-  await expect(page.getByRole('button', { name: 'Stop preview' })).toBeVisible();
-  expect(await page.evaluate(() => window.cameraPreviewTestState.requestCount)).toBe(1);
-  expect(apiRequests.some((path) => path.includes('camera'))).toBe(false);
-
-  await page.getByRole('button', { name: 'Blocks', exact: true }).last().click();
-  await expect.poll(() => page.evaluate(() => window.cameraPreviewTestState.stopCount())).toBe(1);
-  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => /camera|video/i.test(key)))).toEqual([]);
-});
-
-test('device camera preview stops when switching to a robot camera source', async ({ page }) => {
-  const apiRequests = [];
-  await page.addInitScript(() => {
-    localStorage.setItem('edu-classroom-session', JSON.stringify({
-      token: 'teacher-camera-source-test-token',
-      user: { role: 'teacher', username: 'teacher' },
-    }));
-    let stopCount = 0;
-    window.cameraSourceTestState = {
-      stopCount: () => stopCount,
-    };
-    Object.defineProperty(navigator, 'mediaDevices', {
-      configurable: true,
-      value: {
-        getUserMedia: async () => ({
-          getTracks: () => [{ stop: () => { stopCount += 1; } }],
-        }),
-      },
-    });
-    Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
-      configurable: true,
-      get() { return this.testSrcObject; },
-      set(value) { this.testSrcObject = value; },
-    });
-    HTMLMediaElement.prototype.play = () => Promise.resolve();
-  });
-  await page.route('**/api/**', async (route) => {
-    apiRequests.push(new URL(route.request().url()).pathname);
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({}),
-    });
-  });
-
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Vision to Motion' }).click();
-  await page.getByRole('button', { name: 'Start preview' }).click();
-  await expect(page.getByRole('button', { name: 'Stop preview' })).toBeVisible();
-  await page.getByLabel('Camera source').selectOption('robot');
-
-  await expect.poll(() => page.evaluate(() => window.cameraSourceTestState.stopCount())).toBe(1);
-  await expect(page.getByText('Run teacher sensor discovery and select one fresh image topic.')).toBeVisible();
-  expect(apiRequests.some((path) => path.includes('camera'))).toBe(false);
-  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => /camera|video/i.test(key)))).toEqual([]);
-});
-
-test('teacher can preview one explicitly selected fresh robot camera topic', async ({ page }) => {
-  const topic = '/camera/color/image_raw';
-  let frameRequests = 0;
-  await page.addInitScript(() => {
-    localStorage.setItem('edu-classroom-session', JSON.stringify({
-      token: 'teacher-camera-stream-token',
-      user: { role: 'teacher', username: 'teacher' },
-    }));
-  });
-  await page.route('**/api/sensors/discover', async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        lidar: { discovery: { ros: { pointclouds: [], sources: [], diagnostics: [] } }, distance: {}, calibration: {} },
-        cameras: {
-          sources: {
-            unitree: {
-              image_topics: [{
-                name: topic,
-                type: 'sensor_msgs/msg/Image',
-                frame_id: 'camera_color_optical_frame',
-                fresh: true,
-                age_ms: 20,
-              }],
-              camera_info_topics: [],
-            },
-          },
-        },
-      }),
-    });
-  });
-  await page.route('**/api/sensors/camera/frame**', async (route) => {
-    frameRequests += 1;
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/octet-stream',
-      headers: {
-        'X-Camera-Topic': topic,
-        'X-Camera-Frame-Id': 'camera_color_optical_frame',
-        'X-Camera-Encoding': 'rgb8',
-        'X-Camera-Width': '1',
-        'X-Camera-Height': '1',
-        'X-Camera-Step': '3',
-        'X-Camera-Timestamp': '2026-10-29T00:00:00+00:00',
-        'X-Camera-Receive-Age-Ms': '4',
-        'X-Camera-Stamp-Age-Ms': '20',
-        'Cache-Control': 'no-store',
-      },
-      body: Buffer.from([255, 0, 0]),
-    });
-  });
-  await page.route('**/api/**', async (route) => {
-    const path = new URL(route.request().url()).pathname;
-    if (path === '/api/sensors/discover' || path === '/api/sensors/camera/frame') {
-      await route.fallback();
-      return;
-    }
-    await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
-  });
-
-  await page.goto('/');
-  await openConnectionPanel(page);
-  await page.getByRole('button', { name: 'Discover sensors' }).click();
-  await page.getByRole('button', { name: 'Close connection panel' }).click();
-  await page.getByRole('button', { name: 'Vision to Motion' }).click();
-  await page.getByLabel('Camera source').selectOption('robot');
-  await page.getByLabel('Robot camera topic').selectOption(topic);
-
-  await expect(page.getByRole('status').filter({ hasText: topic })).toContainText('stamp 20 ms');
-  await expect.poll(() => frameRequests).toBeGreaterThan(0);
-  expect(await page.locator('canvas[aria-label="Transient G1 ROS camera preview"]').evaluate((canvas) => canvas.width)).toBe(1);
-  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => /camera|video/i.test(key)))).toEqual([]);
-});
-
-test('DUET prompt and vision tabs expose both approved motion modes', async ({ page }) => {
-  await page.addInitScript(() => {
-    localStorage.setItem('edu-classroom-session', JSON.stringify({
-      token: 'teacher-duet-mode-test-token',
-      user: { role: 'teacher', username: 'teacher' },
-    }));
-  });
-  await page.route('**/api/**', async (route) => {
-    const path = new URL(route.request().url()).pathname;
-    const responses = {
-      '/api/classroom/codes': { codes: [] },
-      '/api/classroom/queue': { items: [] },
-      '/api/classroom/users': { users: [{ username: 'teacher', role: 'teacher' }] },
-      '/api/classroom/status': { status: 'idle' },
-      '/api/classroom/projects/all': { projects: [] },
-      '/api/classroom/project': { project: { name: 'default', sceneObjects: [], plannerWaypoints: [], generatedCode: '' } },
-      '/api/planner/settings': { active_mode: 'manual' },
-      '/api/robot/status': { sdkAvailable: false, running: false },
-      '/api/duet/motions': { motions: [] },
-    };
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(responses[path] || {}),
-    });
-  });
-
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Open app settings' }).click();
-  await page.getByRole('checkbox', { name: 'Enable DUET version two' }).check();
-  await page.getByRole('button', { name: 'Close', exact: true }).click();
-
-  await page.getByRole('button', { name: 'Prompt to Motion' }).click();
-  await expect(page.getByText('DUET motion mode')).toBeVisible();
-  await page.getByRole('button', { name: 'Follow and save' }).click();
-  await expect(page.getByText('Create a bounded motion series, review and run it, then save it as one named DUET command.')).toBeVisible();
-
-  await page.getByRole('button', { name: 'Vision to Motion' }).click();
-  await expect(page.getByText('DUET motion mode')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Follow and save' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByText('Vision to DUET motion')).toBeVisible();
-});
-
 test('student view hides legacy arm holds and diagnostics without exposing sensor controls', async ({ page }) => {
   const sensorRequests = [];
   await page.addInitScript(() => {
@@ -2519,7 +1943,7 @@ test('teacher can read and set speaker volume from Settings', async ({ page }) =
   await page.getByRole('button', { name: 'Open app settings' }).click();
   const volumeSlider = page.getByRole('slider', { name: 'Robot speaker volume' });
   await expect(page.getByRole('checkbox', { name: 'Show shared LiDAR map overlay in Settings' })).toBeVisible();
-  await expect(page.getByRole('checkbox', { name: 'Enable DUET version two' })).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: 'Enable DUET version two' })).toHaveCount(0);
   await expect(page.getByRole('checkbox', { name: 'Enable Safe Mode spatial guards' })).toBeVisible();
   await expect(page.getByRole('checkbox', { name: 'Hide Path Planner tab from sidebar' })).toBeVisible();
   await expect(volumeSlider).toBeEnabled();
@@ -4297,200 +3721,4 @@ test('students can add, move, delete, and compile planner waypoints', async ({ p
   await expect(page.getByText('Waypoint 2', { exact: true })).toHaveCount(0);
   await expect(page.getByText('Waypoint 1', { exact: true })).toBeVisible();
   await expect(page.locator('[data-testid="waypoint-total-distance"]')).toHaveCount(0);
-});
-
-test('teacher DUET commissioning supports retry, review, failure, and copyable evidence without legacy runs', async ({ page }) => {
-  const requests = [];
-  const abortRequests = [];
-  const steps = [
-    { id: 'base-custom-vector', title: 'Custom bounded base vector', expected: 'Brief bounded motion then zero velocity.', code: 'duet.move(0.05, 0.05, 0.1, 0.5)', status: 'pending', attempts: [] },
-    { id: 'program-stop-command', title: 'DUET program stop command', expected: 'The executor reports stopped.', code: 'duet.stop()', status: 'pending', attempts: [] },
-  ];
-  let report = { status: 'not_started', current_step: null, steps: [], commissioning_enabled: true };
-  const evidence = {
-    report: { status: 'failed', report_id: 'commissioning-e2e', steps: [] },
-    events: [{ event: 'step_reviewed', passed: false }],
-    event_log: '{"event":"step_reviewed","passed":false}\n',
-  };
-
-  await page.addInitScript(() => {
-    localStorage.setItem('edu-classroom-session', JSON.stringify({
-      token: 'teacher-duet-commissioning-token',
-      user: { role: 'teacher', username: 'teacher' },
-    }));
-    window.__copiedCommissioningEvidence = null;
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: {
-        writeText: async (text) => {
-          window.__copiedCommissioningEvidence = text;
-        },
-      },
-    });
-  });
-  page.on('dialog', (dialog) => dialog.accept());
-  await page.route('**/api/**', async (route) => {
-    const request = route.request();
-    const url = new URL(request.url());
-    const path = url.pathname;
-    requests.push({ path, method: request.method(), body: request.postDataJSON() });
-    let body = {};
-
-    if (path === '/api/classroom/codes') body = { codes: [] };
-    else if (path === '/api/classroom/queue') body = { items: [] };
-    else if (path === '/api/classroom/users') body = { users: [{ username: 'teacher', role: 'teacher' }] };
-    else if (path === '/api/classroom/status') body = { status: 'idle' };
-    else if (path === '/api/classroom/projects/all') body = { projects: [] };
-    else if (path === '/api/classroom/project') body = { project: { name: 'default', sceneObjects: [], plannerWaypoints: [], generatedCode: '' } };
-    else if (path === '/api/robot/status') body = { sdkAvailable: false, running: false };
-    else if (path === '/api/duet/commissioning' && request.method() === 'GET') body = report;
-    else if (path === '/api/duet/commissioning/evidence') body = evidence;
-    else if (path === '/api/duet/connect') {
-      body = { status: 'connected', ready: true, connected: true, motionOwner: 'duet', capabilities: ['base_velocity', 'arm_targets'] };
-    } else if (path === '/api/duet/commissioning/start') {
-      report = {
-        report_id: 'commissioning-e2e',
-        status: 'in_progress',
-        current_step: 0,
-        commissioning_enabled: true,
-        steps: steps.map((step) => ({ ...step, attempts: [...step.attempts] })),
-      };
-      body = report;
-    } else if (path === '/api/duet/commissioning/step') {
-      const { step_index: stepIndex } = request.postDataJSON();
-      const step = report.steps[stepIndex];
-      step.attempts.push({ attempt: step.attempts.length + 1 });
-      step.status = 'awaiting_review';
-      step.result = { status: 'completed', commandsExecuted: 1, armTelemetry: [] };
-      body = report;
-    } else if (path === '/api/duet/commissioning/review') {
-      const review = request.postDataJSON();
-      const step = report.steps[review.step_index];
-      step.review = review;
-      if (review.passed) {
-        step.status = 'passed';
-        report.current_step += 1;
-      } else {
-        step.status = 'failed';
-        report.status = 'failed';
-      }
-      body = report;
-    } else if (path === '/api/duet/commissioning/abort') {
-      abortRequests.push(path);
-      report.status = 'aborted';
-      body = report;
-    }
-
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
-  });
-
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Open app settings' }).click();
-  await page.getByRole('checkbox', { name: 'Enable DUET version two' }).check();
-  await page.getByRole('button', { name: 'Close', exact: true }).click();
-  await openConnectionPanel(page);
-  const connectionPanel = page.getByRole('dialog', { name: 'Robot connection panel' });
-  await expect(connectionPanel.getByText('Teacher-only DUET commissioning')).toBeVisible();
-  page.on('dialog', (dialog) => dialog.accept());
-  await connectionPanel.getByRole('button', { name: 'Connect', exact: true }).click();
-  await connectionPanel.getByRole('button', { name: 'Start full test sequence' }).click();
-  await connectionPanel.getByRole('button', { name: 'Run test 1' }).click();
-  await connectionPanel.getByRole('button', { name: 'Run again' }).click();
-
-  const observedResult = connectionPanel.getByLabel('DUET commissioning observed result');
-  await observedResult.fill('Observed the test response and confirmed the expected direction.');
-  const nextButton = connectionPanel.getByRole('button', { name: 'Next', exact: true });
-  await expect(nextButton).toBeDisabled();
-  await connectionPanel.getByLabel('I physically observed the expected robot response for this test.').check();
-  await expect(nextButton).toBeEnabled();
-  await nextButton.click();
-
-  await connectionPanel.getByRole('button', { name: 'Run test 2' }).click();
-  await connectionPanel.getByLabel('DUET commissioning observed result').fill('Observed a discrepancy; stopping this commissioning run.');
-  await connectionPanel.getByRole('button', { name: 'Fail and stop sequence' }).click();
-  await expect(connectionPanel.getByText('failed', { exact: true })).toBeVisible();
-  await connectionPanel.getByRole('button', { name: 'Copy evidence' }).click();
-  await expect(connectionPanel.getByLabel('Selectable DUET commissioning report and event log')).toHaveValue(/commissioning-e2e/);
-  await expect.poll(() => page.evaluate(() => window.__copiedCommissioningEvidence)).toContain('"event_log"');
-
-  await connectionPanel.getByRole('button', { name: 'Start a new full test' }).click();
-  await connectionPanel.getByRole('button', { name: 'Abort and request STOP' }).click();
-  await expect(connectionPanel.getByText('aborted', { exact: true })).toBeVisible();
-  expect(abortRequests).toHaveLength(1);
-
-  const reviewRequests = requests.filter((request) => request.path === '/api/duet/commissioning/review');
-  expect(reviewRequests.map(({ body }) => body.observed_result)).toEqual([
-    'Observed the test response and confirmed the expected direction.',
-    'Observed a discrepancy; stopping this commissioning run.',
-  ]);
-  expect(requests.filter(({ path }) => path === '/api/duet/commissioning/step')).toHaveLength(3);
-  expect(requests.some(({ path }) => path === '/api/run' || path === '/api/duet/run')).toBe(false);
-});
-
-test('DUET commissioning is hidden from students', async ({ page }) => {
-  const commissioningRequests = [];
-  await page.addInitScript(() => {
-    localStorage.setItem('edu-classroom-session', JSON.stringify({
-      token: 'student-duet-commissioning-token',
-      user: { role: 'student', username: 'student1' },
-    }));
-  });
-  await page.route('**/api/**', async (route) => {
-    const path = new URL(route.request().url()).pathname;
-    if (path.startsWith('/api/duet/commissioning')) commissioningRequests.push(path);
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({}),
-    });
-  });
-
-  await page.goto('/');
-  await expect(page.getByText('Teacher-only DUET commissioning')).toHaveCount(0);
-  expect(commissioningRequests).toEqual([]);
-});
-
-test('teacher commissioning controls stay disabled when the backend feature gate is off', async ({ page }) => {
-  await page.addInitScript(() => {
-    localStorage.setItem('edu-classroom-session', JSON.stringify({
-      token: 'teacher-duet-commissioning-disabled-token',
-      user: { role: 'teacher', username: 'teacher' },
-    }));
-  });
-  const startRequests = [];
-  await page.route('**/api/**', async (route) => {
-    const request = route.request();
-    const path = new URL(request.url()).pathname;
-    let body = {};
-    if (path === '/api/classroom/codes') body = { codes: [] };
-    else if (path === '/api/classroom/queue') body = { items: [] };
-    else if (path === '/api/classroom/users') body = { users: [{ username: 'teacher', role: 'teacher' }] };
-    else if (path === '/api/classroom/status') body = { status: 'idle' };
-    else if (path === '/api/classroom/projects/all') body = { projects: [] };
-    else if (path === '/api/classroom/project') body = { project: { name: 'default', sceneObjects: [], plannerWaypoints: [], generatedCode: '' } };
-    else if (path === '/api/robot/status') body = { sdkAvailable: false, running: false };
-    else if (path === '/api/duet/commissioning') {
-      body = { status: 'not_started', steps: [], current_step: null, commissioning_enabled: false };
-    } else if (path === '/api/duet/connect') {
-      body = { status: 'connected', ready: true, connected: true, motionOwner: 'duet' };
-    } else if (path === '/api/duet/commissioning/start') {
-      startRequests.push(path);
-    }
-
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
-  });
-
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Open app settings' }).click();
-  await page.getByRole('checkbox', { name: 'Enable DUET version two' }).check();
-  await page.getByRole('button', { name: 'Close', exact: true }).click();
-  await openConnectionPanel(page);
-  const robotSettings = page.getByTestId('teacher-robot-settings');
-  page.on('dialog', (dialog) => dialog.accept());
-  await robotSettings.getByRole('button', { name: 'Connect', exact: true }).click();
-  await expect(robotSettings.getByText('Guided commissioning is disabled.')).toBeVisible();
-  const startButton = robotSettings.getByRole('button', { name: 'Start full test sequence' });
-  await expect(startButton).toBeDisabled();
-  await startButton.click({ force: true });
-  expect(startRequests).toEqual([]);
 });

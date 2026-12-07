@@ -16,15 +16,10 @@ SAFE_MODE_ARM_INFLATION_METERS = 0.2
 REGISTERED_OBSTACLE_MAX_AGE_MS = 1_500
 REGISTERED_OBSTACLE_MAX_POINTS = 5_000
 BASE_FOOTPRINT = {"front": 0.175, "rear": 0.175, "half_width": 0.225}
-_DUET_MODEL_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(__file__)),
-    "vendor",
-    "DUET",
-    "src",
-    "assets",
-    "robots",
-    "unitree_g1",
-    "xmls",
+_G1_MODEL_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "static",
+    "g1",
     "g1_23dof.xml",
 )
 
@@ -65,7 +60,7 @@ def current_navigation_safety_snapshot() -> dict[str, Any]:
 
 
 @lru_cache(maxsize=4)
-def _arm_model_envelopes(model_path: str = _DUET_MODEL_PATH) -> tuple[dict[str, float], ...]:
+def _arm_model_envelopes(model_path: str = _G1_MODEL_PATH) -> tuple[dict[str, float], ...]:
     try:
         root = ET.parse(model_path).getroot()
     except (OSError, ET.ParseError) as error:

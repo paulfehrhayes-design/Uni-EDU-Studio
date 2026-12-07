@@ -93,6 +93,11 @@ class RegisteredSafeModeTests(unittest.TestCase):
     def test_arm_envelope_uses_model_reach_and_requested_inflation(self):
         envelopes = _arm_model_envelopes()
         self.assertEqual(len(envelopes), 2)
+        self.assertTrue(
+            _arm_model_envelopes.__wrapped__.__defaults__[0].endswith(
+                "backend/static/g1/g1_23dof.xml"
+            )
+        )
         self.assertGreater(envelopes[0]["radius"], SAFE_MODE_ARM_INFLATION_METERS)
         self.assertAlmostEqual(envelopes[0]["y"], -envelopes[1]["y"], places=4)
 

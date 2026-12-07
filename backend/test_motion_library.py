@@ -7,20 +7,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
-import duet_robot
 import g1_robot
 
 
 class StarterMotionLibraryTests(unittest.TestCase):
     def test_examples_are_validated_without_executing_motion(self):
         entries = json.loads((ROOT / "motion_library" / "library.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(entries), 24)
+        self.assertEqual(len(entries), 15)
         for entry in entries:
             with self.subTest(version=entry["controller_version"], name=entry["name"]):
-                if entry["controller_version"] == "legacy":
-                    commands = g1_robot.parse_robot_program(entry["code"])
-                else:
-                    commands = duet_robot.parse_duet_program(entry["code"])
+                self.assertEqual(entry["controller_version"], "legacy")
+                commands = g1_robot.parse_robot_program(entry["code"])
                 self.assertTrue(commands)
 
     def test_legacy_reference_sequences_are_in_the_starter_library_in_order(self):
@@ -64,32 +61,30 @@ class StarterMotionLibraryTests(unittest.TestCase):
         )
 
     def test_each_activity_has_distinct_script_block_data_and_screenshots(self):
-        for version in ("legacy", "duet"):
-            folder = ROOT / "motion_library" / version
-            names = {path.stem for path in folder.glob("*.py")}
-            self.assertEqual(len(names), 15 if version == "legacy" else 9)
-            for name in names:
-                self.assertTrue((folder / f"{name}.blocks.json").is_file())
-                for view in ("blocks", "ide"):
-                    image = folder / "images" / f"{name}-{view}.png"
-                    self.assertTrue(image.is_file())
-                    self.assertTrue(image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        folder = ROOT / "motion_library" / "legacy"
+        names = {path.stem for path in folder.glob("*.py")}
+        self.assertEqual(len(names), 15)
+        for name in names:
+            self.assertTrue((folder / f"{name}.blocks.json").is_file())
+            for view in ("blocks", "ide"):
+                image = folder / "images" / f"{name}-{view}.png"
+                self.assertTrue(image.is_file())
+                self.assertTrue(image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
-    def test_two_independent_zip_archives_contain_only_their_controller_examples(self):
-        for version in ("legacy", "duet"):
-            archive_path = ROOT / "deliverables" / f"{version}-g1-edu-motion-activities.zip"
-            with zipfile.ZipFile(archive_path) as archive:
-                names = archive.namelist()
-                self.assertTrue(names)
-                self.assertTrue(all(path.startswith(f"{version}/") for path in names))
-                self.assertIn(f"{version}/walk-forward.py", names)
-                self.assertIn(f"{version}/walk-forward.blocks.json", names)
-                self.assertIn(f"{version}/images/walk-forward-blocks.png", names)
-                self.assertIn(f"{version}/images/walk-forward-ide.png", names)
-                self.assertEqual(
-                    sum(path.endswith(".py") for path in names if path.startswith(f"{version}/")),
-                    15 if version == "legacy" else 9,
-                )
+    def test_legacy_zip_archive_contains_only_legacy_examples(self):
+        archive_path = ROOT / "deliverables" / "legacy-g1-edu-motion-activities.zip"
+        with zipfile.ZipFile(archive_path) as archive:
+            names = archive.namelist()
+            self.assertTrue(names)
+            self.assertTrue(all(path.startswith("legacy/") for path in names))
+            self.assertIn("legacy/walk-forward.py", names)
+            self.assertIn("legacy/walk-forward.blocks.json", names)
+            self.assertIn("legacy/images/walk-forward-blocks.png", names)
+            self.assertIn("legacy/images/walk-forward-ide.png", names)
+            self.assertEqual(
+                sum(path.endswith(".py") for path in names if path.startswith("legacy/")),
+                15,
+            )
 
 
 if __name__ == "__main__":

@@ -1,28 +1,29 @@
 import { G1_MODEL_INFO } from './g1ModelRuntime.js';
 import {
-  G1_NOMINAL_LATERAL_METERS_PER_SECOND,
   G1_NOMINAL_STEP_METERS,
-  G1_NOMINAL_TURN_RATE_RAD_PER_SECOND,
+  G1_ESTIMATED_BACKWARD_SPEED_METERS_PER_SECOND,
+  G1_ESTIMATED_FAST_WALK_SPEED_METERS_PER_SECOND,
+  G1_ESTIMATED_FAST_STEP_SPEED_METERS_PER_SECOND,
+  G1_FAST_STEP_STARTUP_DISTANCE_LOSS_METERS,
+  G1_ESTIMATED_SIDESTEP_LEFT_SPEED_METERS_PER_SECOND,
+  G1_ESTIMATED_SIDESTEP_RIGHT_SPEED_METERS_PER_SECOND,
+  G1_ESTIMATED_SLOW_WALK_SPEED_METERS_PER_SECOND,
+  G1_ESTIMATED_TURN_RATE_RAD_PER_SECOND,
+  G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND,
   LEGACY_ARM_ACTIONS_THAT_HOLD,
   parseG1Program,
 } from './g1Commands.js';
-import {
-  getDuetArmCatalog,
-  getDuetArmGesture,
-  getDuetArmPoseTarget,
-} from './duetArmCatalog.js';
-import { getDuetCommand } from './duetCommands.js';
 import { getG1GaitEnvelope, getG1GaitJointTargets } from './g1Gait.js';
 import {
   ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
   ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
   ARM_SDK_TARGET_RATE_HZ,
   DEFAULT_ARM_POSE_RAD,
+  G1_ARM_JOINT_NAMES,
 } from './g1ArmTrajectory.js';
 import recordedMotions from '../../g1-recorded-motions.json' with { type: 'json' };
 
-const ARM_CATALOG = getDuetArmCatalog();
-const ARM_JOINTS = ARM_CATALOG.jointOrder;
+const ARM_JOINTS = G1_ARM_JOINT_NAMES;
 const ANIMATED_ARM_JOINTS = ARM_JOINTS;
 const RADIANS_TO_DEGREES = 180 / Math.PI;
 const LEGACY_HELD_ACTION_EXTRA_HOLD_SECONDS = 20;
@@ -32,74 +33,13 @@ const LEGACY_RECORDED_MOTIONS_BY_COMMAND = new Map(
     .map((recording) => [recording.command.replace(/\r/g, '').trim(), recording]),
 );
 
-const LEGACY_ARM_GESTURES = {
-  'two-hand kiss': ['legacy_kiss_both'],
-  'left kiss': ['legacy_kiss_left'],
-  'right kiss': ['legacy_kiss_right'],
-  'hands up': ['legacy_hands_up'],
-  clap: ['legacy_clap'],
-  'high five': ['legacy_high_five_right'],
-  hug: ['legacy_hug'],
-  reject: ['legacy_reject_right'],
-  'right hand up': ['legacy_hand_up_right'],
-  'x-ray': ['legacy_xray'],
-  'face wave': ['legacy_face_wave_right'],
-  'high wave': ['legacy_high_wave_right'],
-  'shake hand': ['legacy_shake_hand_right'],
-};
-
 const RECORDED_START_POSE = recordedMotions.recordings.find(
   (recording) => recording.controller_version === 'legacy',
 );
-const DEFAULT_ARM_POSE = Object.fromEntries(ARM_JOINTS.map((joint) => [
+const DEFAULT_ARM_POSE = Object.fromEntries(ARM_JOINTS.map((joint, index) => [
   joint,
-  DEFAULT_ARM_POSE_RAD[ARM_JOINTS.indexOf(joint)] * RADIANS_TO_DEGREES,
+  DEFAULT_ARM_POSE_RAD[index] * RADIANS_TO_DEGREES,
 ]));
-
-function getArmTargetsFromPose(poseName) {
-  const target = getDuetArmPoseTarget(poseName);
-  return Object.fromEntries(ARM_JOINTS.map((joint, index) => [
-    joint,
-    target[index] * RADIANS_TO_DEGREES,
-  ]));
-}
-
-export function getLegacyArmPoseTargets(action) {
-  if (action === 'release arm') {
-    return [Object.fromEntries(ARM_JOINTS.map((joint) => [joint, 0]))];
-  }
-
-  const toJointTargets = (target) => Object.fromEntries(ARM_JOINTS.map((joint, index) => [
-    joint,
-    target[index] * RADIANS_TO_DEGREES,
-  ]));
-  if (action.startsWith('pose:')) {
-    return [toJointTargets(getDuetArmPoseTarget(action.slice('pose:'.length)))];
-  }
-  if (action.startsWith('gesture:')) {
-    const gesture = getDuetArmGesture(action.slice('gesture:'.length));
-    if (!gesture) throw new Error(`Unknown simulated arm gesture: ${action}`);
-    return gesture.poses.map(({ target }) => toJointTargets(target));
-  }
-  if (action.startsWith('sequence:')) {
-    const definition = getDuetCommand(action.slice('sequence:'.length));
-    if (!definition?.armPoses || !definition.armTargets) {
-      throw new Error(`Unknown simulated arm sequence: ${action}`);
-    }
-    return definition.armTargets.map(toJointTargets);
-  }
-
-  const gestureNames = LEGACY_ARM_GESTURES[action];
-  if (!gestureNames) throw new Error(`Unknown simulated arm preset: ${action}`);
-
-  const poseNames = gestureNames.flatMap((gestureName) => {
-    const gesture = ARM_CATALOG.gestures[gestureName];
-    if (!gesture) throw new Error(`Unknown simulated arm gesture: ${gestureName}`);
-    return gesture.poses;
-  });
-  if (poseNames.at(-1) === 'carry') poseNames.pop();
-  return poseNames.map(getArmTargetsFromPose);
-}
 
 export const G1_EDU_23_ENV = {
   robotType: G1_MODEL_INFO.robotType,
@@ -122,10 +62,26 @@ export const G1_EDU_23_ENV = {
   },
   joints: G1_MODEL_INFO.joints,
   motionTemplates: {
-    walkForward: { label: 'Walk forward', speed: 0.4, description: 'Forward locomotion' },
-    walkBackward: { label: 'Walk backward', speed: -0.4, description: 'Backward locomotion' },
-    turnLeft: { label: 'Turn left', turnRate: 0.6, description: 'Left rotation' },
-    turnRight: { label: 'Turn right', turnRate: -0.6, description: 'Right rotation' },
+    walkForward: {
+      label: 'Walk forward',
+      speed: G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND,
+      description: 'Forward locomotion',
+    },
+    walkBackward: {
+      label: 'Walk backward',
+      speed: -G1_ESTIMATED_BACKWARD_SPEED_METERS_PER_SECOND,
+      description: 'Backward locomotion',
+    },
+    turnLeft: {
+      label: 'Turn left',
+      turnRate: G1_ESTIMATED_TURN_RATE_RAD_PER_SECOND,
+      description: 'Left rotation',
+    },
+    turnRight: {
+      label: 'Turn right',
+      turnRate: -G1_ESTIMATED_TURN_RATE_RAD_PER_SECOND,
+      description: 'Right rotation',
+    },
     stop: { label: 'Stop', description: 'Stop all movement' },
     standUp: { label: 'Stand up', description: 'Return to neutral standing pose' },
   },
@@ -370,7 +326,7 @@ export function buildPlannerMotionCommands(waypoints = []) {
     if (Math.abs(turnDelta) >= 5) {
       commands.push(`robot.turn("${turnDelta > 0 ? 'left' : 'right'}", ${Math.abs(turnDelta).toFixed(2)})`);
     }
-    let remainingSeconds = distance / 0.4;
+    let remainingSeconds = distance / G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND;
     while (remainingSeconds > 0.001) {
       const segmentSeconds = Math.min(10, remainingSeconds);
       commands.push(`robot.walktime(${segmentSeconds.toFixed(3)})`);
@@ -970,9 +926,20 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       methodName === 'slowwalk' || methodName === 'slowwalktime' || methodName === 'fastwalk' || methodName === 'fastwalktime') {
       const isTime = methodName.endsWith('time');
       const isBackward = methodName === 'backward' || methodName === 'backwardtime';
-      const speed = methodName.startsWith('slow') ? 0.2 : methodName.startsWith('fast') ? 0.8 : 0.4;
-      const duration = isTime ? firstNumber : firstNumber * G1_NOMINAL_STEP_METERS / speed;
-      const distance = duration * speed;
+      const speed = methodName.startsWith('slow')
+        ? G1_ESTIMATED_SLOW_WALK_SPEED_METERS_PER_SECOND
+        : methodName.startsWith('fast')
+          ? G1_ESTIMATED_FAST_WALK_SPEED_METERS_PER_SECOND
+          : isBackward
+            ? G1_ESTIMATED_BACKWARD_SPEED_METERS_PER_SECOND
+            : G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND;
+      const duration = isTime
+        ? firstNumber
+        : methodName === 'fastwalk'
+          ? (firstNumber * G1_NOMINAL_STEP_METERS + G1_FAST_STEP_STARTUP_DISTANCE_LOSS_METERS)
+            / G1_ESTIMATED_FAST_STEP_SPEED_METERS_PER_SECOND
+          : firstNumber * G1_NOMINAL_STEP_METERS / speed;
+      const distance = isTime ? duration * speed : firstNumber * G1_NOMINAL_STEP_METERS;
       const summary = isTime ? `${duration.toFixed(2)} seconds` : `${firstNumber.toFixed(1)} steps`;
       walkThrough(
         distance,
@@ -987,10 +954,13 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       const side = /["']right["']/i.test(argsRaw) ? -90 : 90;
       const stepCountMatch = argsRaw.match(/,\s*(\d+)/);
       const stepCount = stepCountMatch ? Number(stepCountMatch[1]) : 1;
+      const lateralSpeed = side > 0
+        ? G1_ESTIMATED_SIDESTEP_LEFT_SPEED_METERS_PER_SECOND
+        : G1_ESTIMATED_SIDESTEP_RIGHT_SPEED_METERS_PER_SECOND;
       const previousHeading = heading;
       heading += side;
       const sidestepDistance = G1_NOMINAL_STEP_METERS * stepCount;
-      const sidestepDuration = sidestepDistance / G1_NOMINAL_LATERAL_METERS_PER_SECOND;
+      const sidestepDuration = sidestepDistance / lateralSpeed;
       walkThrough(
         sidestepDistance,
         1,
@@ -1015,18 +985,30 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
         Math.max(10, Math.ceil(Math.abs(amount) / 6)),
         delta > 0 ? 'Turn Left' : 'Turn Right',
         `${Math.abs(amount)}°`,
-        Math.abs((amount * Math.PI / 180) / G1_NOMINAL_TURN_RATE_RAD_PER_SECOND),
+        Math.abs((amount * Math.PI / 180) / G1_ESTIMATED_TURN_RATE_RAD_PER_SECOND),
       );
     }
 
     if (methodName === 'turnLeft') {
       const amount = firstNumber || 90;
-      animateTurn(amount, 14, 'Turn Left', `${amount}°`);
+      animateTurn(
+        amount,
+        Math.max(10, Math.ceil(Math.abs(amount) / 6)),
+        'Turn Left',
+        `${amount}°`,
+        Math.abs((amount * Math.PI / 180) / G1_ESTIMATED_TURN_RATE_RAD_PER_SECOND),
+      );
     }
 
     if (methodName === 'turnRight') {
       const amount = firstNumber || 90;
-      animateTurn(-amount, 14, 'Turn Right', `${amount}°`);
+      animateTurn(
+        -amount,
+        Math.max(10, Math.ceil(Math.abs(amount) / 6)),
+        'Turn Right',
+        `${amount}°`,
+        Math.abs((amount * Math.PI / 180) / G1_ESTIMATED_TURN_RATE_RAD_PER_SECOND),
+      );
     }
 
     if (methodName === 'wait' || methodName === 'waitSeconds') {
@@ -1051,28 +1033,15 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       Object.keys(poseTargets).forEach((joint) => { poseTargets[joint] = 0; });
     }
 
-    if (methodName === 'simulate_arm_action' || methodName === 'arm_action' || methodName === 'hold_arm') {
-      const actionArgument = methodName === 'hold_arm' ? argsRaw.split(',')[0].trim() : argsRaw;
-      const action = actionArgument.replace(/^["']|["']$/g, '').toLowerCase();
-      const armPoses = getLegacyArmPoseTargets(action);
-      const sequence = methodName === 'hold_arm' ? armPoses.slice(0, 1) : armPoses;
-      sequence.forEach((targets) => {
-        animateArmTargets(
-          targets,
-          `Arm preset preview: ${action}`,
-          'Approximate catalog pose with simulator-only wrist angles; the SDK trajectory is not exposed.',
-        );
-      });
-      if (methodName === 'hold_arm') {
-        const holdSeconds = Number(argsRaw.split(',')[1]);
-        animateAction(
-          Math.max(1, Math.ceil(holdSeconds * 30)),
-          () => {},
-          'Hold arm pose',
-          `${action} • timed preview only; robot SDK does not actively hold joint targets.`,
-          holdSeconds,
-        );
-      }
+    if (methodName === 'arm_action' || methodName === 'hold_arm') {
+      const action = argsRaw.split(',')[0].trim().replace(/^["']|["']$/g, '').toLowerCase();
+      const event = {
+        label: `Arm preset: ${action || 'unknown'}`,
+        summary: 'No measured Legacy recording is available for this command; the simulator leaves arm joints unchanged.',
+      };
+      actions.push(event);
+      timeline.push(event);
+      addFrame();
       return;
     }
 
@@ -1100,51 +1069,17 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     }
 
     const normalizedMethod = methodName.toLowerCase();
-    if (normalizedMethod.startsWith('wave') || normalizedMethod.startsWith('raise') || normalizedMethod.startsWith('kick')) {
+    if (normalizedMethod.startsWith('kick')) {
       const side = normalizedMethod.includes('right') ? 'right' : 'left';
       const rawLevel = argsRaw.match(/["'](high|mid|low)["']/i)?.[1]?.toLowerCase();
       const requestedDegrees = Number((argsRaw.match(/-?\d*\.?\d+/) || [90])[0]);
       const amount = rawLevel ? ({ low: 30, mid: 60, high: 90 })[rawLevel] : requestedDegrees;
-      const level = rawLevel || (amount <= 40 ? 'low' : amount <= 75 ? 'mid' : 'high');
-      const isBoth = normalizedMethod.startsWith('raisebotharms');
-      const isKick = normalizedMethod.startsWith('kick');
-      if (isKick) {
-        animateAction(16, (progress) => {
-          const sides = isBoth ? ['left', 'right'] : [side];
-          sides.forEach((armSide) => {
-            poseTargets[`${armSide}_hip_pitch`] = amount * 0.45 * progress;
-            poseTargets[`${armSide}_knee_pitch`] = 10 + amount * progress;
-            poseTargets[`${armSide}_ankle_pitch`] = -amount * 0.35 * progress;
-          });
-        }, normalizedMethod.replace(/degrees$/, ''), `${amount}°`);
-      }
-
-      if (!isKick) {
-        const isWave = normalizedMethod.startsWith('wave');
-        const poseName = isBoth ? `both_raise_${level}` : `${side}_${isWave ? 'wave' : 'raise'}_${level}`;
-        const target = getArmTargetsFromPose(poseName);
-        const scale = rawLevel ? 1 : amount / 90;
-        const activeSides = isBoth ? ['left', 'right'] : [side];
-        const scaledTarget = Object.fromEntries(Object.entries(target).map(([joint, value]) => [
-          joint,
-          activeSides.some((activeSide) => joint.startsWith(`${activeSide}_`)) ? value * scale : value,
-        ]));
-
-        if (isWave) {
-          const outTarget = getArmTargetsFromPose(`${poseName}_out`);
-          const scaledOutTarget = Object.fromEntries(Object.entries(outTarget).map(([joint, value]) => [
-            joint,
-            activeSides.some((activeSide) => joint.startsWith(`${activeSide}_`)) ? value * scale : value,
-          ]));
-          animateArmTargets(scaledTarget, normalizedMethod, `${amount}°`, 0.6, 18);
-          for (let cycle = 0; cycle < 3; cycle += 1) {
-            animateArmTargets(scaledOutTarget, normalizedMethod, `${amount}°`, 0.25, 8);
-            animateArmTargets(scaledTarget, normalizedMethod, `${amount}°`, 0.25, 8);
-          }
-        } else {
-          animateArmTargets(scaledTarget, normalizedMethod.replace(/degrees$/, ''), `${amount}°`);
-        }
-      }
+      animateAction(16, (progress) => {
+        const kick = amount * progress;
+        poseTargets[`${side}_hip_pitch`] = kick * 0.45;
+        poseTargets[`${side}_knee_pitch`] = 10 + kick;
+        poseTargets[`${side}_ankle_pitch`] = -kick * 0.35;
+      }, normalizedMethod.replace(/degrees$/, ''), `${amount}°`);
     }
 
     if (methodName === 'raiseLeftLeg' || methodName === 'raiseRightLeg' || methodName === 'kick') {

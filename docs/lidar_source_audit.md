@@ -23,7 +23,7 @@ None of these sources justifies running a second locomotion publisher.
 
 - The workspace already builds/installs `Livox-SDK2` and `livox_ros_driver2`;
   keep that single sensor-driver path.
-- Distance-footprint geometry now comes from the checked-in DUET G1 EDU
+- Distance-footprint geometry now comes from the checked-in G1 EDU
   23-DoF model, paired with the app's 23-actuated-joint URDF. The model-derived
   footprint removes manual dimension entry; it does not prove that a physical
   sensor is mounted in the modeled position.

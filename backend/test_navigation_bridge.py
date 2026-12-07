@@ -196,7 +196,7 @@ class NavigationBridgeTests(unittest.TestCase):
                 "ready": True,
             },
             {
-                "owner": "nav2_via_duet_controller",
+                "owner": "nav2_via_active_backend_controller",
                 "ownership_confirmed": True,
                 "cmd_vel_bridge_verified": False,
                 "ready": False,

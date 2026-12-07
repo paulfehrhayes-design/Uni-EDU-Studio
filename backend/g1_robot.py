@@ -109,7 +109,16 @@ _DURABLE_LOG_EVENTS = {
 _CONTINUOUS_MOVE_DURATION = 864000.0
 _STEP_METERS = 0.345
 _FORWARD_METERS_PER_SECOND = 0.4
-_TURN_RADIANS_PER_SECOND = 0.6
+_ESTIMATED_STEP_SPEEDS_METERS_PER_SECOND = {
+    "walk": 0.27,
+    "backward": 0.29,
+    "slowwalk": 0.12,
+}
+_FAST_STEP_ESTIMATED_SPEED_METERS_PER_SECOND = 0.503
+_FAST_STEP_STARTUP_DISTANCE_LOSS_METERS = 0.256
+_ESTIMATED_SIDESTEP_SPEEDS_METERS_PER_SECOND = {"left": 0.19, "right": 0.13}
+_TURN_COMMAND_RADIANS_PER_SECOND = 0.6
+_TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND = 0.5
 _SAFE_MODE_POLL_INTERVAL_SECONDS = 0.1
 _NAVIGATION_VELOCITY_LEASE_SECONDS = 0.25
 _NAVIGATION_MAX_LINEAR_VELOCITY = 0.20
@@ -1642,13 +1651,18 @@ def _estimated_duration(command: dict[str, Any]) -> float:
     if method == "hold_arm":
         return max(_ARM_ACTION_REQUEST_SPACING_SECONDS, command["seconds"])
     if method in {"turn", "turn_around_180"}:
-        return math.radians(command["degrees"]) / _TURN_RADIANS_PER_SECOND
+        return math.radians(command["degrees"]) / _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND
     if method == "sidestep":
-        return command["steps"] * _STEP_METERS / 0.2
-    speed = 0.2 if method.startswith("slow") else 0.8 if method.startswith("fast") else _FORWARD_METERS_PER_SECOND
+        speed = _ESTIMATED_SIDESTEP_SPEEDS_METERS_PER_SECOND[command["direction"]]
+        return command["steps"] * _STEP_METERS / speed
     if method.endswith("time"):
         return command["seconds"]
-    return command["steps"] * _STEP_METERS / speed
+    if method == "fastwalk":
+        target_distance = command["steps"] * _STEP_METERS
+        return (
+            target_distance + _FAST_STEP_STARTUP_DISTANCE_LOSS_METERS
+        ) / _FAST_STEP_ESTIMATED_SPEED_METERS_PER_SECOND
+    return command["steps"] * _STEP_METERS / _ESTIMATED_STEP_SPEEDS_METERS_PER_SECOND[method]
 
 
 def connect_robot(interface: str) -> dict[str, Any]:
@@ -2469,7 +2483,7 @@ def execute_robot_program(
         def locomotion_target(command: dict[str, Any]) -> tuple[float, float, float] | None:
             method = command.get("method")
             if method in {"turn", "turn_around_180"}:
-                yaw = _TURN_RADIANS_PER_SECOND * (1 if command["direction"] == "left" else -1)
+                yaw = _TURN_COMMAND_RADIANS_PER_SECOND * (1 if command["direction"] == "left" else -1)
                 return 0.0, 0.0, yaw
             if method == "sidestep":
                 lateral_speed = 0.2 * (1 if command["direction"] == "left" else -1)
@@ -2654,13 +2668,13 @@ def execute_robot_program(
                         raise HTTPException(status_code=409, detail="Connect the G1 audio SDK before stopping audio playback.")
                     _sdk_result(_audio_client.PlayStop(command["app_name"]), "PlayStop")
                 elif method in {"turn", "turn_around_180"}:
-                    yaw = _TURN_RADIANS_PER_SECOND * (1 if command["direction"] == "left" else -1)
+                    yaw = _TURN_COMMAND_RADIANS_PER_SECOND * (1 if command["direction"] == "left" else -1)
                     _require_locomotion_ready(keep_low_state_active=keep_low_state_active)
                     execute_locomotion(
                         0,
                         0,
                         yaw,
-                        math.radians(command["degrees"]) / _TURN_RADIANS_PER_SECOND,
+                        math.radians(command["degrees"]) / _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND,
                         continue_to_next=continue_to_next,
                     )
                 elif method == "sidestep":
@@ -2670,14 +2684,14 @@ def execute_robot_program(
                         0,
                         lateral_speed,
                         0,
-                        command["steps"] * _STEP_METERS / abs(lateral_speed),
+                        _estimated_duration(command),
                         continue_to_next=continue_to_next,
                     )
                 else:
                     speed = 0.2 if method.startswith("slow") else 0.8 if method.startswith("fast") else _FORWARD_METERS_PER_SECOND
                     if method in {"backward", "backwardtime"}:
                         speed *= -1
-                    duration = command["seconds"] if method.endswith("time") else command["steps"] * _STEP_METERS / abs(speed)
+                    duration = command["seconds"] if method.endswith("time") else _estimated_duration(command)
                     _require_locomotion_ready(keep_low_state_active=keep_low_state_active)
                     obstacle = execute_locomotion(
                         speed,

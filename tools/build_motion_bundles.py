@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the checked-in starter library and separate classroom motion ZIPs."""
+"""Build the Legacy starter library and classroom motion ZIP."""
 
 from __future__ import annotations
 
@@ -106,63 +106,6 @@ LEGACY = [
     },
 ]
 
-DUET = [
-    {
-        "name": "walk-forward",
-        "title": "Walk Forward",
-        "description": "Take one short, conservative DUET forward motion.",
-        "code": "duet.walk(1)",
-    },
-    {
-        "name": "walk-backward",
-        "title": "Walk Backward",
-        "description": "Take one short, conservative DUET backward motion.",
-        "code": "duet.backward(1)",
-    },
-    {
-        "name": "turn-around-180",
-        "title": "Turn Around 180",
-        "description": "Turn in place by about 180 degrees using bounded yaw segments. The final angle is approximate.",
-        "code": "duet.turn_around_180()",
-    },
-    {
-        "name": "hands-up-gesture",
-        "title": "Hands Up Gesture",
-        "description": "Run the catalogued DUET hands-up gesture through the approved arm-target gateway.",
-        "code": "duet.gesture_hands_up(1)",
-    },
-    {
-        "name": "follow-along-walk-and-wave",
-        "title": "Follow Along: Walk and Wave",
-        "description": "Run a short forward motion and fixed hands-up gesture concurrently.",
-        "code": "with duet.concurrent():\n    duet.walk(1)\n    duet.gesture_hands_up(1)",
-    },
-    {
-        "name": "follow-along-walk-turn-return",
-        "title": "Follow Along: Walk, Turn, Return",
-        "description": "Walk, make an approximate half-turn in place, then walk back.",
-        "code": "duet.walk(1)\nduet.turn_around_180()\nduet.backward(1)",
-    },
-    {
-        "name": "follow-along-classroom-groove",
-        "title": "Follow Along: Classroom Groove",
-        "description": "A short walk, a timed left turn, and a fixed clap gesture.",
-        "code": "duet.walk(1)\nduet.turn_left(1)\nduet.gesture_clap(1)",
-    },
-    {
-        "name": "front-sensor-stop-or-go",
-        "title": "Front Sensor: Stop or Go",
-        "description": "Requires a fresh MID-360 front-distance sample; explicitly stop when clearance is under one metre.",
-        "code": "if duet.front_distance_m() < 1:\n    duet.stop()\nelse:\n    duet.walk(1)",
-    },
-    {
-        "name": "rear-sensor-stop-or-go",
-        "title": "Rear Sensor: Stop or Go",
-        "description": "Requires a fresh MID-360 rear-distance sample; explicitly stop when clearance is under one metre.",
-        "code": "if duet.rear_distance_m() < 1:\n    duet.stop()\nelse:\n    duet.backward(1)",
-    },
-]
-
 COLORS = {
     "control": ("#facc15", "#713f12"),
     "locomotion": ("#60a5fa", "#172554"),
@@ -179,9 +122,6 @@ LABELS = {
     "turn_around_180": "Turn around about 180° in place",
     "hold_arm": "Hold arm pose",
     "arm_action": "Run arm preset",
-    "gesture_hands_up": "Hands up gesture",
-    "gesture_clap": "Clap gesture",
-    "stop": "Stop DUET motion",
 }
 
 
@@ -235,10 +175,6 @@ def parse_blocks(code: str, prefix: str) -> list[dict]:
                     "else": otherwise,
                 })
                 continue
-            if text == "with duet.concurrent():":
-                body, index = parse(index + 1, indent + 4)
-                nodes.append({"type": "duet_concurrent_action", "blocks": body})
-                continue
             if text == "else:":
                 break
             call = re.fullmatch(rf"{prefix}\.([A-Za-z_]\w*)\((.*)\)", text)
@@ -272,8 +208,6 @@ def statement_lines(code: str) -> list[tuple[int, str]]:
 
 
 def label_for_line(line: str, prefix: str) -> tuple[str, str]:
-    if line == "with duet.concurrent():":
-        return "control", "At the same time"
     if line.startswith("if "):
         condition = line[3:].removesuffix(":")
         return "control", f"If {condition}"
@@ -285,7 +219,7 @@ def label_for_line(line: str, prefix: str) -> tuple[str, str]:
     method, arguments = method_match.groups()
     display = LABELS.get(method, method.replace("_", " ").capitalize())
     arguments = arguments.strip()
-    if method in {"walk", "backward", "forward", "turn_left", "turn_right", "wait", "gesture_hands_up", "gesture_clap"} and arguments:
+    if method in {"walk", "backward", "forward", "turn_left", "turn_right", "wait"} and arguments:
         display += f" · {arguments}"
     elif method == "turn":
         display += f" · {arguments}"
@@ -407,8 +341,8 @@ or IDE script, not a full-screen interface or a robot photograph.
 
 - The G1 computer (or a host with supported SDK/DDS access) must run the backend.
   Opening the browser app is not evidence that the robot is connected.
-- Select the matching `{version}` controller mode, open an example from the
-  Starter motion library, inspect it, and have a teacher explicitly approve every run.
+- Open an example from the Starter motion library, inspect it, and have a teacher
+  explicitly approve every run.
 - Do not run these examples automatically. Keep the supervised emergency-stop path available.
 - The 180-degree in-place turn is approximate: it is a timed yaw-velocity command,
   not a closed-loop heading target. Clear the full turning area first.
@@ -416,13 +350,6 @@ or IDE script, not a full-screen interface or a robot photograph.
 - Sensor activities require fresh, calibrated MID-360 front/rear distance data. If a
   sensor is missing or stale, the backend fails closed. These samples are not a
   replacement for supervised navigation or a commissioned Nav2 route.
-- DUET physical execution requires its own compatible gateway, teacher authorization,
-  required commissioning/acceptance, and explicit operator action. These files do
-  not claim DUET is commissioned on any robot.
-- DUET `walk(seconds)` keeps its bounded timed-velocity behavior; Legacy
-  `robot.walk(steps)` is step-count based. Older DUET `forward(seconds)` programs
-  remain accepted as an alias and are normalized to `walk` when edited.
-
 No motion was run while creating or testing these files.
 """
     (folder / "START_HERE.md").write_text(readme, encoding="utf-8")
@@ -456,12 +383,11 @@ def create_zip(version: str) -> Path:
 def main() -> None:
     library = []
     library += write_bundle("legacy", "robot", LEGACY)
-    library += write_bundle("duet", "duet", DUET)
     (OUTPUT / "library.json").write_text(
         json.dumps(library, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    archives = [create_zip("legacy"), create_zip("duet")]
+    archives = [create_zip("legacy")]
     for archive in archives:
         print(f"Built {archive.relative_to(ROOT)} ({archive.stat().st_size} bytes)")
     print(f"Built {len(library)} named starter library activities.")

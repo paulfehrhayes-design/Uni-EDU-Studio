@@ -26,25 +26,9 @@ import {
 } from './navigation/mapCoordinates.js';
 import {
   compileLegacyApprovedMotionPrompt,
-  compileLegacyVisionMotion,
   compileMotionPrompt,
 } from './sim/textToMotion';
 import { flattenG1Commands, formatG1Program, G1_ARM_PRESET_DESCRIPTIONS, G1_COMMANDS, G1_EXECUTABLE_COMMANDS, G1_NOMINAL_STEP_METERS, getG1BlocklyCommandBlocks, getG1BlocklyConcurrentBlock, getG1BlocklyConditionBlocks, parseG1Program } from './sim/g1Commands';
-import {
-  DUET_COMMANDS,
-  compileDuetMotionPrompt,
-  formatDuetProgram,
-  getDuetBlocklyCommandBlocks,
-  getDuetCommandExamples,
-  parseDuetProgram,
-} from './sim/duetCommands.js';
-import {
-  getDuetArmMotionsStorageKey,
-  MAX_SAVED_DUET_ARM_MOTIONS,
-  parseSavedDuetArmMotions,
-  validateDuetArmMotion,
-} from './sim/duetArmMotions.js';
-import { simulateDuetG1Edu23Program } from './sim/duetG1Edu23Env.js';
 import { buildG1RecordedMotionFrames } from './sim/g1RecordedArmMotion.js';
 import {
   ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
@@ -52,9 +36,7 @@ import {
   DEFAULT_ARM_POSE_RAD,
   maximumArmJointDelta,
 } from './sim/g1ArmTrajectory.js';
-import { analyzeDuetVideo, captureDuetLiveMotion } from './sim/duetVisionMotion.js';
 import { createRobotConnection } from './robot/RobotConnection';
-import { DuetRobotConnection } from './robot/DuetRobotConnection.js';
 import TeacherPositionRecorder from './components/TeacherPositionRecorder.jsx';
 import TeacherCalibrationLoadTest from './components/TeacherCalibrationLoadTest.jsx';
 import LegacyArmTargetTester from './components/LegacyArmTargetTester.jsx';
@@ -433,7 +415,7 @@ const OBJECT_LIBRARY = [
   { id: 'table', label: 'Table', icon: '◫', defaultRadius: 16, color: '#94a3b8' },
   { id: 'terrain', label: 'Terrain', icon: '◌', defaultRadius: 15, color: '#86efac' },
 ];
-const SIDEBAR_PANEL_IDS = ['blocks', 'ide', 'planner', 'prompt', 'camera', 'robot-controls'];
+const SIDEBAR_PANEL_IDS = ['blocks', 'ide', 'planner', 'prompt', 'robot-controls'];
 
 function removeBlocklyVariableInitializers(code, initializers) {
   const lines = code.split('\n');
@@ -887,13 +869,7 @@ export default function App() {
   const [robotConfig, setRobotConfig] = useState(DEFAULT_ROBOT_CONFIG_EN);
   const [generatedCode, setGeneratedCode] = useState('');
   const generatedCodeRef = useRef('');
-  const [controllerVersion, setControllerVersion] = useState('legacy');
-  const controllerVersionRef = useRef('legacy');
-  controllerVersionRef.current = controllerVersion;
-  const codeByVersionRef = useRef({ legacy: '', duet: '' });
-  const duetProgramActiveRef = useRef(false);
   const legacyStopRequestedRef = useRef(false);
-  const [isDuetProgramActive, setIsDuetProgramActive] = useState(false);
   const [configText, setConfigText] = useState(JSON.stringify(DEFAULT_ROBOT_CONFIG_EN, null, 2));
   
   const [activeMenu, setActiveMenu] = useState(null);
@@ -991,19 +967,6 @@ export default function App() {
   const [motionPrompt, setMotionPrompt] = useState('Walk forward 3 steps, turn left 90 degrees, then wave');
   const [motionPromptResult, setMotionPromptResult] = useState(null);
   const [motionPromptStatus, setMotionPromptStatus] = useState('local');
-  const [duetMotionMode, setDuetMotionMode] = useState('library');
-  const [savedDuetMotions, setSavedDuetMotions] = useState([]);
-  const [duetMotionSaveName, setDuetMotionSaveName] = useState('');
-  const [duetMotionSaveError, setDuetMotionSaveError] = useState('');
-  const [duetMotionSaveBusy, setDuetMotionSaveBusy] = useState(false);
-  const [duetMotionReviewConfirmed, setDuetMotionReviewConfirmed] = useState(false);
-  const [lastSuccessfulDuetCode, setLastSuccessfulDuetCode] = useState('');
-  const [visionMotionStatus, setVisionMotionStatus] = useState('');
-  const [visionMotionPrompt, setVisionMotionPrompt] = useState('');
-  const [isVisionMotionAnalyzing, setIsVisionMotionAnalyzing] = useState(false);
-  const [visionMotionProgress, setVisionMotionProgress] = useState(0);
-  const [motionVideoUrl, setMotionVideoUrl] = useState('');
-  const motionVideoRef = useRef(null);
   const [simulatorMode, setSimulatorMode] = useState('kid-preview');
   const [objectPanelTab, setObjectPanelTab] = useState('add-object');
   const [connectionTabTarget, setConnectionTabTarget] = useState(null);
@@ -1043,17 +1006,6 @@ export default function App() {
     [currentUser.role],
   );
   const ideCommandEntries = useMemo(() => {
-    if (controllerVersion === 'duet') {
-      return getDuetCommandExamples(savedDuetMotions).map((example) => ({
-        ...example,
-        category: example.category || 'Commands',
-        script: example.code,
-        description: DUET_COMMANDS.find((command) => (
-          example.blockTypes?.includes(command.type)
-        ))?.description || example.description || example.label,
-        blockTypes: example.blockTypes || [example.blockType],
-      }));
-    }
     return legacyCommandsForCurrentUser.flatMap((command) => {
       if (command.method === 'arm_action') {
         const presetBlockTypes = new Map(getG1BlocklyCommandBlocks([command]).map(({ armPreset, type }) => [armPreset, type]));
@@ -1086,16 +1038,11 @@ export default function App() {
         adapters: command.adapters,
       }];
     });
-  }, [controllerVersion, legacyCommandsForCurrentUser, savedDuetMotions]);
+  }, [legacyCommandsForCurrentUser]);
   const visibleSharedMotions = sharedMotions.filter((motion) => (
-    motion.controller_version === controllerVersion
-    && !hiddenCommandTypes.includes(controllerVersion === 'duet'
-      ? 'duet_command_shared_motion'
-      : `g1_shared_motion_${motion.id}`)
+    motion.controller_version === 'legacy'
+    && !hiddenCommandTypes.includes(`g1_shared_motion_${motion.id}`)
   ));
-  const [savedDuetArmMotions, setSavedDuetArmMotions] = useState([]);
-  const [duetArmMotionName, setDuetArmMotionName] = useState('');
-  const [duetArmMotionError, setDuetArmMotionError] = useState('');
   const [savedCodes, setSavedCodes] = useState([]);
   const [starterCodes, setStarterCodes] = useState([]);
   const [queueItems, setQueueItems] = useState([]);
@@ -1179,82 +1126,28 @@ export default function App() {
   const navigationWaypointFrameRef = useRef(null);
   const [isRobotConnected, setIsRobotConnected] = useState(false);
   const [isRobotConnecting, setIsRobotConnecting] = useState(false);
-  const [duetCommissioning, setDuetCommissioning] = useState(null);
-  const [duetFsmStatus, setDuetFsmStatus] = useState(null);
   const [teacherControlStatus, setTeacherControlStatus] = useState('');
   const [isTeacherControlBusy, setIsTeacherControlBusy] = useState(false);
   const [isTeacherStopBusy, setIsTeacherStopBusy] = useState(false);
-  const [isDuetCommissioningBusy, setIsDuetCommissioningBusy] = useState(false);
-  const [isDuetCommissioningAborting, setIsDuetCommissioningAborting] = useState(false);
-  const [duetCommissioningObserved, setDuetCommissioningObserved] = useState(false);
-  const [duetCommissioningObservedResult, setDuetCommissioningObservedResult] = useState('');
-  const [duetCommissioningNotes, setDuetCommissioningNotes] = useState('');
-  const [duetCommissioningEvidence, setDuetCommissioningEvidence] = useState(null);
-  const [duetCommissioningCopyStatus, setDuetCommissioningCopyStatus] = useState('');
-  const duetCommissioningEvidenceRef = useRef(null);
   const [isLidarTesting, setIsLidarTesting] = useState(false);
   const [sensorDiagnostics, setSensorDiagnostics] = useState(null);
   const [isSensorDiscovering, setIsSensorDiscovering] = useState(false);
   const [sensorOperationStatus, setSensorOperationStatus] = useState('');
   const [sensorOperationBusy, setSensorOperationBusy] = useState('');
-  const [cameraInputSource, setCameraInputSource] = useState('device');
-  const [selectedRobotCameraTopic, setSelectedRobotCameraTopic] = useState('');
-  const [robotCameraStatus, setRobotCameraStatus] = useState('No robot camera selected');
-  const [robotCameraError, setRobotCameraError] = useState('');
-  const [deviceCameraStatus, setDeviceCameraStatus] = useState('Camera is off');
-  const [isDeviceCameraActive, setIsDeviceCameraActive] = useState(false);
-  const [deviceCameraError, setDeviceCameraError] = useState('');
-  const deviceCameraVideoRef = useRef(null);
-  const robotCameraCanvasRef = useRef(null);
-  const deviceCameraStreamRef = useRef(null);
-  const deviceCameraRequestRef = useRef(0);
   const [safetyNotice, setSafetyNotice] = useState('');
   const [blockSyncError, setBlockSyncError] = useState('');
 
   const t = UI_TEXT[lang];
   const sceneObjectsKey = session?.user?.username ? `edu-scene-objects:${session.user.username}` : 'edu-scene-objects';
-  const duetArmMotionsKey = getDuetArmMotionsStorageKey(currentUser.username);
-
-  useEffect(() => {
-    if (controllerVersion !== 'duet') return;
-    try {
-      setSavedDuetArmMotions(parseSavedDuetArmMotions(localStorage.getItem(duetArmMotionsKey)));
-      setDuetArmMotionError('');
-    } catch (error) {
-      setSavedDuetArmMotions([]);
-      setDuetArmMotionError(`Could not load saved DUET arm sequences: ${error.message}`);
-    }
-  }, [controllerVersion, duetArmMotionsKey]);
-
-  useEffect(() => {
-    if (!motionVideoUrl) return undefined;
-    return () => URL.revokeObjectURL(motionVideoUrl);
-  }, [motionVideoUrl]);
-
-  useEffect(() => {
-    if (
-      controllerVersion === 'duet'
-      && motionPrompt === 'Walk forward 3 steps, turn left 90 degrees, then wave'
-    ) {
-      setMotionPrompt('Move forward for 1 second, then wave left for 1 second');
-    } else if (
-      controllerVersion === 'legacy'
-      && motionPrompt === 'Move forward for 1 second, then wave left for 1 second'
-    ) {
-      setMotionPrompt('Walk forward 3 steps, turn left 90 degrees, then wave');
-    }
-  }, [controllerVersion, motionPrompt]);
 
   useEffect(() => {
     generatedCodeRef.current = generatedCode;
-    codeByVersionRef.current[controllerVersion] = generatedCode;
-  }, [generatedCode, controllerVersion]);
+  }, [generatedCode]);
   const overlayTabs = [
     { id: 'blocks', label: 'Blocks' },
     { id: 'ide', label: 'IDE' },
     { id: 'planner', label: 'Path Planner' },
     { id: 'prompt', label: 'Prompt to Motion' },
-    { id: 'camera', label: 'Vision to Motion' },
     ...(currentUser.role === 'teacher' ? [{ id: 'robot-controls', label: 'Robot Controls' }] : []),
   ];
   const configurableSidebarPanels = overlayTabs;
@@ -1344,16 +1237,12 @@ export default function App() {
         const savedRevision = localStorage.getItem(revisionKey);
         if ((savedRevision ?? '0') !== revision) {
           localStorage.removeItem(sceneObjectsKey);
-          localStorage.removeItem(duetArmMotionsKey);
           setSceneObjects([]);
-          setSavedDuetArmMotions([]);
           setPlannerWaypoints([]);
           setProjectName('default');
           setEditingProjectId(null);
           generatedCodeRef.current = '';
           setGeneratedCode('');
-          codeByVersionRef.current.legacy = '';
-          codeByVersionRef.current.duet = '';
         }
         localStorage.setItem(revisionKey, revision);
         setClassroomDataReady(true);
@@ -1367,7 +1256,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [apiFetch, duetArmMotionsKey, sceneObjectsKey, session?.token, session?.user?.username]);
+  }, [apiFetch, sceneObjectsKey, session?.token, session?.user?.username]);
 
   useEffect(() => {
     if (!session?.token) {
@@ -1636,108 +1525,6 @@ export default function App() {
     () => createRobotConnection('sdk', { request: apiFetch }),
     [apiFetch],
   );
-  const duetRobotConnection = useMemo(
-    () => new DuetRobotConnection(apiFetch),
-    [apiFetch],
-  );
-  const activeRobotConnection = controllerVersion === 'duet' ? duetRobotConnection : robotConnection;
-
-  useEffect(() => {
-    if (controllerVersion !== 'duet' || session?.user?.role !== 'teacher') {
-      setSavedDuetMotions([]);
-      return undefined;
-    }
-    let active = true;
-    apiFetch('/api/duet/motions', { cache: 'no-store' })
-      .then(({ motions }) => {
-        if (active) setSavedDuetMotions(Array.isArray(motions) ? motions : []);
-      })
-      .catch((error) => {
-        if (active) setDuetMotionSaveError(`Could not load saved DUET commands: ${error.message}`);
-      });
-    return () => {
-      active = false;
-    };
-  }, [apiFetch, controllerVersion, session?.user?.role]);
-
-  useEffect(() => {
-    if (controllerVersion !== 'duet' || session?.user?.role !== 'teacher') {
-      setDuetCommissioning(null);
-      setDuetFsmStatus(null);
-      return undefined;
-    }
-    let active = true;
-    duetRobotConnection.commissioningStatus()
-      .then((report) => {
-        if (active) setDuetCommissioning(report);
-      })
-      .catch((error) => {
-        if (active) setRobotConnectionStatus(`DUET commissioning report unavailable: ${error.message}`);
-      });
-    return () => {
-      active = false;
-    };
-  }, [controllerVersion, session?.user?.role, duetRobotConnection]);
-
-  useEffect(() => {
-    if (
-      controllerVersion !== 'duet'
-      || session?.user?.role !== 'teacher'
-      || mainTab !== 'robot-controls'
-    ) {
-      return undefined;
-    }
-    let active = true;
-    const refreshDuetFsm = async () => {
-      try {
-        const status = await duetRobotConnection.status();
-        if (active) setDuetFsmStatus(status);
-      } catch (error) {
-        if (active) {
-          setDuetFsmStatus(null);
-          setTeacherControlStatus(`Could not read the DUET FSM state: ${error.message}`);
-        }
-      }
-    };
-    void refreshDuetFsm();
-    const timer = window.setInterval(refreshDuetFsm, 1000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [controllerVersion, duetRobotConnection, mainTab, session?.user?.role]);
-
-  useEffect(() => {
-    if (
-      controllerVersion !== 'duet'
-      || session?.user?.role !== 'teacher'
-      || !['passed', 'failed', 'aborted'].includes(duetCommissioning?.status)
-    ) {
-      setDuetCommissioningEvidence(null);
-      setDuetCommissioningCopyStatus('');
-      return undefined;
-    }
-    let active = true;
-    duetRobotConnection.commissioningEvidence()
-      .then((evidence) => {
-        if (active) setDuetCommissioningEvidence(evidence);
-      })
-      .catch((error) => {
-        if (active) {
-          setDuetCommissioningCopyStatus(`Full evidence could not be loaded: ${error.message}`);
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [
-    controllerVersion,
-    session?.user?.role,
-    duetCommissioning?.report_id,
-    duetCommissioning?.updated_at,
-    duetCommissioning?.status,
-    duetRobotConnection,
-  ]);
 
   const refreshClassroomData = useCallback(async () => {
     if (!session?.token) return;
@@ -1830,23 +1617,10 @@ export default function App() {
               : '');
           }
           if (response.project && typeof response.project.generatedCode === 'string') {
-            codeByVersionRef.current.legacy = response.project.generatedCode;
-          }
-          if (response.project && typeof response.project.duetCode === 'string') {
-            codeByVersionRef.current.duet = response.project.duetCode;
+            generatedCodeRef.current = response.project.generatedCode;
           }
           if (response.project) {
-            const selectedCode = controllerVersionRef.current === 'duet'
-              ? codeByVersionRef.current.duet
-              : codeByVersionRef.current.legacy;
-            if (controllerVersionRef.current === 'duet') {
-              try {
-                parseDuetProgram(selectedCode);
-              } catch (error) {
-                setBlockSyncError(`Saved DUET project code is invalid: ${error.message}`);
-                return;
-              }
-            }
+            const selectedCode = generatedCodeRef.current;
             compiledPlannerCodeRef.current = selectedCode;
             applyGeneratedCodeRef.current?.(selectedCode, { syncBlocks: true });
           }
@@ -1879,41 +1653,6 @@ export default function App() {
   }, [session, isQueueOpen, apiFetch]);
 
   useEffect(() => {
-    if (controllerVersion !== 'duet' || !isDuetProgramActive) return undefined;
-    let active = true;
-    const refreshDuetExecutionStatus = async () => {
-      if (!isDuetProgramActive) return;
-      try {
-        const status = await duetRobotConnection.status();
-        if (!active) return;
-        if (status.motionActive === false) {
-          duetProgramActiveRef.current = false;
-          setIsDuetProgramActive(false);
-          setIsRunning(false);
-          setIsRobotConnected(status.connected === true && status.ready === true);
-          setRobotConnectionStatus(status.connected === true
-            ? 'DUET program finished; controller remains connected.'
-            : 'DUET program finished and controller is disconnected.');
-        } else if (status.motionActive === true) {
-          setRobotConnectionStatus('DUET program is active; stop remains available.');
-        } else {
-          setRobotConnectionStatus(`DUET execution state is unverified; keeping the run locked. ${status.error || ''}`.trim());
-        }
-      } catch (error) {
-        if (active) {
-          setRobotConnectionStatus(`DUET execution status unavailable; keeping the run locked. ${error.message}`);
-        }
-      }
-    };
-    refreshDuetExecutionStatus();
-    const timer = window.setInterval(refreshDuetExecutionStatus, 1000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [controllerVersion, duetRobotConnection, isDuetProgramActive]);
-
-  useEffect(() => {
     if (session?.user?.username && classroomDataReady) {
       localStorage.setItem(sceneObjectsKey, JSON.stringify(sceneObjects));
     }
@@ -1928,13 +1667,12 @@ export default function App() {
           name: projectName,
           sceneObjects,
           plannerWaypoints,
-          generatedCode: attachPlannerProjectMeta(codeByVersionRef.current.legacy, {
+          generatedCode: attachPlannerProjectMeta(generatedCodeRef.current, {
             plannerMode: pathPlannerMode,
             plannerLabel: plannerProjectLabel,
             plannerVariants: plannerRouteVariants,
             selectedPlannerVariant,
           }),
-          duetCode: codeByVersionRef.current.duet,
           plannerMode: pathPlannerMode,
           plannerLabel: plannerProjectLabel,
           plannerVariants: plannerRouteVariants,
@@ -1945,7 +1683,7 @@ export default function App() {
       });
     }, 250);
     return () => clearTimeout(timer);
-  }, [session, classroomDataReady, projectName, sceneObjects, plannerWaypoints, generatedCode, controllerVersion, pathPlannerMode, plannerProjectLabel, plannerRouteVariants, selectedPlannerVariant, apiFetch]);
+  }, [session, classroomDataReady, projectName, sceneObjects, plannerWaypoints, generatedCode, pathPlannerMode, plannerProjectLabel, plannerRouteVariants, selectedPlannerVariant, apiFetch]);
 
   useEffect(() => {
     if (!session?.token) {
@@ -2272,8 +2010,7 @@ export default function App() {
 
   const handleSaveCodeToAccount = async () => {
     if (!session) return;
-    const versionSuffix = controllerVersion === 'duet' ? '-duet' : '';
-    const codeName = `${session.user.username}-program${versionSuffix}-${new Date().toISOString().slice(0, 10)}`;
+    const codeName = `${session.user.username}-program-${new Date().toISOString().slice(0, 10)}`;
     try {
       await apiFetch('/api/classroom/save-code', {
         method: 'POST',
@@ -2290,8 +2027,7 @@ export default function App() {
     name: projectName,
     sceneObjects,
     plannerWaypoints,
-    generatedCode: codeByVersionRef.current.legacy || '',
-    duetCode: codeByVersionRef.current.duet || '',
+    generatedCode: generatedCodeRef.current || '',
     plannerMode: pathPlannerMode,
     plannerLabel: plannerProjectLabel,
     plannerVariants: plannerRouteVariants,
@@ -2306,7 +2042,7 @@ export default function App() {
         body: JSON.stringify({
           name: `${session.user.username}-submission-${new Date().toLocaleTimeString()}`,
           code: generatedCode || '# No code generated yet',
-          controller_version: controllerVersion,
+          controller_version: 'legacy',
           project_snapshot: buildProjectSnapshot(),
         })
       });
@@ -2319,10 +2055,6 @@ export default function App() {
 
   const handleSubmitPlannerRequest = async () => {
     if (!session) return;
-    if (controllerVersion !== 'legacy') {
-      setNavigationExecutionStatus('Path planner requests require the G1 SDK controller. DUET programs can still be submitted from Blocks or IDE.');
-      return;
-    }
     if (pathPlannerMode === PLANNER_PATH_MODES.autonomous) {
       if (!navigationMapSnapshot?.map || navigationRouteWaypoints.length < 1) {
         setNavigationExecutionStatus('Load a map and add at least one destination before sending an autonomous request to the teacher.');
@@ -2359,7 +2091,7 @@ export default function App() {
         body: JSON.stringify({
           name: `${session.user.username}-${PLANNER_MODE_LABELS[pathPlannerMode]}-${new Date().toLocaleTimeString()}`,
           code: generatedCode || '',
-          controller_version: controllerVersion,
+          controller_version: 'legacy',
           planner_request: plannerRequest,
           project_snapshot: buildProjectSnapshot(),
         }),
@@ -2380,8 +2112,6 @@ export default function App() {
     setQueueReviewSavedProject(item.result_project || null);
     setQueueReviewNavigationPreview(null);
     setQueueReviewNavigationOperation(null);
-    setLastSuccessfulDuetCode('');
-    setDuetMotionReviewConfirmed(false);
   };
 
   const handlePreviewQueuedNavigation = async () => {
@@ -2410,6 +2140,10 @@ export default function App() {
       return;
     }
     if (!queueReviewItem || !['queued', 'completed', 'paused', 'failed'].includes(queueReviewItem.status)) return;
+    if (queueReviewItem.controller_version && queueReviewItem.controller_version !== 'legacy') {
+      setQueueReviewError('This request uses a removed controller and cannot be executed.');
+      return;
+    }
     if (queueReviewItem.planner_request?.planner_mode === PLANNER_PATH_MODES.autonomous
       && !queueReviewNavigationPreview) {
       setQueueReviewError('Preview the autonomous route before approving movement.');
@@ -2430,10 +2164,6 @@ export default function App() {
       }
     }
     setIsQueueReviewRunning(true);
-    if (queueReviewItem.controller_version === 'duet') {
-      setLastSuccessfulDuetCode('');
-      setDuetMotionReviewConfirmed(false);
-    }
     setQueueReviewError('');
     setQueueReviewStatus('Teacher approved • starting the queued request…');
     try {
@@ -2441,16 +2171,6 @@ export default function App() {
         method: 'POST',
         body: JSON.stringify({ item_id: queueReviewItem.id }),
       });
-      if (
-        queueReviewItem.controller_version === 'duet'
-        && result.status === 'completed'
-        && typeof queueReviewItem.code === 'string'
-        && queueReviewItem.code.trim()
-        && !queueReviewItem.code.includes('duet.saved_motion(')
-      ) {
-        setLastSuccessfulDuetCode(queueReviewItem.code);
-        setDuetMotionReviewConfirmed(false);
-      }
       setQueueReviewStatus(result.status === 'completed'
         ? result.process?.saved_project_error
           ? `Request completed, but its project could not be saved • ${result.process.saved_project_error}`
@@ -2488,9 +2208,6 @@ export default function App() {
         );
         setQueueReviewNavigationOperation(operation);
         setQueueReviewStatus('Nav2 stop requested. Waiting for its terminal status.');
-      } else if (queueReviewItem?.controller_version === 'duet') {
-        const result = await apiFetch('/api/duet/stop', { method: 'POST' });
-        setQueueReviewStatus(`DUET stop ${result.status || 'requested'}. Waiting for the queue result.`);
       } else {
         await apiFetch('/api/classroom/stop-current', { method: 'POST' });
         setQueueReviewStatus('G1 SDK stop requested for locomotion and cooperative low-level arm sequences. Accepted high-level arm presets or posture transitions may continue; use the independent emergency stop if movement persists.');
@@ -2609,12 +2326,12 @@ export default function App() {
         body: JSON.stringify({
           name: name.trim(),
           code: generatedCode,
-          controller_version: controllerVersion,
+          controller_version: 'legacy',
         }),
       });
       setSharedMotions((motions) => [...motions, response.motion]);
       await refreshClassroomData();
-      alert(`Saved “${response.motion.name}” as a ${controllerVersion.toUpperCase()} starter motion.`);
+      alert(`Saved “${response.motion.name}” as a Legacy starter motion.`);
     } catch (error) {
       alert(`Could not save starter motion: ${error.message}`);
     }
@@ -2685,75 +2402,26 @@ export default function App() {
 
   const handleConnectRobot = async () => {
     if (isPositionCaptureRecording) {
-      alert('Finish the active position capture before reconnecting or changing the robot connection.');
+      alert('Finish the active position capture before reconnecting.');
       return;
     }
     if (!session || session.user.role !== 'teacher') {
       alert('Teacher login is required to connect the robot.');
       return;
     }
-    if (controllerVersion === 'duet' && !isRobotConnected) {
-      const approved = window.confirm(
-        'Start the DUET controller in its no-command Handoff state? '
-        + 'Connect will not change the FSM or put the robot into Velocity, and Handoff does not '
-        + 'actively hold the robot posture. An idle legacy SDK connection may remain initialized, but its '
-        + 'motion commands are blocked while DUET is active. Connect does not change the FSM. '
-        + 'Do not use FixStand as a generic Ready step. '
-        + 'Continue only if a qualified onsite operator has verified the robot and its active controller state.',
-      );
-      if (!approved) return;
-    }
-    if (controllerVersion === 'duet' && isRobotConnected && isDuetProgramActive) {
-      alert('Stop the active DUET program and wait for confirmed completion before disconnecting.');
-      return;
-    }
-
     setIsRobotConnecting(true);
-    setRobotConnectionStatus(controllerVersion === 'duet'
-      ? 'Starting or connecting to the DUET G1 23-DOF controller...'
-      : 'Connecting through the G1 host network interface...');
+    setRobotConnectionStatus('Connecting through the G1 host network interface...');
     try {
-      if (controllerVersion === 'duet' && isRobotConnected) {
-        const disconnected = await duetRobotConnection.disconnect();
-        setIsRobotConnected(false);
-        duetProgramActiveRef.current = false;
-        setIsDuetProgramActive(false);
-        setIsRunning(false);
-        setRobotConnectionStatus(disconnected.status === 'released'
-          ? 'DUET lease released; arm pose cleared; joystick input may resume. Stop the DUET process before using legacy SDK.'
-          : 'DUET control lease release was not confirmed.');
-        return;
-      }
-      const connection = await activeRobotConnection.connect();
-      if (controllerVersion === 'duet' && connection.operatorActionRequired === true) {
-        setIsRobotConnected(false);
-        duetProgramActiveRef.current = false;
-        setIsDuetProgramActive(false);
-        setIsRunning(false);
-        setRobotConnectionStatus(connection.message || connection.error || (
-          'DUET gateway is unavailable. Do not attempt a mode transition from the app; have a qualified operator verify the robot and follow its recovery procedure.'
-        ));
-        return;
-      }
-      if (connection.status !== 'connected' || (controllerVersion === 'duet' && connection.ready !== true)) {
+      const connection = await robotConnection.connect();
+      if (connection.status !== 'connected') {
         throw new Error('Backend did not confirm a connected robot.');
       }
       setIsRobotConnected(true);
-      if (controllerVersion === 'duet') {
-        duetProgramActiveRef.current = connection.motionActive === true;
-        setIsDuetProgramActive(duetProgramActiveRef.current);
-        setIsRunning(duetProgramActiveRef.current);
-        const armCapability = connection.capabilities?.includes('arm_targets')
-          ? 'bounded arm-target gateway enabled'
-          : 'bounded arm targets unavailable on this gateway';
-        setRobotConnectionStatus(`Connected • DUET ${connection.policyId} • ${connection.robotModel} • sole lowcmd owner confirmed • ${armCapability}`);
-      } else {
-        const sensorText = `MID-360 distance conditions ${connection.distanceSensor?.ready ? 'ready' : 'disabled'} • ${formatLidarDistanceStatus(connection.distanceSensor)}`;
-        setRobotConnectionStatus(`Connected • SDK on ${connection.interface}, domain ${connection.domain} • ${sensorText}${connection.logFile ? ` • session log: ${connection.logFile}` : ''}`);
-      }
+      const sensorText = `MID-360 distance conditions ${connection.distanceSensor?.ready ? 'ready' : 'disabled'} • ${formatLidarDistanceStatus(connection.distanceSensor)}`;
+      setRobotConnectionStatus(`Connected • SDK on ${connection.interface}, domain ${connection.domain} • ${sensorText}${connection.logFile ? ` • session log: ${connection.logFile}` : ''}`);
     } catch (error) {
       setIsRobotConnected(false);
-      setRobotConnectionStatus(`${controllerVersion === 'duet' ? 'DUET connection' : 'Connection'} failed: ${error.message}`);
+      setRobotConnectionStatus(`Connection failed: ${error.message}`);
       alert(`Robot connection failed: ${error.message}`);
     } finally {
       setIsRobotConnecting(false);
@@ -2766,179 +2434,22 @@ export default function App() {
       return;
     }
     if (!isRobotConnected) {
-      alert(`Connect the ${controllerVersion === 'duet' ? 'DUET controller' : 'G1 SDK'} before testing motion.`);
+      alert('Connect the G1 SDK before testing motion.');
       return;
     }
-    const testDescription = controllerVersion === 'duet'
-      ? 'Teacher approval required. Exact command: duet.move(0.1, 0, 0, 0.5). Only continue if the G1 is upright and stable, the area is clear, and someone is ready at the emergency stop. The app cannot verify physical movement.'
-      : 'Teacher approval required. Exact command: robot.slowwalktime(0.5). Only continue if the G1 is upright and stable, the area is clear, and someone is ready at the emergency stop. The app cannot verify physical movement.';
+    const testDescription = 'Teacher approval required. Exact command: robot.slowwalktime(0.5). Only continue if the G1 is upright and stable, the area is clear, and someone is ready at the emergency stop. The app cannot verify physical movement.';
     if (!window.confirm(testDescription)) return;
 
     setIsRunning(true);
-    setRobotConnectionStatus(controllerVersion === 'duet'
-      ? 'Sending a brief DUET motion test...'
-      : 'Sending a brief slow-motion test...');
-    let keepDuetRunLock = false;
+    setRobotConnectionStatus('Sending a brief slow-motion test...');
     try {
-      const result = await activeRobotConnection.run(controllerVersion === 'duet'
-        ? 'duet.move(0.1, 0, 0, 0.5)'
-        : 'robot.slowwalktime(0.5)');
-      const adapter = controllerVersion === 'duet' ? 'DUET' : 'SDK';
-      if (controllerVersion === 'duet' && result.status === 'accepted') {
-        duetProgramActiveRef.current = true;
-        setIsDuetProgramActive(true);
-        keepDuetRunLock = true;
-        setRobotConnectionStatus('DUET accepted the motion test; waiting for controller completion. Physical movement is not verified.');
-      } else {
-        if (controllerVersion === 'duet') {
-          duetProgramActiveRef.current = false;
-          setIsDuetProgramActive(false);
-        }
-        setRobotConnectionStatus(`${adapter} accepted the motion test (${result.commandsExecuted} command). Physical movement is not verified.`);
-      }
+      const result = await robotConnection.run('robot.slowwalktime(0.5)');
+      setRobotConnectionStatus(`SDK accepted the motion test (${result.commandsExecuted} command). Physical movement is not verified.`);
     } catch (error) {
-      setRobotConnectionStatus(`${controllerVersion === 'duet' ? 'DUET motion' : 'Motion'} test failed: ${error.message}`);
+      setRobotConnectionStatus(`Motion test failed: ${error.message}`);
       alert(`Motion test failed: ${error.message}`);
     } finally {
-      if (!keepDuetRunLock) setIsRunning(false);
-    }
-  };
-
-  const handleStartDuetCommissioning = async () => {
-    if (isPositionCaptureRecording) {
-      setRobotConnectionStatus('Finish the active position capture before starting DUET commissioning.');
-      return;
-    }
-    if (!isRobotConnected || currentUser.role !== 'teacher') {
-      setRobotConnectionStatus('Connect DUET and sign in as a teacher before commissioning.');
-      return;
-    }
-    const confirmed = window.confirm(
-      'Start the teacher-only DUET commissioning sequence? It tests every approved arm pose, authored arm command, legacy gesture and mirror, bounded base direction, concurrent control, velocity lease expiry, and STOP/reset. Each movement will pause for your physical review. Keep the G1 upright, clear the full arm and walking area, stay at the emergency stop, and stop immediately if motion is unexpected.',
-    );
-    if (!confirmed) return;
-    setIsDuetCommissioningBusy(true);
-    setRobotConnectionStatus('Starting DUET commissioning preflight…');
-    try {
-      const report = await duetRobotConnection.startCommissioning();
-      setDuetCommissioning(report);
-      setDuetCommissioningObserved(false);
-      setDuetCommissioningObservedResult('');
-      setDuetCommissioningNotes('');
-      setRobotConnectionStatus(
-        `DUET commissioning started • ${report.steps.length} supervised test steps • report ${report.report_id}`,
-      );
-    } catch (error) {
-      setRobotConnectionStatus(`Could not start DUET commissioning: ${error.message}`);
-    } finally {
-      setIsDuetCommissioningBusy(false);
-    }
-  };
-
-  const handleRunDuetCommissioningStep = async (retry = false) => {
-    if (isPositionCaptureRecording) {
-      setRobotConnectionStatus('Finish the active position capture before running a DUET commissioning step.');
-      return;
-    }
-    const stepIndex = duetCommissioning?.current_step;
-    const step = duetCommissioning?.steps?.[stepIndex];
-    if (!step || !isRobotConnected || currentUser.role !== 'teacher') return;
-    const confirmed = window.confirm(
-      `${retry ? 'Run this test again' : `Run test ${stepIndex + 1} of ${duetCommissioning.steps.length}`}: ${step.title}\n\n${step.expected}\n\nCommand:\n${step.code || 'Gateway lease/STOP test'}\n\nProceed only while the robot and area are clear and you can reach the emergency stop.`,
-    );
-    if (!confirmed) return;
-    setIsDuetCommissioningBusy(true);
-    setRobotConnectionStatus(`Running DUET commissioning step ${stepIndex + 1}/${duetCommissioning.steps.length}…`);
-    try {
-      const report = await duetRobotConnection.runCommissioningStep(stepIndex);
-      setDuetCommissioning(report);
-      setDuetCommissioningObserved(false);
-      setDuetCommissioningObservedResult('');
-      setDuetCommissioningNotes('');
-      setRobotConnectionStatus(`Step ${stepIndex + 1} completed at the controller; physically review the robot and logged joint feedback before continuing.`);
-    } catch (error) {
-      let failureMessage = `DUET commissioning step failed: ${error.message}`;
-      try {
-        setDuetCommissioning(await duetRobotConnection.commissioningStatus());
-      } catch (refreshError) {
-        failureMessage += ` The saved report could not be refreshed: ${refreshError.message}`;
-      }
-      setRobotConnectionStatus(failureMessage);
-    } finally {
-      setIsDuetCommissioningBusy(false);
-    }
-  };
-
-  const handleReviewDuetCommissioningStep = async (passed) => {
-    const stepIndex = duetCommissioning?.current_step;
-    if (!Number.isInteger(stepIndex) || currentUser.role !== 'teacher') return;
-    if (passed && !duetCommissioningObserved) {
-      setRobotConnectionStatus('Confirm that you physically observed the expected result before passing this step.');
-      return;
-    }
-    if (!duetCommissioningObservedResult.trim()) {
-      setRobotConnectionStatus('Record what actually occurred before reviewing this test step.');
-      return;
-    }
-    setIsDuetCommissioningBusy(true);
-    try {
-      const report = await duetRobotConnection.reviewCommissioningStep(stepIndex, {
-        passed,
-        observed: duetCommissioningObserved,
-        observedResult: duetCommissioningObservedResult,
-        notes: duetCommissioningNotes,
-      });
-      setDuetCommissioning(report);
-      setDuetCommissioningObserved(false);
-      setDuetCommissioningObservedResult('');
-      setDuetCommissioningNotes('');
-      setRobotConnectionStatus(report.status === 'passed'
-        ? `DUET commissioning passed and teacher-reviewed • report ${report.acceptance_id}. Normal DUET runs remain locked until a qualified operator records separate hardware acceptance.`
-        : passed
-          ? `Step passed • ${report.current_step} of ${report.steps.length} reviewed.`
-          : `Commissioning failed at step ${stepIndex + 1}; controller STOP/reset was requested. Review the report before restarting.`);
-    } catch (error) {
-      setRobotConnectionStatus(`Could not save DUET commissioning review: ${error.message}`);
-    } finally {
-      setIsDuetCommissioningBusy(false);
-    }
-  };
-
-  const handleAbortDuetCommissioning = async () => {
-    if (!window.confirm('Abort DUET commissioning and request controller STOP plus arm reset?')) return;
-    setIsDuetCommissioningAborting(true);
-    setIsDuetCommissioningBusy(true);
-    try {
-      const report = await duetRobotConnection.abortCommissioning();
-      setDuetCommissioning(report);
-      setRobotConnectionStatus('DUET commissioning aborted; controller STOP/reset was requested. Physical immobility is not verified.');
-    } catch (error) {
-      setRobotConnectionStatus(`Could not abort DUET commissioning safely: ${error.message}`);
-    } finally {
-      setIsDuetCommissioningBusy(false);
-      setIsDuetCommissioningAborting(false);
-    }
-  };
-
-  const handleCopyDuetCommissioningEvidence = async () => {
-    if (!duetCommissioningEvidence) return;
-    const text = JSON.stringify({
-      report: duetCommissioningEvidence.report,
-      event_log: duetCommissioningEvidence.event_log,
-    }, null, 2);
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else if (duetCommissioningEvidenceRef.current) {
-        duetCommissioningEvidenceRef.current.focus();
-        duetCommissioningEvidenceRef.current.select();
-        if (!document.execCommand('copy')) throw new Error('Clipboard access is unavailable.');
-      } else {
-        throw new Error('Clipboard access is unavailable.');
-      }
-      setDuetCommissioningCopyStatus('Full report and event log copied.');
-    } catch (error) {
-      setDuetCommissioningCopyStatus(`Could not copy evidence: ${error.message}. Select the text below and copy it manually.`);
+      setIsRunning(false);
     }
   };
 
@@ -2971,7 +2482,7 @@ export default function App() {
   };
 
   const handleSpeakerVolume = async (operation) => {
-    if (currentUser.role !== 'teacher' || controllerVersion !== 'legacy' || !isRobotConnected) return;
+    if (currentUser.role !== 'teacher' || !isRobotConnected) return;
     setIsSpeakerVolumeBusy(true);
     setSpeakerVolumeStatus(operation === 'read' ? 'Reading speaker volume…' : 'Applying speaker volume…');
     try {
@@ -3002,163 +2513,6 @@ export default function App() {
     }
   };
 
-  const stopDeviceCamera = useCallback(() => {
-    deviceCameraRequestRef.current += 1;
-    deviceCameraStreamRef.current?.getTracks().forEach((track) => track.stop());
-    deviceCameraStreamRef.current = null;
-    if (deviceCameraVideoRef.current) {
-      deviceCameraVideoRef.current.srcObject = null;
-    }
-    setIsDeviceCameraActive(false);
-    setDeviceCameraStatus('Camera is off');
-  }, []);
-
-  useEffect(() => {
-    if (mainTab !== 'camera' || cameraInputSource !== 'device') {
-      stopDeviceCamera();
-    }
-    return () => stopDeviceCamera();
-  }, [mainTab, cameraInputSource, stopDeviceCamera]);
-
-  useEffect(() => {
-    if (
-      mainTab !== 'camera'
-      || cameraInputSource !== 'robot'
-      || currentUser.role !== 'teacher'
-      || !selectedRobotCameraTopic
-      || !session?.token
-    ) {
-      setRobotCameraStatus('No robot camera selected');
-      setRobotCameraError('');
-      return undefined;
-    }
-    let active = true;
-    let timer = null;
-    const abortController = new AbortController();
-    const fetchFrame = async () => {
-      try {
-        const response = await fetch(
-          `/api/sensors/camera/frame?topic=${encodeURIComponent(selectedRobotCameraTopic)}`,
-          {
-            headers: { Authorization: `Bearer ${session.token}` },
-            cache: 'no-store',
-            signal: abortController.signal,
-          },
-        );
-        if (!response.ok) {
-          const error = await response.json().catch(() => ({}));
-          throw new Error(error.detail || `Camera frame request failed (${response.status}).`);
-        }
-        const width = Number(response.headers.get('X-Camera-Width'));
-        const height = Number(response.headers.get('X-Camera-Height'));
-        const step = Number(response.headers.get('X-Camera-Step'));
-        const encoding = response.headers.get('X-Camera-Encoding');
-        const frameId = response.headers.get('X-Camera-Frame-Id') || 'unknown frame';
-        const stampAgeMs = Number(response.headers.get('X-Camera-Stamp-Age-Ms'));
-        const receiveAgeMs = Number(response.headers.get('X-Camera-Receive-Age-Ms'));
-        const channelCount = { rgb8: 3, bgr8: 3, rgba8: 4, bgra8: 4, mono8: 1 }[encoding];
-        if (
-          !Number.isInteger(width) || width < 1 || width > 1280
-          || !Number.isInteger(height) || height < 1 || height > 720
-          || !Number.isInteger(step) || step < width * channelCount
-          || !channelCount
-        ) {
-          throw new Error('Camera frame metadata is invalid or unsupported.');
-        }
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        if (bytes.length !== step * height || bytes.length > 4 * 1024 * 1024) {
-          throw new Error('Camera frame payload exceeds its configured bounds.');
-        }
-        if (!active || !robotCameraCanvasRef.current) return;
-        const canvas = robotCameraCanvasRef.current;
-        canvas.width = width;
-        canvas.height = height;
-        const context = canvas.getContext('2d');
-        const image = context.createImageData(width, height);
-        for (let row = 0; row < height; row += 1) {
-          for (let column = 0; column < width; column += 1) {
-            const input = row * step + column * channelCount;
-            const output = (row * width + column) * 4;
-            if (encoding === 'rgb8' || encoding === 'rgba8') {
-              image.data[output] = bytes[input];
-              image.data[output + 1] = bytes[input + 1];
-              image.data[output + 2] = bytes[input + 2];
-            } else if (encoding === 'bgr8' || encoding === 'bgra8') {
-              image.data[output] = bytes[input + 2];
-              image.data[output + 1] = bytes[input + 1];
-              image.data[output + 2] = bytes[input];
-            } else {
-              image.data[output] = bytes[input];
-              image.data[output + 1] = bytes[input];
-              image.data[output + 2] = bytes[input];
-            }
-            image.data[output + 3] = channelCount === 4
-              ? bytes[input + 3]
-              : 255;
-          }
-        }
-        context.putImageData(image, 0, 0);
-        setRobotCameraError('');
-        setRobotCameraStatus(
-          `${selectedRobotCameraTopic} · ${frameId} · stamp ${Math.round(stampAgeMs)} ms · receive ${Math.round(receiveAgeMs)} ms`,
-        );
-      } catch (error) {
-        if (active) {
-          setRobotCameraError(error.message);
-          setRobotCameraStatus('Camera stream unavailable');
-        }
-      } finally {
-        if (active) timer = window.setTimeout(fetchFrame, 750);
-      }
-    };
-    fetchFrame();
-    return () => {
-      active = false;
-      abortController.abort();
-      if (timer !== null) window.clearTimeout(timer);
-    };
-  }, [cameraInputSource, currentUser.role, mainTab, selectedRobotCameraTopic, session?.token]);
-
-  const startDeviceCamera = async () => {
-    setDeviceCameraError('');
-    if (!window.isSecureContext && !['localhost', '127.0.0.1'].includes(window.location.hostname)) {
-      setDeviceCameraError('Safari requires a trusted HTTPS connection before it can open this device camera.');
-      return;
-    }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setDeviceCameraError('This browser does not provide camera access. Check Safari permissions and secure-context support.');
-      return;
-    }
-    stopDeviceCamera();
-    const requestId = deviceCameraRequestRef.current;
-    setDeviceCameraStatus('Requesting camera permission…');
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: { facingMode: { ideal: 'user' } },
-      });
-      if (
-        requestId !== deviceCameraRequestRef.current
-        || mainTab !== 'camera'
-        || cameraInputSource !== 'device'
-      ) {
-        stream.getTracks().forEach((track) => track.stop());
-        return;
-      }
-      deviceCameraStreamRef.current = stream;
-      if (deviceCameraVideoRef.current) {
-        deviceCameraVideoRef.current.srcObject = stream;
-        await deviceCameraVideoRef.current.play();
-      }
-      setIsDeviceCameraActive(true);
-      setDeviceCameraStatus('Live preview active; frames are not recorded or uploaded.');
-    } catch (error) {
-      if (requestId !== deviceCameraRequestRef.current) return;
-      stopDeviceCamera();
-      setDeviceCameraError(`Could not open this device camera: ${error.message}`);
-    }
-  };
-
   const handleDiscoverSensors = async () => {
     if (currentUser.role !== 'teacher') return;
     setIsSensorDiscovering(true);
@@ -3174,145 +2528,9 @@ export default function App() {
     }
   };
 
-  const handleControllerVersionChange = async (useDuetVersion) => {
-    const nextVersion = useDuetVersion ? 'duet' : 'legacy';
-    if (nextVersion === controllerVersion) return;
-    if (
-      isRunning || isRobotConnecting || isDuetProgramActive
-      || isDuetCommissioningBusy || isDuetCommissioningAborting || isPositionCaptureRecording
-    ) {
-      alert('Wait for the current robot operation or connection attempt to finish before switching versions.');
-      return;
-    }
-    let duetHandoffCompleted = false;
-    if (controllerVersion === 'duet' && nextVersion === 'legacy') {
-      const operatorConfirmed = window.confirm(
-        'DUET → Legacy SDK handoff\n\n'
-        + 'Before continuing, an onsite operator must stop any active motion, verify the G1 is stable, '
-        + 'and press L1+A on the handheld controller to select DUET’s damped Passive state (not zero torque). '
-        + 'The app cannot verify the robot’s physical stability or Passive state and will not command a mode change.\n\n'
-        + 'After you have personally confirmed those steps, choose OK. The app will stop the managed '
-        + 'DUET systemd user service and proceed only if the service is inactive and backend DUET '
-        + 'ownership is reported released. This does not start legacy motion; connect and run remain '
-        + 'separate teacher actions.',
-      );
-      if (!operatorConfirmed) return;
-
-      setIsRobotConnecting(true);
-      setRobotConnectionStatus('Stopping the DUET service and checking backend ownership…');
-      try {
-        const handoff = await duetRobotConnection.handoffToLegacy();
-        if (
-          handoff.status !== 'handoff_complete'
-          || handoff.controllerServiceActive !== false
-          || handoff.motionOwner !== 'none'
-          || handoff.physicalPassiveVerified !== false
-        ) {
-          throw new Error('Backend did not confirm an inactive DUET service and released DUET ownership.');
-        }
-        duetHandoffCompleted = true;
-      } catch (error) {
-        try {
-          const status = await duetRobotConnection.status();
-          const connected = status.connected === true
-            && status.ready === true
-            && status.controlLease === true
-            && status.motionOwner === 'duet'
-            && status.controllerServiceActive === true;
-          const motionActive = status.motionActive === true || status.programActive === true;
-          setIsRobotConnected(connected);
-          duetProgramActiveRef.current = motionActive;
-          setIsDuetProgramActive(motionActive);
-          setIsRunning(motionActive);
-        } catch {
-          setIsRobotConnected(false);
-        }
-        setRobotConnectionStatus(`Cannot switch to legacy mode: ${error.message}`);
-        alert(`Cannot switch to legacy mode: ${error.message}`);
-        return;
-      } finally {
-        setIsRobotConnecting(false);
-      }
-    }
-
-    codeByVersionRef.current[controllerVersion] = generatedCodeRef.current;
-    const nextCode = codeByVersionRef.current[nextVersion] || '';
-    if (nextVersion === 'duet' && nextCode.trim()) {
-      try {
-        parseDuetProgram(nextCode);
-      } catch (error) {
-        alert(`Saved DUET code is invalid and was not loaded: ${error.message}`);
-        return;
-      }
-    }
-    const nextConnection = nextVersion === 'duet' ? duetRobotConnection : robotConnection;
-    controllerVersionRef.current = nextVersion;
-    duetProgramActiveRef.current = false;
-    setIsDuetProgramActive(false);
-    setControllerVersion(nextVersion);
-    generatedCodeRef.current = nextCode;
-    setGeneratedCode(nextCode);
-    setBlockSyncError('');
-    setSafetyNotice('');
-    setIsRobotConnected(false);
-
-    if (!session || session.user.role !== 'teacher') {
-      setRobotConnectionStatus(nextVersion === 'duet'
-        ? 'DUET preview selected • teacher login required for physical connection.'
-        : 'Legacy version selected.');
-      return;
-    }
-
-    if (duetHandoffCompleted) {
-      setIsRobotConnected(false);
-      setRobotConnectionStatus(
-        'DUET service inactive and backend ownership released. Software did not verify physical stability or Passive. '
-        + 'Legacy selected; press Connect to initialize and probe the SDK. No motion was started.',
-      );
-      return;
-    }
-
-    setIsRobotConnecting(true);
-    try {
-      const status = await nextConnection.status();
-      const connected = nextVersion === 'duet'
-        ? status.connected === true
-          && status.ready === true
-          && status.controlLease === true
-          && status.motionOwner === 'duet'
-        : status.sdkAvailable === true;
-      if (nextVersion === 'duet') {
-        const motionActive = status.motionActive === true;
-        duetProgramActiveRef.current = motionActive;
-        setIsDuetProgramActive(motionActive);
-        setIsRunning(motionActive);
-      }
-      setIsRobotConnected(connected);
-      setRobotConnectionStatus(nextVersion === 'duet'
-        ? connected
-          ? `Connected • DUET ${status.policyId} • ${status.robotModel} • sole lowcmd owner confirmed • ${status.capabilities?.includes('arm_pose') ? 'arm-pose gateway enabled' : 'arm-pose blocks are preview-only'}`
-          : `DUET not connected • ${status.error || 'connect the DUET controller before physical execution'}`
-        : connected
-          ? `SDK connected on ${status.interface}`
-          : 'Disconnected • connect the G1 SDK before physical execution');
-    } catch (error) {
-      setRobotConnectionStatus(error.status === 401
-        ? `${nextVersion === 'duet' ? 'DUET' : 'Legacy'} preview selected • session expired. Sign in again before checking robot status or sending physical commands.`
-        : `${nextVersion === 'duet' ? 'DUET' : 'SDK'} status unavailable: ${error.message}`);
-    } finally {
-      setIsRobotConnecting(false);
-    }
-  };
-
   const handleLoadStarterCode = async (entry) => {
-    if (!entry || !['legacy', 'duet'].includes(entry.controller_version)) return;
-    if (entry.controller_version === controllerVersion) {
-      updateGeneratedCode(entry.code);
-      setIsLibraryOpen(false);
-      return;
-    }
-    codeByVersionRef.current[entry.controller_version] = entry.code;
-    await handleControllerVersionChange(entry.controller_version === 'duet');
+    if (!entry || entry.controller_version !== 'legacy') return;
+    updateGeneratedCode(entry.code);
     setIsLibraryOpen(false);
   };
 
@@ -3324,7 +2542,7 @@ export default function App() {
         Examples load into the editor only. Check the controller mode, inspect the code, and require teacher approval before any physical run.
       </p>
       <div className="mt-2 space-y-2">
-        {starterCodes.map((entry) => (
+        {starterCodes.filter((entry) => entry.controller_version === 'legacy').map((entry) => (
           <div key={`${entry.controller_version}-${entry.name}`} className="rounded-lg border border-blue-100 bg-white p-2">
             <div className="flex items-start justify-between gap-2">
               <span className="min-w-0 break-words text-xs font-semibold text-slate-800">{entry.name}</span>
@@ -3339,14 +2557,12 @@ export default function App() {
       <div className="mt-4 border-t border-blue-200 pt-3">
         <div className="flex items-center justify-between gap-2">
           <p className="text-[10px] uppercase tracking-wide text-blue-800 font-semibold">
-            Shared {controllerVersion.toUpperCase()} motions
+            Shared Legacy motions
           </p>
-          <span className="text-[9px] text-blue-700">{sharedMotions.filter((motion) => motion.controller_version === controllerVersion).length} available</span>
+          <span className="text-[9px] text-blue-700">{visibleSharedMotions.length} available</span>
         </div>
         <div className="mt-2 space-y-2">
-          {sharedMotions
-            .filter((motion) => motion.controller_version === controllerVersion)
-            .map((motion) => (
+          {visibleSharedMotions.map((motion) => (
               <div key={motion.id} className="rounded-lg border border-blue-100 bg-white p-2">
                 <div className="flex items-start justify-between gap-2">
                   <span className="min-w-0 break-words text-xs font-semibold text-slate-800">{motion.name}</span>
@@ -3378,8 +2594,8 @@ export default function App() {
                 </div>
               </div>
             ))}
-          {sharedMotions.filter((motion) => motion.controller_version === controllerVersion).length === 0 && (
-            <p className="text-xs text-slate-500">No shared motions for this controller yet.</p>
+          {visibleSharedMotions.length === 0 && (
+            <p className="text-xs text-slate-500">No shared Legacy motions yet.</p>
           )}
         </div>
       </div>
@@ -4036,7 +3252,6 @@ export default function App() {
                 sceneObjects,
                 plannerWaypoints: waypoints,
                 generatedCode: safeCode,
-                duetCode: codeByVersionRef.current.duet || '',
                 plannerMode: PLANNER_PATH_MODES.autonomous,
                 plannerLabel: projectLabel,
                 plannerVariants: { corrected: safeCode, final: safeCode },
@@ -4288,11 +3503,6 @@ export default function App() {
     [sharedMotions],
   );
 
-  const getDuetSharedMotions = useCallback(
-    () => sharedMotions.filter((motion) => motion.controller_version === 'duet'),
-    [sharedMotions],
-  );
-
   const commandVisibilityGroups = useMemo(() => {
     const groupDefinitions = (definitions) => {
       const categories = new Map();
@@ -4312,23 +3522,16 @@ export default function App() {
       ...getG1BlocklyConditionBlocks().map((definition) => ({ ...definition, category: 'Conditions' })),
       ...legacySharedMotionBlocks,
     ];
-    const duetDefinitions = getDuetBlocklyCommandBlocks(savedDuetMotions, getDuetSharedMotions());
-    return [
-      { controller: 'Legacy', categories: groupDefinitions(legacyDefinitions) },
-      { controller: 'DUET', categories: groupDefinitions(duetDefinitions) },
-    ];
-  }, [getDuetSharedMotions, legacySharedMotionBlocks, savedDuetMotions]);
+    return [{ controller: 'Legacy', categories: groupDefinitions(legacyDefinitions) }];
+  }, [legacySharedMotionBlocks]);
 
   const generateToolboxXML = useCallback((language) => {
     const cats = UI_TEXT[language].toolbox;
-    const isDuetVersion = controllerVersion === 'duet';
-    const commandBlocks = isDuetVersion
-      ? getDuetBlocklyCommandBlocks(savedDuetMotions, getDuetSharedMotions())
-      : [
-        ...getG1BlocklyCommandBlocks(legacyCommandsForCurrentUser),
-        getG1BlocklyConcurrentBlock(),
-        ...legacySharedMotionBlocks,
-      ];
+    const commandBlocks = [
+      ...getG1BlocklyCommandBlocks(legacyCommandsForCurrentUser),
+      getG1BlocklyConcurrentBlock(),
+      ...legacySharedMotionBlocks,
+    ];
     const visibleCommandBlocks = commandBlocks.filter(({ type }) => !hiddenCommandTypes.includes(type));
     const categories = [...new Set(commandBlocks.map((definition) => definition.category))];
     const commandCategoriesXml = categories.map((category) => {
@@ -4354,29 +3557,16 @@ export default function App() {
     return `
     <xml xmlns="https://developers.google.com/blockly/xml">
       ${commandCategoriesXml}
-      ${isDuetVersion ? `
-        <category name="Conditions" colour="200">
-          <block type="controls_if"></block>
-          <block type="controls_if"><mutation else="1"></mutation></block>
-          <block type="logic_boolean"><field name="BOOL">TRUE</field></block>
-          <block type="logic_boolean"><field name="BOOL">FALSE</field></block>
-          <block type="logic_compare"></block>
-          ${hiddenCommandTypes.includes('duet_front_distance_m') ? '' : '<block type="duet_front_distance_m"></block>'}
-          ${hiddenCommandTypes.includes('duet_rear_distance_m') ? '' : '<block type="duet_rear_distance_m"></block>'}
-          <block type="math_number"><field name="NUM">1</field></block>
-        </category>
-      ` : `
-        <category name="${language === 'zh' ? '条件' : 'Conditions'}" colour="200">
-          <block type="controls_if"></block>
-          <block type="controls_if"><mutation else="1"></mutation></block>
-          <block type="logic_boolean"><field name="BOOL">TRUE</field></block>
-          <block type="logic_boolean"><field name="BOOL">FALSE</field></block>
-          <block type="logic_compare"></block>
-          ${hiddenCommandTypes.includes('g1_front_distance_m') ? '' : '<block type="g1_front_distance_m"></block>'}
-          ${hiddenCommandTypes.includes('g1_rear_distance_m') ? '' : '<block type="g1_rear_distance_m"></block>'}
-          <block type="math_number"><field name="NUM">1</field></block>
-        </category>
-      `}
+      <category name="${language === 'zh' ? '条件' : 'Conditions'}" colour="200">
+        <block type="controls_if"></block>
+        <block type="controls_if"><mutation else="1"></mutation></block>
+        <block type="logic_boolean"><field name="BOOL">TRUE</field></block>
+        <block type="logic_boolean"><field name="BOOL">FALSE</field></block>
+        <block type="logic_compare"></block>
+        ${hiddenCommandTypes.includes('g1_front_distance_m') ? '' : '<block type="g1_front_distance_m"></block>'}
+        ${hiddenCommandTypes.includes('g1_rear_distance_m') ? '' : '<block type="g1_rear_distance_m"></block>'}
+        <block type="math_number"><field name="NUM">1</field></block>
+      </category>
       <sep></sep>
       <category name="${cats.loops}" colour="120">
         <block type="controls_repeat_ext"><value name="TIMES"><shadow type="math_number"><field name="NUM">10</field></shadow></value></block>
@@ -4384,12 +3574,9 @@ export default function App() {
     </xml>
     `;
   }, [
-    controllerVersion,
-    getDuetSharedMotions,
     legacyCommandsForCurrentUser,
     legacySharedMotionBlocks,
     hiddenCommandTypes,
-    savedDuetMotions,
   ]);
 
   const registerBlocks = useCallback((robotCategories) => {
@@ -4421,15 +3608,13 @@ export default function App() {
     }
 
     const systemCategories = lang === 'zh' ? SYSTEM_CONFIG_ZH : SYSTEM_CONFIG_EN;
-    const activeRobotCategories = controllerVersion === 'duet' ? [] : robotCategories;
-    const allBlocks = [...systemCategories, ...activeRobotCategories].flatMap(cat => cat.blocks);
+    const allBlocks = [...systemCategories, ...robotCategories].flatMap(cat => cat.blocks);
     const commandBlocks = [
       ...ROBOT_IDE_COMMAND_BLOCKS,
       ...getG1BlocklyCommandBlocks(G1_COMMANDS),
       getG1BlocklyConcurrentBlock(),
       ...legacySharedMotionBlocks,
       ...getG1BlocklyConditionBlocks(),
-      ...getDuetBlocklyCommandBlocks(savedDuetMotions, getDuetSharedMotions()),
     ];
     const definitions = [...allBlocks, ...commandBlocks].map((blockDef) => {
       const definition = { ...blockDef };
@@ -4446,12 +3631,6 @@ export default function App() {
     Blockly.common.defineBlocksWithJsonArray(definitions);
     
     [...allBlocks, ...commandBlocks].forEach(blockDef => {
-      if (blockDef.type === 'duet_concurrent_action') {
-        pythonGenerator.forBlock[blockDef.type] = (block, generator) => (
-          `with duet.concurrent():\n${generator.statementToCode(block, 'LOCOMOTION')}${generator.statementToCode(block, 'GESTURE')}`
-        );
-        return;
-      }
       if (blockDef.type === 'g1_concurrent_action') {
         pythonGenerator.forBlock[blockDef.type] = (block, generator) => (
           `with robot.concurrent():\n${generator.statementToCode(block, 'DO')}${generator.statementToCode(block, 'WHILE')}`
@@ -4496,13 +3675,13 @@ export default function App() {
           });
         }
 
-        if (controllerVersion === 'legacy') code = sanitizeRobotCode(code).code;
+        code = sanitizeRobotCode(code).code;
         
         if (blockDef.output !== undefined) return [code, pythonGenerator.ORDER_ATOMIC];
         return code;
       };
     });
-  }, [lang, controllerVersion, savedDuetMotions, legacySharedMotionBlocks, getDuetSharedMotions]);
+  }, [lang, legacySharedMotionBlocks]);
 
   useEffect(() => {
     if (!isBlocklyLoaded || !blocklyDiv.current) return;
@@ -4596,7 +3775,7 @@ export default function App() {
     return () => {
       cancelAnimationFrame(initFrame);
     };
-  }, [isBlocklyLoaded, registerBlocks, generateToolboxXML, robotConfig, lang, controllerVersion]);
+  }, [isBlocklyLoaded, registerBlocks, generateToolboxXML, robotConfig, lang]);
 
   useEffect(() => () => resizeObserverRef.current?.disconnect(), []);
 
@@ -4606,12 +3785,9 @@ export default function App() {
   const saveProject = () => {
     if (!workspaceRef.current) return;
     const workspace = window.Blockly.serialization.workspaces.save(workspaceRef.current);
-    const payload = controllerVersion === 'duet'
-      ? { controllerVersion, generatedCode, workspace }
-      : workspace;
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(payload)], { type: "application/json" }));
-    a.download = controllerVersion === 'duet' ? 'duet-project.json' : 'project.json';
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(workspace)], { type: "application/json" }));
+    a.download = 'project.json';
     a.click();
   };
 
@@ -4644,7 +3820,6 @@ export default function App() {
         plannerVariants: plannerRouteVariants,
         selectedPlannerVariant,
       }),
-      duetCode: codeByVersionRef.current.duet || '',
       plannerMode: pathPlannerMode,
       plannerLabel: label,
       plannerVariants: plannerRouteVariants,
@@ -4670,17 +3845,6 @@ export default function App() {
     reader.onload = (e) => {
       try {
         const json = JSON.parse(e.target.result);
-        if (controllerVersion === 'duet') {
-          if (json?.controllerVersion !== 'duet' || typeof json.generatedCode !== 'string' || !json.workspace) {
-            throw new Error('This file is not a version-two DUET project. Switch to legacy mode to open a legacy project.');
-          }
-          parseDuetProgram(json.generatedCode);
-          applyGeneratedCode(json.generatedCode, { syncBlocks: true });
-          return;
-        }
-        if (json?.controllerVersion === 'duet') {
-          throw new Error('This is a DUET version-two project. Switch to DUET mode before opening it.');
-        }
         window.Blockly.serialization.workspaces.load(json, workspaceRef.current);
       } catch (err) {
         alert("项目加载失败，文件格式可能错误: " + err.message);
@@ -4765,16 +3929,7 @@ export default function App() {
       selectedPlannerVariant: project.selectedPlannerVariant,
     };
     const cleanLegacyCode = stripPlannerProjectMeta(legacyCode);
-    const duetCode = typeof project.duetCode === 'string' ? project.duetCode : '';
-    const nextCode = controllerVersion === 'duet' ? duetCode : cleanLegacyCode;
-    if (controllerVersion === 'duet') {
-      try {
-        parseDuetProgram(nextCode);
-      } catch (error) {
-        alert(`Saved DUET project code is invalid and was not loaded: ${error.message}`);
-        return;
-      }
-    }
+    const nextCode = cleanLegacyCode;
     const projectOwner = project.username || currentUser.username;
     const sourceName = project.name || meta.plannerLabel || 'default';
     let destinationName = sourceName;
@@ -4808,8 +3963,7 @@ export default function App() {
     setSelectedSceneObjectId(null);
     setPlannerWaypoints(Array.isArray(project.plannerWaypoints) ? project.plannerWaypoints : []);
     setIsWaypointPlacementEnabled(false);
-    codeByVersionRef.current.legacy = cleanLegacyCode;
-    codeByVersionRef.current.duet = duetCode;
+    generatedCodeRef.current = cleanLegacyCode;
     compiledPlannerCodeRef.current = nextCode;
     applyGeneratedCode(nextCode, { syncBlocks: true });
     setMainTab('blocks');
@@ -4846,10 +4000,6 @@ export default function App() {
   };
 
   const compilePlannerPath = () => {
-    if (controllerVersion === 'duet') {
-      alert('Path planner export is not available in DUET version two yet. Use the DUET Blocks or IDE commands instead.');
-      return;
-    }
     if (pathPlannerMode === PLANNER_PATH_MODES.autonomous) {
       alert('For autonomous routing, place destinations on the LiDAR map, preview them, then start the Nav2 route. Only the completed Nav2 feedback trace can be translated into SDK commands.');
       return;
@@ -4923,7 +4073,6 @@ export default function App() {
           sceneObjects,
           plannerWaypoints,
           generatedCode: correctedCode,
-          duetCode: codeByVersionRef.current.duet || '',
           plannerMode: PLANNER_PATH_MODES.sensor_corrected,
           plannerLabel: projectLabel,
           plannerVariants: {
@@ -4951,12 +4100,12 @@ export default function App() {
       return;
     }
     if (!isRobotConnected) {
-      setTeacherControlStatus(`Connect the ${controllerVersion === 'duet' ? 'DUET controller' : 'Legacy SDK'} before using robot controls.`);
+      setTeacherControlStatus('Connect the Legacy SDK before using robot controls.');
       return;
     }
     if (
       isRunning || isRobotConnecting || isTeacherControlBusy
-      || isPositionCaptureRecording || isDuetCommissioningBusy
+      || isPositionCaptureRecording
     ) {
       setTeacherControlStatus('Finish the active robot operation before starting another control.');
       return;
@@ -4972,16 +4121,11 @@ export default function App() {
     setIsRunning(true);
     setTeacherControlStatus(`Sending ${label}…`);
     try {
-      const result = await activeRobotConnection.run(code);
-      if (!['completed', 'accepted'].includes(result.status)) {
+      const result = await robotConnection.run(code);
+      if (result.status !== 'completed') {
         throw new Error(`Controller returned an unexpected status: ${result.status || 'missing status'}.`);
       }
-      if (controllerVersion === 'duet' && result.status === 'accepted') {
-        duetProgramActiveRef.current = true;
-        setIsDuetProgramActive(true);
-      } else {
-        setIsRunning(false);
-      }
+      setIsRunning(false);
       setTeacherControlStatus(
         `${label} ${result.status}. Physical movement is not verified by the app.`,
       );
@@ -5000,8 +4144,8 @@ export default function App() {
   };
 
   const handleTeacherModeTransition = async (action) => {
-    if (session?.user?.role !== 'teacher' || controllerVersion !== 'legacy') {
-      setTeacherControlStatus('Legacy handheld mode inputs are available to teachers with Legacy selected.');
+    if (session?.user?.role !== 'teacher') {
+      setTeacherControlStatus('Handheld mode inputs are available to teachers.');
       return;
     }
     if (!isRobotConnected) {
@@ -5010,7 +4154,7 @@ export default function App() {
     }
     if (
       isRunning || isRobotConnecting || isTeacherControlBusy
-      || isPositionCaptureRecording || isDuetCommissioningBusy
+      || isPositionCaptureRecording
     ) {
       setTeacherControlStatus('Finish the active robot operation before requesting a mode transition.');
       return;
@@ -5052,84 +4196,17 @@ export default function App() {
     setIsTeacherStopBusy(true);
     setTeacherControlStatus('Requesting robot stop…');
     try {
-      const result = await activeRobotConnection.stop();
-      if (controllerVersion === 'duet') {
-        if (result.status === 'stopped' && result.zeroCommandConfirmed === true) {
-          duetProgramActiveRef.current = false;
-          setIsDuetProgramActive(false);
-          setIsRunning(false);
-          setTeacherControlStatus('DUET confirmed zero velocity and cleared its app motion lease. Physical immobility is not verified.');
-        } else {
-          setTeacherControlStatus(`DUET stop ${result.status || 'was not confirmed'}. Keep supervising and verify the robot.`);
-        }
-      } else {
-        if (result.status === 'stopping' && isRunning) {
-          legacyStopRequestedRef.current = true;
-        }
-        setTeacherControlStatus(result.status === 'stopping'
-          ? 'Legacy stop requested: locomotion stop sent and supported low-level arm sequences are being interrupted. Accepted arm presets or FSM/mode transitions may continue; use the independent emergency stop if movement persists.'
-          : `Legacy stop ${result.status || 'was not confirmed'}. Keep supervising the robot.`);
+      const result = await robotConnection.stop();
+      if (result.status === 'stopping' && isRunning) {
+        legacyStopRequestedRef.current = true;
       }
+      setTeacherControlStatus(result.status === 'stopping'
+        ? 'Legacy stop requested: locomotion stop sent and supported low-level arm sequences are being interrupted. Accepted arm presets or mode transitions may continue; use the independent emergency stop if movement persists.'
+        : `Legacy stop ${result.status || 'was not confirmed'}. Keep supervising the robot.`);
     } catch (error) {
       setTeacherControlStatus(`Stop failed: ${error.message}`);
     } finally {
       setIsTeacherStopBusy(false);
-    }
-  };
-
-  const handleTeacherFsmTransition = async (action, expectedFsmId) => {
-    if (
-      session?.user?.role !== 'teacher'
-      || controllerVersion !== 'duet'
-      || !isRobotConnected
-      || !duetFsmStatus?.fsmControlAvailable
-      || isRunning
-      || isTeacherControlBusy
-      || !Number.isInteger(expectedFsmId)
-    ) {
-      setTeacherControlStatus('A connected teacher session and a verified DUET FSM state are required.');
-      return;
-    }
-    const extraWarning = action.target === 'fixstand' && expectedFsmId === 3
-      ? ' The current state is Velocity: select FixStand only for a supervised harness hold after verifying the G1 is upright and stable.'
-      : action.target === 'velocity'
-        ? ' Velocity starts the locomotion policy. FixStand must have settled for at least 3 seconds, and hardware acceptance is required.'
-        : '';
-    const confirmed = window.confirm(
-      `Request ${action.label} using the configured ${action.input} handheld mapping?${extraWarning}\n\n`
-      + 'Confirm onsite that the robot is stable, the movement area is clear, and the independent emergency stop is reachable. '
-      + 'The app cannot verify physical posture.',
-    );
-    if (!confirmed) return;
-
-    setIsTeacherControlBusy(true);
-    setTeacherControlStatus(`Requesting ${action.label} from FSM ${expectedFsmId}…`);
-    try {
-      const request = await duetRobotConnection.transitionFsm(action.target, expectedFsmId);
-      if (request.status !== 'accepted') {
-        throw new Error('The DUET gateway did not accept the transition request.');
-      }
-      const deadline = Date.now() + 2500;
-      let updated = null;
-      while (Date.now() < deadline) {
-        updated = await duetRobotConnection.status();
-        setDuetFsmStatus(updated);
-        if (updated.currentFsmId === action.targetId) break;
-        if (updated.currentFsmId !== expectedFsmId) break;
-        await new Promise((resolve) => window.setTimeout(resolve, 150));
-      }
-      if (updated?.currentFsmId !== action.targetId) {
-        throw new Error(
-          `The controller did not confirm ${action.label}; it reports ${updated?.currentFsmId ?? 'an unknown FSM'}. Verify the robot/controller state onsite before retrying.`,
-        );
-      }
-      setTeacherControlStatus(
-        `DUET entered ${action.label}. Wait for its posture transition to settle; physical posture is not verified.`,
-      );
-    } catch (error) {
-      setTeacherControlStatus(`FSM transition failed: ${error.message}`);
-    } finally {
-      setIsTeacherControlBusy(false);
     }
   };
 
@@ -5140,101 +4217,52 @@ export default function App() {
     }
     if (isRunning) {
       try {
-        const result = await activeRobotConnection.stop();
-        if (controllerVersion === 'duet') {
-          if (result.status === 'stopped' && result.zeroCommandConfirmed === true) {
-            duetProgramActiveRef.current = false;
-            setIsDuetProgramActive(false);
-            setIsRunning(false);
-          }
-          setRobotConnectionStatus(result.status === 'stopping'
-            ? 'DUET stop requested; waiting for confirmation of zero velocity and cleared arm-pose lease.'
-            : result.status === 'stopped' && result.zeroCommandConfirmed === true
-              ? 'DUET confirmed zero velocity and requested carry/default arm return; physical immobility or pose attainment is not verified.'
-            : 'DUET stop was not confirmed.');
-        } else {
-          if (result.status === 'stopping' && isRunning) {
-            legacyStopRequestedRef.current = true;
-          }
-          setRobotConnectionStatus(result.status === 'stopping' || result.status === 'stopped'
-            ?             'Legacy stop requested: locomotion stop sent and supported low-level arm sequences are being interrupted. Accepted arm presets or FSM/mode transitions may continue; use the independent emergency stop if movement persists.'
-            : 'Robot is not connected');
-        }
+        const result = await robotConnection.stop();
+        if (result.status === 'stopping') legacyStopRequestedRef.current = true;
+        setRobotConnectionStatus(result.status === 'stopping' || result.status === 'stopped'
+          ? 'Legacy stop requested: locomotion stop sent and supported low-level arm sequences are being interrupted. Accepted high-level arm presets or mode transitions may continue; use the independent emergency stop if movement persists.'
+          : 'Robot is not connected');
       } catch (error) {
         alert(`Stop failed: ${error.message}`);
       }
-    } else {
-      try {
-        if (session?.user?.role !== 'teacher') {
-          throw new Error('A teacher must review and approve physical motion requests. Submit this exact program to the teacher queue for review.');
-        }
-        if (!isRobotConnected) {
-          throw new Error(controllerVersion === 'duet'
-            ? 'Connect the DUET G1 23-DOF controller before sending a program.'
-            : 'Connect the G1 SDK before sending a program.');
-        }
-        if (controllerVersion === 'duet') parseDuetProgram(generatedCode);
-        else parseG1Program(generatedCode);
-        const submittedCode = generatedCode;
-        if (!window.confirm(
-          `Teacher approval required: send this exact ${controllerVersion === 'duet' ? 'DUET v2' : 'legacy SDK'} program to the robot?\n\n${generatedCode}`,
-        )) return;
-        if (controllerVersion === 'duet') {
-          setLastSuccessfulDuetCode('');
-          setDuetMotionReviewConfirmed(false);
-        }
-        legacyStopRequestedRef.current = false;
-        setIsRunning(true);
-        const result = await activeRobotConnection.run(submittedCode);
-        let keepDuetRunLock = false;
-        if (
-          controllerVersion === 'duet'
-          && result.status === 'completed'
-          && !submittedCode.includes('duet.saved_motion(')
-        ) {
-          setLastSuccessfulDuetCode(submittedCode);
-        }
-        if (controllerVersion === 'duet' && result.status === 'accepted') {
-          duetProgramActiveRef.current = true;
-          setIsDuetProgramActive(true);
-          keepDuetRunLock = true;
-          setRobotConnectionStatus(`DUET accepted ${result.commandsExecuted} command(s); waiting for controller completion. Physical movement is not verified.`);
-        } else {
-          if (controllerVersion === 'duet') {
-            duetProgramActiveRef.current = false;
-            setIsDuetProgramActive(false);
-          }
-        }
-        const output = result.results?.length ? ` SDK output: ${JSON.stringify(result.results)}` : '';
-        const conditionOutput = result.conditionsEvaluated?.length
-          ? ` Condition branches: ${result.conditionsEvaluated.map((decision) => (
-            decision.variable
-              ? `${decision.variable} is ${decision.value} → ${decision.branch}`
-              : `${decision.clear ? `clear within ${decision.max_range_m} m` : `${decision.distance_m.toFixed(2)} m`} ${decision.operator} ${decision.threshold_m} m → ${decision.branch}`
-          )).join('; ')}.`
-          : '';
-        const safetyOutput = result.safetyInterventions?.length
-          ? ` Safe Mode: ${result.safetyInterventions.map((intervention) => (
-            `${intervention.command} ${intervention.status} (${intervention.reason})`
-          )).join('; ')}.`
-          : '';
-        if (!keepDuetRunLock) {
-          const controllerName = controllerVersion === 'duet' ? 'DUET' : 'SDK';
-          const accepted = controllerVersion === 'duet' ? 'accepted' : 'finished sending';
-          setRobotConnectionStatus(`${controllerName} ${accepted} ${result.commandsExecuted} command(s). Physical movement is not verified.${conditionOutput}${safetyOutput}${output}`);
-        }
-      } catch (error) {
-        if (controllerVersion === 'legacy' && legacyStopRequestedRef.current) {
-          setRobotConnectionStatus(
-            'Legacy program ended after a stop request. Accepted high-level arm presets or FSM/mode transitions may continue; use the independent emergency stop if movement persists.',
-          );
-        } else {
-          alert(`Robot run failed: ${error.message}`);
-        }
-      } finally {
-        legacyStopRequestedRef.current = false;
-        if (!duetProgramActiveRef.current) setIsRunning(false);
+      return;
+    }
+
+    try {
+      if (session?.user?.role !== 'teacher') {
+        throw new Error('A teacher must review and approve physical motion requests. Submit this exact program to the teacher queue for review.');
       }
+      if (!isRobotConnected) throw new Error('Connect the G1 SDK before sending a program.');
+      parseG1Program(generatedCode);
+      if (!window.confirm(`Teacher approval required: send this exact Legacy SDK program to the robot?\n\n${generatedCode}`)) return;
+      legacyStopRequestedRef.current = false;
+      setIsRunning(true);
+      const result = await robotConnection.run(generatedCode);
+      const output = result.results?.length ? ` SDK output: ${JSON.stringify(result.results)}` : '';
+      const conditionOutput = result.conditionsEvaluated?.length
+        ? ` Condition branches: ${result.conditionsEvaluated.map((decision) => (
+          decision.variable
+            ? `${decision.variable} is ${decision.value} → ${decision.branch}`
+            : `${decision.clear ? `clear within ${decision.max_range_m} m` : `${decision.distance_m.toFixed(2)} m`} ${decision.operator} ${decision.threshold_m} m → ${decision.branch}`
+        )).join('; ')}.`
+        : '';
+      const safetyOutput = result.safetyInterventions?.length
+        ? ` Safe Mode: ${result.safetyInterventions.map((intervention) => (
+          `${intervention.command} ${intervention.status} (${intervention.reason})`
+        )).join('; ')}.`
+        : '';
+      setRobotConnectionStatus(`SDK finished sending ${result.commandsExecuted} command(s). Physical movement is not verified.${conditionOutput}${safetyOutput}${output}`);
+    } catch (error) {
+      if (legacyStopRequestedRef.current) {
+        setRobotConnectionStatus(
+          'Legacy program ended after a stop request. Accepted high-level arm presets or mode transitions may continue; use the independent emergency stop if movement persists.',
+        );
+      } else {
+        alert(`Robot run failed: ${error.message}`);
+      }
+    } finally {
+      legacyStopRequestedRef.current = false;
+      setIsRunning(false);
     }
   };
 
@@ -5244,8 +4272,6 @@ export default function App() {
   const isOtherRobotOperationActive = isRunning
     || isRobotConnecting
     || isCalibrationLoadTestRunning
-    || isDuetCommissioningBusy
-    || isDuetCommissioningAborting
     || isNavigationStarting
     || isQueueReviewRunning
     || lidarScanJob?.status === 'scanning'
@@ -5299,23 +4325,21 @@ export default function App() {
 
   const previewPreviewState = useCallback(() => {
     try {
-      const state = controllerVersion === 'duet'
-        ? simulateDuetG1Edu23Program(generatedCode, { obstacles: activeObstacles }).at(-1)
-        : simulateG1Edu23Program(generatedCode, {
-          mode: simulatorMode,
-          obstacles: activeObstacles,
-          sharedMotions,
-        });
+      const state = simulateG1Edu23Program(generatedCode, {
+        mode: simulatorMode,
+        obstacles: activeObstacles,
+        sharedMotions,
+      });
       setSimulatorState(state);
     } catch (error) {
       setSimulatorState({
         ...createEmptyG1Edu23State(),
-        status: `Invalid ${controllerVersion === 'duet' ? 'DUET' : 'G1'} program`,
+        status: 'Invalid G1 program',
         actions: [{ label: 'Preview rejected', summary: error.message }],
-        mode: controllerVersion === 'duet' ? 'duet-preview' : simulatorMode,
+        mode: simulatorMode,
       });
     }
-  }, [controllerVersion, generatedCode, simulatorMode, activeObstacles, sharedMotions]);
+  }, [generatedCode, simulatorMode, activeObstacles, sharedMotions]);
 
   const previewRecordedArmMotion = (recording) => {
     try {
@@ -5334,7 +4358,7 @@ export default function App() {
       alert('Add some robot commands before starting the simulation preview.');
       return;
     }
-    if (!recordedMotionPreview && controllerVersion === 'legacy') {
+    if (!recordedMotionPreview) {
       try {
         parseG1Program(generatedCode);
       } catch (error) {
@@ -5361,13 +4385,11 @@ export default function App() {
       alert('Add code or blocks before running the simulation.');
       return;
     }
-    if (controllerVersion === 'legacy') {
-      try {
-        parseG1Program(generatedCode);
-      } catch (error) {
-        alert(`Simulation cannot run: ${error.message}`);
-        return;
-      }
+    try {
+      parseG1Program(generatedCode);
+    } catch (error) {
+      alert(`Simulation cannot run: ${error.message}`);
+      return;
     }
     setRecordedMotionPreview(null);
     setPlaybackProgress(0);
@@ -5386,9 +4408,7 @@ export default function App() {
     const workspace = workspaceRef.current;
     let nodes;
     try {
-      nodes = controllerVersion === 'duet'
-        ? parseDuetProgram(code || '')
-        : parseG1Program(code || '');
+      nodes = parseG1Program(code || '');
     } catch (error) {
       setBlockSyncError(`Cannot display this code as Blocks: ${error.message}`);
       return false;
@@ -5404,9 +4424,7 @@ export default function App() {
           if (node.type === 'repeat') {
             block = workspace.newBlock('controls_repeat_ext');
           } else if (node.type === 'concurrent') {
-            block = workspace.newBlock(controllerVersion === 'duet'
-              ? 'duet_concurrent_action'
-              : 'g1_concurrent_action');
+            block = workspace.newBlock('g1_concurrent_action');
           } else if (node.type === 'condition') {
             block = workspace.newBlock('controls_if');
             if (node.else.length) {
@@ -5417,24 +4435,20 @@ export default function App() {
           } else if (node.type === 'boolean_assignment') {
             block = workspace.newBlock('variables_set');
           } else {
-            const publishedArmBlock = controllerVersion === 'legacy'
-              ? legacySharedMotionBlocks.find((definition) => (
-                definition.workspaceId === node.values[0]
-                && definition.commandMethod === node.method
-              ))
-              : null;
-            block = controllerVersion === 'duet'
-              ? workspace.newBlock(`duet_command_${node.method}`)
-              : workspace.newBlock(publishedArmBlock?.type
-                || (node.method === 'shared_motion'
-                  ? `g1_shared_motion_${node.values[0]}`
-                  : node.method === 'arm_action'
-                    ? getG1BlocklyCommandBlocks().find((definition) => definition.armPreset === node.values[0])?.type || 'g1_command_arm_action'
-                    : node.method === 'turn' && node.values[1] === 105
-                      ? getG1BlocklyCommandBlocks().find((definition) => (
-                        definition.fixedTurnDirection === node.values[0]
-                      ))?.type || `g1_command_${node.method}`
-                      : `g1_command_${node.method}`));
+            const publishedArmBlock = legacySharedMotionBlocks.find((definition) => (
+              definition.workspaceId === node.values[0]
+              && definition.commandMethod === node.method
+            ));
+            block = workspace.newBlock(publishedArmBlock?.type
+              || (node.method === 'shared_motion'
+                ? `g1_shared_motion_${node.values[0]}`
+                : node.method === 'arm_action'
+                  ? getG1BlocklyCommandBlocks().find((definition) => definition.armPreset === node.values[0])?.type || 'g1_command_arm_action'
+                  : node.method === 'turn' && node.values[1] === 105
+                    ? getG1BlocklyCommandBlocks().find((definition) => (
+                      definition.fixedTurnDirection === node.values[0]
+                    ))?.type || `g1_command_${node.method}`
+                    : `g1_command_${node.method}`));
           }
           if (node.type === 'repeat') {
             const repeatCount = workspace.newBlock('math_number');
@@ -5453,8 +4467,7 @@ export default function App() {
               block.getInput('IF0').connection.connect(variableBlock.outputConnection);
             } else {
               const comparison = workspace.newBlock('logic_compare');
-              const distancePrefix = controllerVersion === 'duet' ? 'duet_' : 'g1_';
-              const distance = workspace.newBlock(`${distancePrefix}${node.sensor}`);
+              const distance = workspace.newBlock(`g1_${node.sensor}`);
               const threshold = workspace.newBlock('math_number');
               const operatorFields = { '<': 'LT', '<=': 'LTE', '>': 'GT', '>=': 'GTE', '==': 'EQ', '!=': 'NEQ' };
               comparison.setFieldValue(operatorFields[node.operator], 'OP');
@@ -5477,12 +4490,10 @@ export default function App() {
             block.setFieldValue(variable.getId(), 'VAR');
             block.getInput('VALUE').connection.connect(valueBlock.outputConnection);
           } else if (node.type === 'command') {
-            const definition = (controllerVersion === 'duet' ? DUET_COMMANDS : G1_COMMANDS)
-              .find((entry) => entry.method === node.method);
+            const definition = G1_COMMANDS.find((entry) => entry.method === node.method);
             definition?.args.forEach((argument, index) => {
-              const valueIndex = node.poseName && definition.poseInput ? index - 1 : index;
-              if (block.getField(argument.name) && node.values[valueIndex] !== undefined) {
-                block.setFieldValue(String(node.values[valueIndex]), argument.name);
+              if (block.getField(argument.name) && node.values[index] !== undefined) {
+                block.setFieldValue(String(node.values[index]), argument.name);
               }
             });
             if (node.method === 'pose') {
@@ -5500,23 +4511,12 @@ export default function App() {
           }
           block.initSvg();
           block.render();
-          if (node.type === 'command' && node.poseName) {
-            const poseBlock = workspace.newBlock(`duet_pose_target_${node.poseName}`);
-            poseBlock.initSvg();
-            poseBlock.render();
-            block.getInput('POSE').connection.connect(poseBlock.outputConnection);
-          }
           if (previousBlock) previousBlock.nextConnection.connect(block.previousConnection);
           else if (parentConnection) parentConnection.connect(block.previousConnection);
           if (node.type === 'repeat') createBlocks(node.body, block.getInput('DO').connection);
           if (node.type === 'concurrent') {
-            if (controllerVersion === 'duet') {
-              createBlocks([node.movement], block.getInput('LOCOMOTION').connection);
-              createBlocks([node.gesture], block.getInput('GESTURE').connection);
-            } else {
-              createBlocks([node.actions[0]], block.getInput('DO').connection);
-              createBlocks([node.actions[1]], block.getInput('WHILE').connection);
-            }
+            createBlocks([node.actions[0]], block.getInput('DO').connection);
+            createBlocks([node.actions[1]], block.getInput('WHILE').connection);
           }
           if (node.type === 'condition') {
             createBlocks(node.then, block.getInput('DO0').connection);
@@ -5540,7 +4540,7 @@ export default function App() {
     } finally {
       Blockly.Events.enable();
     }
-  }, [controllerVersion, legacySharedMotionBlocks]);
+  }, [legacySharedMotionBlocks]);
   syncBlocksFromGeneratedCodeRef.current = syncBlocksFromGeneratedCode;
 
   useEffect(() => {
@@ -5635,26 +4635,21 @@ export default function App() {
     let boundsChanged = false;
     if (!preserveFormatting && cleanedCode.trim()) {
       try {
-        boundedCode = controllerVersion === 'duet'
-          ? formatDuetProgram(parseDuetProgram(cleanedCode))
-          : formatG1Program(parseG1Program(cleanedCode));
+        boundedCode = formatG1Program(parseG1Program(cleanedCode));
         boundsChanged = boundedCode.trim() !== cleanedCode.trim();
       } catch {
         // Keep in-progress IDE edits intact; execution validates the complete program.
       }
     }
-    const result = controllerVersion === 'duet'
-      ? { code: boundedCode, changed: false }
-      : sanitizeRobotCode(boundedCode);
+    const result = sanitizeRobotCode(boundedCode);
     const safeCode = result.code || boundedCode;
     generatedCodeRef.current = safeCode;
-    codeByVersionRef.current[controllerVersion] = safeCode;
     setGeneratedCode(safeCode);
     setSafetyNotice(result.changed || boundsChanged ? 'Commands were normalized to the shared syntax and safe ranges.' : '');
     if (syncBlocks && workspaceRef.current && window.Blockly) {
       syncBlocksFromGeneratedCode(safeCode);
     }
-  }, [controllerVersion, syncBlocksFromGeneratedCode]);
+  }, [syncBlocksFromGeneratedCode]);
   applyGeneratedCodeRef.current = applyGeneratedCode;
 
   const updateGeneratedCode = useCallback((nextCode) => {
@@ -5662,57 +4657,25 @@ export default function App() {
   }, [applyGeneratedCode]);
 
   const applyMotionPromptResult = (promptText, source) => {
-    let result = controllerVersion === 'duet'
-      ? compileDuetMotionPrompt(promptText)
-      : compileLegacyApprovedMotionPrompt(promptText, sharedMotions)
-        || compileMotionPrompt(promptText);
-    if (
-      controllerVersion === 'duet'
-      && duetMotionMode === 'follow'
-      && result.code
-      && /duet\.(?:arm_|wave_|raise_|gesture_|hold_pose)/.test(result.code)
-      && !/(?:duet\.(?:reset_arms|stop)\(\))\s*$/.test(result.code)
-    ) {
-      const code = `${result.code}\nduet.reset_arms()`;
-      parseDuetProgram(code);
-      result = {
-        ...result,
-        code,
-        steps: [...result.steps, {
-          label: 'Return arms to carry',
-          code: 'duet.reset_arms()',
-          detail: 'End the reusable sequence in the approved carry pose.',
-        }],
-      };
-    }
-    const adjustedResult = controllerVersion === 'duet' && duetMotionMode === 'follow'
-      ? {
-        ...result,
-        summary: result.code
-          ? `${result.summary} Review and run this series, then save it as one named DUET command.`
-          : result.summary,
-      }
-      : result;
-    setMotionPromptResult({ ...adjustedResult, source });
-    if (adjustedResult.code) updateGeneratedCode(adjustedResult.code);
+    const result = compileLegacyApprovedMotionPrompt(promptText, sharedMotions)
+      || compileMotionPrompt(promptText);
+    setMotionPromptResult({ ...result, source });
+    if (result.code) updateGeneratedCode(result.code);
   };
 
   const generateMotionFromPrompt = async (useHuggingFace = false) => {
     if (generatedCode.trim() && !window.confirm('Generating this motion will replace the current Blocks and IDE code. Continue?')) return;
-    if (
-      controllerVersion !== 'duet'
-      && compileLegacyApprovedMotionPrompt(motionPrompt, sharedMotions)
-    ) {
+    if (compileLegacyApprovedMotionPrompt(motionPrompt, sharedMotions)) {
       setMotionPromptStatus('local');
       applyMotionPromptResult(motionPrompt, 'Published teacher-approved Legacy arm library');
       return;
     }
-    const useRemoteGenerator = useHuggingFace && controllerVersion !== 'duet';
+    const useRemoteGenerator = useHuggingFace;
     setMotionPromptStatus(useRemoteGenerator ? 'loading' : 'local');
     if (!useRemoteGenerator) {
       applyMotionPromptResult(
         motionPrompt,
-        controllerVersion === 'duet' ? 'Local DUET command compiler' : 'Local safe compiler',
+        'Local safe compiler',
       );
       return;
     }
@@ -5728,340 +4691,29 @@ export default function App() {
     } catch (error) {
       applyMotionPromptResult(motionPrompt, 'Local fallback');
       setMotionPromptStatus('fallback');
-      setVisionMotionStatus(`Remote prompt generation failed; the local safe compiler was used. ${error.message}`);
+      setMotionPromptResult((result) => result
+        ? { ...result, summary: `${result.summary} Remote prompt generation failed: ${error.message}` }
+        : result);
     }
-  };
-
-  const installVisionMotionDraft = (result, source) => {
-    const parsed = parseDuetProgram(result.code);
-    updateGeneratedCode(formatDuetProgram(parsed));
-    setMotionPromptResult({
-      code: result.code,
-      steps: result.code.split('\n').map((code, index) => ({
-        code,
-        label: `Observed DUET action ${index + 1}`,
-      })),
-      unknown: [],
-      source,
-      summary: `${result.summary} ${duetMotionMode === 'follow'
-        ? 'Review and run this series, then save it as one named DUET command.'
-        : 'Edit or run the approved catalog commands as needed.'}`,
-    });
-    setVisionMotionStatus(result.summary);
-    setLastSuccessfulDuetCode('');
-    setDuetMotionReviewConfirmed(false);
-  };
-
-  const analyzeVisionMotion = async (useUploadedVideo) => {
-    if (session?.user?.role !== 'teacher') {
-      setVisionMotionStatus('A teacher must launch vision motion analysis.');
-      return;
-    }
-    if (generatedCode.trim() && !window.confirm('Vision motion generation will replace the current Blocks and IDE code. Continue?')) {
-      return;
-    }
-    setIsVisionMotionAnalyzing(true);
-    setVisionMotionProgress(0);
-    setVisionMotionStatus('Loading local pose estimation and analyzing arm movement…');
-    try {
-      const progress = (value) => setVisionMotionProgress(value);
-      const result = useUploadedVideo
-        ? await analyzeDuetVideo(motionVideoRef.current, progress)
-        : await captureDuetLiveMotion(
-          cameraInputSource === 'device'
-            ? deviceCameraVideoRef.current
-            : robotCameraCanvasRef.current,
-          5,
-          progress,
-        );
-      if (controllerVersion !== 'duet') {
-          const approvedResult = compileLegacyVisionMotion(
-            result.code,
-            sharedMotions,
-            visionMotionPrompt,
-          );
-        if (!approvedResult?.code) {
-          throw new Error(
-            approvedResult?.unknown?.join(' ')
-              || 'No published teacher-approved Legacy arm motion matches the observed actions.',
-          );
-        }
-        updateGeneratedCode(approvedResult.code);
-        setMotionPromptResult({
-          ...approvedResult,
-          source: 'Local browser pose estimation',
-          summary: `Mapped ${approvedResult.observed_action_count} observed arm action${approvedResult.observed_action_count === 1 ? '' : 's'} to the approved Legacy motion "${approvedResult.steps[0].label}". This selects an approved routine; it does not retarget raw video into motor commands.`,
-        });
-        setVisionMotionStatus(`Selected approved Legacy motion "${approvedResult.steps[0].label}".`);
-        return;
-      }
-      const instruction = visionMotionPrompt.trim()
-        ? compileDuetMotionPrompt(visionMotionPrompt)
-        : null;
-      if (instruction?.unknown.length) {
-        throw new Error(instruction.unknown.join(' '));
-      }
-      const poseCode = duetMotionMode === 'follow'
-        ? `${result.code}\nduet.reset_arms()`
-        : result.code;
-      const code = [instruction?.code, poseCode].filter(Boolean).join('\n');
-      parseDuetProgram(code);
-      installVisionMotionDraft({
-        ...result,
-        code,
-        summary: `${result.summary}${instruction?.code ? ' Added the approved prompt instruction.' : ''}`,
-      }, 'Local browser pose estimation');
-    } catch (error) {
-      setVisionMotionStatus(`Vision motion analysis failed: ${error.message}`);
-    } finally {
-      setIsVisionMotionAnalyzing(false);
-      setVisionMotionProgress(0);
-    }
-  };
-
-  const insertRobotCommand = (snippet) => {
-    const nextCode = generatedCode ? `${generatedCode.trimEnd()}\n${snippet}\n` : `${snippet}\n`;
-    updateGeneratedCode(nextCode);
-  };
-
-  const canSaveSuccessfulDuetMotion = () => (
-    currentUser.role === 'teacher'
-    && Boolean(lastSuccessfulDuetCode)
-    && (
-      lastSuccessfulDuetCode === generatedCode
-      || (
-        queueReviewItem?.controller_version === 'duet'
-        && queueReviewItem.code === lastSuccessfulDuetCode
-      )
-    )
-  );
-
-  const saveSuccessfulDuetMotion = async () => {
-    if (
-      !canSaveSuccessfulDuetMotion()
-      || !duetMotionReviewConfirmed
-    ) {
-      setDuetMotionSaveError('Review a successfully completed DUET run before saving it.');
-      return;
-    }
-    setDuetMotionSaveBusy(true);
-    setDuetMotionSaveError('');
-    try {
-      const response = await apiFetch('/api/duet/motions', {
-        method: 'POST',
-        body: JSON.stringify({ name: duetMotionSaveName, code: lastSuccessfulDuetCode }),
-      });
-      setSavedDuetMotions((motions) => [...motions, response.motion]);
-      setDuetMotionSaveName('');
-      setDuetMotionReviewConfirmed(false);
-      setLastSuccessfulDuetCode('');
-      if (controllerVersion === 'duet') {
-        updateGeneratedCode(`duet.saved_motion(${JSON.stringify(response.motion.id)})`);
-      }
-      setVisionMotionStatus(controllerVersion === 'duet'
-        ? `Saved "${response.motion.name}" as a reusable DUET command.`
-        : `Saved "${response.motion.name}" to the DUET library. The legacy SDK workspace was left unchanged.`);
-    } catch (error) {
-      setDuetMotionSaveError(error.message);
-    } finally {
-      setDuetMotionSaveBusy(false);
-    }
-  };
-
-  const renderDuetMotionSaveForm = () => {
-    if (!canSaveSuccessfulDuetMotion()) return null;
-    return (
-      <div className="space-y-2 border-t border-slate-700 pt-2">
-        <label className="flex items-start gap-2 text-[10px] leading-4 text-slate-300">
-          <input
-            type="checkbox"
-            checked={duetMotionReviewConfirmed}
-            onChange={(event) => setDuetMotionReviewConfirmed(event.target.checked)}
-            className="mt-0.5"
-          />
-          I reviewed the completed motion and it matched the intended result.
-        </label>
-        <div className="flex gap-2">
-          <input
-            aria-label="Name the successful DUET motion"
-            value={duetMotionSaveName}
-            onChange={(event) => setDuetMotionSaveName(event.target.value)}
-            maxLength={40}
-            placeholder="Name this command"
-            className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
-          />
-          <button
-            type="button"
-            onClick={saveSuccessfulDuetMotion}
-            disabled={!duetMotionReviewConfirmed || !duetMotionSaveName.trim() || duetMotionSaveBusy}
-            className="rounded-md bg-cyan-600 px-2.5 py-1.5 text-[10px] font-semibold text-white disabled:opacity-50"
-          >
-            {duetMotionSaveBusy ? 'Saving…' : 'Save command'}
-          </button>
-        </div>
-        {duetMotionSaveError && <p role="alert" className="text-[10px] text-amber-300">{duetMotionSaveError}</p>}
-      </div>
-    );
-  };
-
-  const insertSavedDuetMotion = (motion) => {
-    insertRobotCommand(`duet.saved_motion(${JSON.stringify(motion.id)})`);
-  };
-
-  const renderDuetMotionLibrary = () => (
-    <section className="space-y-2 rounded-xl border border-cyan-400/20 bg-slate-900 p-3">
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-cyan-200">Saved DUET commands</p>
-        <span className="text-[10px] text-slate-500">{savedDuetMotions.length}/50</span>
-      </div>
-      {savedDuetMotions.length ? (
-        <ul className="space-y-1.5">
-          {savedDuetMotions.map((motion) => (
-            <li key={motion.id} className="flex items-center justify-between gap-2 rounded-md bg-slate-800 px-2 py-1.5">
-              <span className="min-w-0 truncate text-xs text-slate-200">{motion.name}</span>
-              <button
-                type="button"
-                onClick={() => insertSavedDuetMotion(motion)}
-                className="shrink-0 text-[10px] font-semibold text-cyan-300 hover:text-cyan-200"
-              >
-                Insert command
-              </button>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="text-[10px] text-slate-400">Run and review a supported motion to save a reusable command.</p>
-      )}
-      {renderDuetMotionSaveForm()}
-    </section>
-  );
-
-  const renderDuetMotionModeSelector = () => (
-    <div className="space-y-2 rounded-xl border border-cyan-400/20 bg-cyan-950/20 p-3">
-      <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-cyan-200">DUET motion mode</p>
-      <div className="grid grid-cols-2 gap-2">
-        <button
-          type="button"
-          aria-pressed={duetMotionMode === 'library'}
-          onClick={() => setDuetMotionMode('library')}
-          className={`rounded-md px-2 py-2 text-[10px] font-semibold ${duetMotionMode === 'library' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-200'}`}
-        >
-          DUET library
-        </button>
-        <button
-          type="button"
-          aria-pressed={duetMotionMode === 'follow'}
-          onClick={() => setDuetMotionMode('follow')}
-          className={`rounded-md px-2 py-2 text-[10px] font-semibold ${duetMotionMode === 'follow' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-200'}`}
-        >
-          Follow and save
-        </button>
-      </div>
-      <p className="text-[10px] leading-4 text-slate-300">
-        {duetMotionMode === 'library'
-          ? 'Generate only approved DUET commands. Review the preview before the normal teacher run.'
-          : 'Create a bounded motion series, review and run it, then save it as one named DUET command.'}
-      </p>
-    </div>
-  );
-
-  const saveDuetArmMotion = () => {
-    try {
-      const motion = validateDuetArmMotion(duetArmMotionName, generatedCode);
-      if (savedDuetArmMotions.some(({ name }) => name.toLocaleLowerCase() === motion.name.toLocaleLowerCase())) {
-        throw new Error(`A saved sequence named "${motion.name}" already exists.`);
-      }
-      if (savedDuetArmMotions.length >= MAX_SAVED_DUET_ARM_MOTIONS) {
-        throw new Error(`The saved arm sequence library is limited to ${MAX_SAVED_DUET_ARM_MOTIONS} items.`);
-      }
-      const nextMotions = [...savedDuetArmMotions, motion];
-      localStorage.setItem(duetArmMotionsKey, JSON.stringify(nextMotions));
-      setSavedDuetArmMotions(nextMotions);
-      setDuetArmMotionName('');
-      setDuetArmMotionError('');
-    } catch (error) {
-      setDuetArmMotionError(error.message);
-    }
-  };
-
-  const insertSavedDuetArmMotion = (motion) => {
-    try {
-      const currentProgram = generatedCode.trim()
-        ? formatDuetProgram(parseDuetProgram(generatedCode))
-        : '';
-      const combinedCode = [currentProgram, motion.code].filter(Boolean).join('\n');
-      const normalizedCode = formatDuetProgram(parseDuetProgram(combinedCode));
-      applyGeneratedCode(normalizedCode);
-      setDuetArmMotionError('');
-    } catch (error) {
-      setDuetArmMotionError(`Could not insert "${motion.name}": ${error.message}`);
-    }
-  };
-
-  const deleteSavedDuetArmMotion = (motionName) => {
-    try {
-      const nextMotions = savedDuetArmMotions.filter(({ name }) => name !== motionName);
-      localStorage.setItem(duetArmMotionsKey, JSON.stringify(nextMotions));
-      setSavedDuetArmMotions(nextMotions);
-      setDuetArmMotionError('');
-    } catch (error) {
-      setDuetArmMotionError(`Could not delete "${motionName}": ${error.message}`);
-    }
-  };
-
-  const clearSavedDuetArmMotions = () => {
-    if (!window.confirm('Clear all saved DUET arm sequences for this user in this browser?')) return;
-    try {
-      localStorage.removeItem(duetArmMotionsKey);
-      setSavedDuetArmMotions([]);
-      setDuetArmMotionError('');
-    } catch (error) {
-      setDuetArmMotionError(`Could not clear saved DUET arm sequences: ${error.message}`);
-    }
-  };
-
-  const handleRecordMotionCapture = () => {
-    const sampleScript = controllerVersion === 'duet'
-      ? [
-        'duet.move(0.15, 0, 0, 1)',
-        'duet.move(0, 0, 0.25, 1)',
-      ].join('\n')
-      : [
-        'robot.stand()',
-        'robot.walk(3)',
-        'robot.turn("left", 90)',
-        'robot.walk(2)',
-        'robot.stand()',
-      ].join('\n');
-
-    if (generatedCode && generatedCode.trim()) {
-      const confirmed = window.confirm('Inserting the example program will overwrite the current blocks and IDE code. Continue?');
-      if (!confirmed) return;
-    }
-
-    updateGeneratedCode(sampleScript);
-    setMainTab('blocks');
   };
 
   useEffect(() => {
     try {
-      const state = controllerVersion === 'duet'
-        ? simulateDuetG1Edu23Program(generatedCode, { obstacles: activeObstacles }).at(-1)
-        : simulateG1Edu23Program(generatedCode, {
-          mode: simulatorMode,
-          obstacles: activeObstacles,
-          sharedMotions,
-        });
+      const state = simulateG1Edu23Program(generatedCode, {
+        mode: simulatorMode,
+        obstacles: activeObstacles,
+        sharedMotions,
+      });
       setSimulatorState(state);
     } catch (error) {
       setSimulatorState({
         ...createEmptyG1Edu23State(),
-        status: `Invalid ${controllerVersion === 'duet' ? 'DUET' : 'G1'} program`,
+        status: 'Invalid G1 program',
         actions: [{ label: 'Preview rejected', summary: error.message }],
-        mode: controllerVersion === 'duet' ? 'duet-preview' : simulatorMode,
+        mode: simulatorMode,
       });
     }
-  }, [controllerVersion, generatedCode, simulatorMode, activeObstacles, sharedMotions]);
+  }, [generatedCode, simulatorMode, activeObstacles, sharedMotions]);
 
   const addStudentObstacle = (type = 'box') => {
     const preset = OBJECT_LIBRARY.find((item) => item.id === type) || OBJECT_LIBRARY[0];
@@ -6472,7 +5124,7 @@ export default function App() {
           <span className="text-[10px] uppercase bg-slate-100 text-slate-600 rounded-full px-2 py-1">{item.status}</span>
         </div>
         <p className="text-xs text-slate-500 mt-1">
-          by {item.student} • {item.controller_version === 'duet' ? 'DUET v2' : 'legacy SDK'}
+          by {item.student} • Legacy SDK
         </p>
         <p className="mt-1 text-[10px] text-slate-500">
           Submitted <time dateTime={item.created_at || undefined}>{submittedAtLabel}</time>
@@ -6490,7 +5142,7 @@ export default function App() {
             Review exact command preview
           </summary>
           <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-900 p-2 text-[10px] text-slate-100">
-            {item.code || '(No SDK/DUET commands yet; review the requested planner goals below.)'}
+            {item.code || '(No SDK commands yet; review the requested planner goals below.)'}
           </pre>
           {item.planner_request && (
             <pre className="mt-2 max-h-28 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-100 p-2 text-[10px] text-slate-700">
@@ -6698,22 +5350,18 @@ export default function App() {
               </fieldset>
               {currentUser.role === 'teacher' && (
                 <>
-              {controllerVersion === 'legacy' && (
                 <TeacherCalibrationLoadTest
                   apiFetch={apiFetch}
                   onBusyChange={setIsCalibrationLoadTestRunning}
                   blocked={isPositionCaptureRecording || isOtherRobotOperationActive}
                 />
-              )}
               <TeacherPositionRecorder
-                connection={activeRobotConnection}
-                controllerVersion={controllerVersion}
+                connection={robotConnection}
                 onBusyChange={setIsPositionCaptureRecording}
                 onPreview={previewRecordedArmMotion}
                 selectedRecordingId={recordedMotionPreview?.id}
                 blockedByOtherMotion={isOtherRobotOperationActive}
               />
-              {controllerVersion === 'legacy' && (
                 <LegacyArmTargetTester
                   apiFetch={apiFetch}
                   connected={isRobotConnected}
@@ -6721,7 +5369,6 @@ export default function App() {
                   onOpenPlanner={openArmMotionPlanner}
                   onMotionPublished={handleMotionPublished}
                 />
-              )}
               {recordedMotionPreview && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-200 bg-white px-3 py-2">
                   <p className="text-xs text-violet-900">
@@ -7006,7 +5653,7 @@ export default function App() {
                       max="100"
                       step="1"
                       value={speakerVolume}
-                      disabled={!isRobotConnected || controllerVersion !== 'legacy' || isRunning || isSpeakerVolumeBusy}
+                      disabled={!isRobotConnected || isRunning || isSpeakerVolumeBusy}
                       onChange={(event) => setSpeakerVolume(Number(event.target.value))}
                       className="w-40 accent-violet-700 disabled:opacity-50"
                     />
@@ -7015,7 +5662,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => handleSpeakerVolume('read')}
-                    disabled={!isRobotConnected || controllerVersion !== 'legacy' || isRunning || isSpeakerVolumeBusy}
+                    disabled={!isRobotConnected || isRunning || isSpeakerVolumeBusy}
                     className="rounded border border-violet-300 bg-white px-3 py-1.5 text-xs font-semibold text-violet-900 disabled:opacity-50"
                   >
                     Read current
@@ -7023,18 +5670,16 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => handleSpeakerVolume('set')}
-                    disabled={!isRobotConnected || controllerVersion !== 'legacy' || isRunning || isSpeakerVolumeBusy}
+                    disabled={!isRobotConnected || isRunning || isSpeakerVolumeBusy}
                     className="rounded bg-violet-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
                   >
                     {isSpeakerVolumeBusy ? 'Working…' : 'Apply volume'}
                   </button>
                 </div>
                 <p role="status" aria-live="polite" className="mt-2 text-xs text-slate-700">
-                  {controllerVersion !== 'legacy'
-                    ? 'Switch to legacy G1 SDK mode to adjust speaker volume.'
-                    : !isRobotConnected
-                      ? 'Connect the legacy G1 SDK before reading or changing speaker volume.'
-                      : speakerVolumeStatus}
+                  {!isRobotConnected
+                    ? 'Connect the G1 SDK before reading or changing speaker volume.'
+                    : speakerVolumeStatus}
                 </p>
               </fieldset>
               <div className="flex items-center justify-between gap-3 rounded-xl border border-cyan-200 bg-cyan-50 px-5 py-4">
@@ -7048,22 +5693,6 @@ export default function App() {
                   checked={sharedLidarOverlayEnabled}
                   onChange={(event) => handleSharedLidarOverlayToggle(event.target.checked)}
                   className="h-5 w-5 accent-cyan-700"
-                />
-              </div>
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50 px-5 py-4">
-                <div>
-                  <p className="text-sm font-semibold text-gray-800">Controller application</p>
-                  <p className="text-xs text-gray-600">
-                    Switches Blocks, IDE, simulation, and connection between DUET v2 and the legacy SDK. Legacy programs stay unchanged. Switching from DUET requires onsite confirmation that the stable robot is in Passive; the app then stops its managed DUET service and verifies backend ownership release. Software cannot verify physical stability or Passive. DUET physical runs still require teacher-only commissioning.
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  aria-label="Enable DUET version two"
-                  checked={controllerVersion === 'duet'}
-                  disabled={isRunning || isRobotConnecting || isDuetCommissioningBusy || isDuetCommissioningAborting || isPositionCaptureRecording}
-                  onChange={(event) => handleControllerVersionChange(event.target.checked)}
-                  className="h-5 w-5 shrink-0 accent-blue-700"
                 />
               </div>
               <fieldset className="rounded-xl border border-amber-300 bg-amber-50 px-5 py-4">
@@ -7090,8 +5719,8 @@ export default function App() {
                   />
                 </div>
                 <p className="mt-2 text-xs text-slate-700">
-                  DUET can stop its active arm/base lease when a relevant obstacle is detected. Legacy arm actions are checked before dispatch,
-                  because mid-action cancellation is unverified. Stale observations only affect an action when their mapped location intersects its swept area.
+                  Legacy arm actions are checked before dispatch, because mid-action cancellation is unverified.
+                  Stale observations only affect an action when their mapped location intersects its swept area.
                   Autonomous mode 3 and Return to Origin keep Nav2 as the fallback when the optional registered layer is unavailable.
                 </p>
                 {safeModeSettingsError && <p role="alert" className="mt-2 text-xs text-red-700">{safeModeSettingsError}</p>}
@@ -7355,16 +5984,12 @@ export default function App() {
                   <div className="mt-2 flex gap-2">
                     <button
                       onClick={handleConnectRobot}
-                      disabled={isRobotConnecting || isRunning || isDuetCommissioningBusy || isPositionCaptureRecording}
+                      disabled={isRobotConnecting || isRunning || isPositionCaptureRecording}
                       className="flex-1 rounded-lg bg-blue-600 text-white px-2.5 py-1.5 text-xs font-medium disabled:cursor-wait disabled:opacity-60"
                     >
-                      {isRobotConnecting
-                        ? 'Connecting…'
-                        : controllerVersion === 'duet' && isRobotConnected
-                          ? 'Disconnect DUET'
-                          : isRobotConnected ? 'Reconnect' : 'Connect'}
+                      {isRobotConnecting ? 'Connecting…' : isRobotConnected ? 'Reconnect' : 'Connect'}
                     </button>
-                    {isRobotConnected && controllerVersion !== 'duet' && (
+                    {isRobotConnected && (
                       <button
                         type="button"
                         onClick={handleTestRobotMotion}
@@ -7389,9 +6014,7 @@ export default function App() {
                     </span>
                   </div>
                   <p className="mt-2 text-[10px] text-slate-600">
-                    {controllerVersion === 'duet'
-                      ? 'Connect acquires the DUET command lease without starting movement. Disconnect releases only that lease; to switch to legacy, use the Controller application setting and complete the onsite Passive confirmation. Teacher-only commissioning is required before normal DUET physical runs.'
-                      : 'Connect uses the G1 host&apos;s configured Ethernet interface. Test LiDAR reads backend sensor status without robot motion; simulation works while disconnected.'}
+                    Connect uses the G1 host&apos;s configured Ethernet interface. Test LiDAR reads backend sensor status without robot motion; simulation works while disconnected.
                   </p>
                   <p className={`mt-2 text-xs ${isRobotConnected ? 'text-green-700' : 'text-slate-600'}`}>{robotConnectionStatus}</p>
                   <div className="mt-3 space-y-2 rounded-lg border border-blue-100 bg-white p-2">
@@ -7421,214 +6044,6 @@ export default function App() {
                     <p className="text-[10px] text-slate-500" role="status" aria-live="polite">{navigationHomeStatus}</p>
                   </div>
                 </div>
-
-                {controllerVersion === 'duet' && currentUser.role === 'teacher' && (
-                  <div className="rounded-xl border border-amber-300 bg-amber-50 p-3">
-                    <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <p className="text-[10px] uppercase tracking-wide text-amber-900 font-semibold">Teacher-only DUET commissioning</p>
-                        <p className="mt-1 text-[10px] text-slate-700">
-                          Runs one bounded test at a time and pauses for your physical pass/fail review. It tests every catalog pose, authored arm command, legacy gesture and mirror, base direction, concurrent control, lease expiry, and STOP/reset.
-                        </p>
-                      </div>
-                      <span className="shrink-0 rounded-full bg-white px-2 py-1 text-[10px] font-semibold text-slate-700">
-                        {duetCommissioning?.status || 'loading'}
-                      </span>
-                    </div>
-                    {duetCommissioning?.commissioning_enabled !== true && (
-                      <p className="mt-2 rounded-lg border border-amber-300 bg-white p-2 text-[10px] text-amber-950">
-                        Guided commissioning is disabled. Enable both DUET_PHYSICAL_ENABLED and DUET_COMMISSIONING_ENABLED on the backend to expose the teacher test controls.
-                      </p>
-                    )}
-                    {duetCommissioning?.status === 'not_started' && (
-                      <p className="mt-2 text-[10px] text-slate-700">No commissioning report exists. Physical DUET program execution remains locked until the sequence is completed and teacher-reviewed.</p>
-                    )}
-                    {duetCommissioning?.status === 'passed' && (
-                      <p className="mt-2 rounded-lg border border-green-200 bg-green-50 p-2 text-[10px] text-green-900">
-                        Teacher-reviewed commissioning report: {duetCommissioning.acceptance_id}. This report does not certify supervised hardware acceptance or unlock normal runs. A qualified operator must separately document acceptance on the exact G1 and deployed policy and configure the matching DUET_HARDWARE_ACCEPTANCE_ID.
-                      </p>
-                    )}
-                    {duetCommissioning?.steps?.length > 0 && (
-                      <div className="mt-2">
-                        <div className="flex justify-between text-[10px] text-slate-600">
-                          <span>{duetCommissioning.steps.filter((step) => step.status === 'passed').length} / {duetCommissioning.steps.length} steps passed</span>
-                          <span>Policy {duetCommissioning.policy_id}</span>
-                        </div>
-                        <div className="mt-1 h-1.5 overflow-hidden rounded bg-white">
-                          <div
-                            className="h-full bg-green-600 transition-all"
-                            style={{ width: `${(duetCommissioning.steps.filter((step) => step.status === 'passed').length / duetCommissioning.steps.length) * 100}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
-                    {duetCommissioning?.status === 'in_progress' && (() => {
-                      const stepIndex = duetCommissioning.current_step;
-                      const step = duetCommissioning.steps?.[stepIndex];
-                      if (!step) return null;
-                      return (
-                        <div className="mt-3 rounded-lg border border-amber-200 bg-white p-2">
-                          <p className="text-xs font-semibold text-slate-900">Step {stepIndex + 1} of {duetCommissioning.steps.length}: {step.title}</p>
-                          <p className="mt-1 text-[10px] text-slate-700">{step.expected}</p>
-                          {['pending', 'awaiting_review'].includes(step.status) && (
-                            <button
-                              type="button"
-                              onClick={() => handleRunDuetCommissioningStep(step.status === 'awaiting_review')}
-                              disabled={!isRobotConnected || isDuetCommissioningBusy || isRobotConnecting || isPositionCaptureRecording || duetCommissioning?.commissioning_enabled !== true}
-                              className="mt-2 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
-                            >
-                              {isDuetCommissioningBusy
-                                ? 'Running…'
-                                : step.status === 'awaiting_review'
-                                  ? 'Run again'
-                                  : `Run test ${stepIndex + 1}`}
-                            </button>
-                          )}
-                          {step.status === 'running' && (
-                            <p role="status" className="mt-2 text-xs font-semibold text-amber-800">Test is running. Stop remains available.</p>
-                          )}
-                          {step.status === 'awaiting_review' && (
-                            <div className="mt-2 space-y-2">
-                              <pre className="max-h-40 overflow-auto rounded bg-slate-950 p-2 text-[9px] text-green-200">
-                                {JSON.stringify(step.result, null, 2)}
-                              </pre>
-                              {step.result?.armTelemetry?.map((measurement, measurementIndex) => (
-                                <div
-                                  key={`${measurement.pose || 'arm'}-${measurementIndex}`}
-                                  className="rounded border border-slate-200 bg-slate-50 p-2 text-[9px] text-slate-700"
-                                >
-                                  <p className="font-semibold">
-                                    {measurement.pose || 'Arm target'} · left max error {Number(measurement.leftMaximumErrorRad).toFixed(3)} rad · right max error {Number(measurement.rightMaximumErrorRad).toFixed(3)} rad
-                                  </p>
-                                  <p className="mt-1 break-words">
-                                    Expected target [L/R, radians]: {JSON.stringify(measurement.target)}
-                                  </p>
-                                  <p className="break-words">
-                                    Measured joints [L/R, radians]: {JSON.stringify(measurement.measured)}
-                                  </p>
-                                </div>
-                              ))}
-                              {step.feedback_within_tolerance === false && (
-                                <p className="rounded bg-red-50 p-2 text-[10px] text-red-800">
-                                  Measured joints exceeded 0.25 rad error for at least one requested target. Passing is disabled; fail this step and inspect the terminal JSONL log.
-                                </p>
-                              )}
-                              <label className="flex items-start gap-2 text-[10px] text-slate-800">
-                                <input
-                                  type="checkbox"
-                                  checked={duetCommissioningObserved}
-                                  onChange={(event) => setDuetCommissioningObserved(event.target.checked)}
-                                  className="mt-0.5 accent-amber-700"
-                                />
-                                I physically observed the expected robot response for this test.
-                              </label>
-                              <textarea
-                                aria-label="DUET commissioning observed result"
-                                value={duetCommissioningObservedResult}
-                                onChange={(event) => setDuetCommissioningObservedResult(event.target.value)}
-                                maxLength={1000}
-                                required
-                                placeholder="Required: describe what you observed (for example, direction, arm response, stop result, or discrepancy)"
-                                className="w-full rounded border border-slate-300 px-2 py-1.5 text-[10px]"
-                                rows={2}
-                              />
-                              <textarea
-                                aria-label="DUET commissioning additional notes"
-                                value={duetCommissioningNotes}
-                                onChange={(event) => setDuetCommissioningNotes(event.target.value)}
-                                maxLength={1000}
-                                placeholder="Optional additional notes"
-                                className="w-full rounded border border-slate-300 px-2 py-1.5 text-[10px]"
-                                rows={2}
-                              />
-                              <div className="flex gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => handleReviewDuetCommissioningStep(true)}
-                                  disabled={!duetCommissioningObserved || !duetCommissioningObservedResult.trim() || step.feedback_within_tolerance === false || isDuetCommissioningBusy}
-                                  className="flex-1 rounded-lg bg-green-700 px-2 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
-                                >
-                                  Next
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleReviewDuetCommissioningStep(false)}
-                                  disabled={isDuetCommissioningAborting || !duetCommissioningObservedResult.trim() || isDuetCommissioningBusy}
-                                  className="flex-1 rounded-lg bg-red-700 px-2 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
-                                >
-                                  Fail and stop sequence
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })()}
-                    <div className="mt-2 flex gap-2">
-                      {['not_started', 'failed', 'aborted', 'passed'].includes(duetCommissioning?.status) && (
-                        <button
-                          type="button"
-                          onClick={handleStartDuetCommissioning}
-                          disabled={!isRobotConnected || isDuetCommissioningBusy || isRunning || isRobotConnecting || isPositionCaptureRecording || duetCommissioning?.commissioning_enabled !== true}
-                          className="rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
-                        >
-                          {duetCommissioning?.status === 'not_started' ? 'Start full test sequence' : 'Start a new full test'}
-                        </button>
-                      )}
-                      {duetCommissioning?.status === 'in_progress' && (
-                        <button
-                          type="button"
-                          onClick={handleAbortDuetCommissioning}
-                          disabled={isDuetCommissioningBusy}
-                          className="rounded-lg border border-red-400 bg-white px-3 py-1.5 text-xs font-semibold text-red-800 disabled:opacity-50"
-                        >
-                          Abort and request STOP
-                        </button>
-                      )}
-                    </div>
-                    <details className="mt-2">
-                      <summary className="cursor-pointer text-[10px] font-medium text-slate-700">Report identity and reviewed test history</summary>
-                      <pre className="mt-1 max-h-40 overflow-auto rounded bg-white p-2 text-[9px] text-slate-700">
-                        {JSON.stringify(duetCommissioning, null, 2)}
-                      </pre>
-                    </details>
-                    {['passed', 'failed', 'aborted'].includes(duetCommissioning?.status) && (
-                      <div className="mt-2 rounded-lg border border-slate-200 bg-white p-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <p className="text-[10px] font-semibold text-slate-800">Full report and append-only event log</p>
-                          <button
-                            type="button"
-                            onClick={handleCopyDuetCommissioningEvidence}
-                            disabled={!duetCommissioningEvidence}
-                            className="rounded bg-slate-800 px-2 py-1 text-[10px] font-semibold text-white disabled:opacity-50"
-                          >
-                            Copy evidence
-                          </button>
-                        </div>
-                        <textarea
-                          ref={duetCommissioningEvidenceRef}
-                          aria-label="Selectable DUET commissioning report and event log"
-                          readOnly
-                          value={duetCommissioningEvidence
-                            ? JSON.stringify({
-                              report: duetCommissioningEvidence.report,
-                              event_log: duetCommissioningEvidence.event_log,
-                            }, null, 2)
-                            : 'Loading full commissioning evidence…'}
-                          onFocus={(event) => event.target.select()}
-                          className="mt-2 w-full rounded border border-slate-300 bg-slate-50 p-2 font-mono text-[9px] text-slate-700"
-                          rows={10}
-                        />
-                        <p role="status" aria-live="polite" className="mt-1 text-[9px] text-slate-600">
-                          {duetCommissioningCopyStatus}
-                        </p>
-                      </div>
-                    )}
-                    <p className="mt-2 text-[9px] text-slate-600">
-                      Logs are written to the backend terminal and {duetCommissioning?.log_path || 'the DUET control directory commissioning.jsonl'}. This sequence cannot certify balance, every environment, future motion, or emergency-stop hardware; acceptance applies only to the reviewed test run.
-                    </p>
-                  </div>
-                )}
 
                 <div className="rounded-xl border border-cyan-200 bg-cyan-50 p-3">
                   <div className="flex items-center justify-between gap-2">
@@ -7933,7 +6348,6 @@ export default function App() {
               <G1Simulation3D
                 code={generatedCode}
                 simulatorState={simulatorState}
-                controllerVersion={controllerVersion}
                 recordedMotionPreview={recordedMotionPreview}
                 sharedMotions={sharedMotions}
                 obstacles={activeObstacles}
@@ -8040,9 +6454,7 @@ export default function App() {
                     title={lidarScanJob?.status === 'scanning'
                       ? 'SDK motion is locked while the LiDAR room scan is capturing'
                       : isRunning
-                        ? controllerVersion === 'duet'
-                          ? 'Requests DUET zero velocity and arm-lease stop; physical immobility is not verified'
-                          : 'Requests locomotion stop and interrupts cooperative low-level arm sequences; accepted presets or FSM/mode transitions may continue'
+                        ? 'Requests locomotion stop and interrupts cooperative low-level arm sequences; accepted presets or mode transitions may continue'
                         : 'Run code on connected robot'}
                   >
                     {isRunning ? 'Stop robot' : 'Robot run'}
@@ -8250,25 +6662,19 @@ export default function App() {
 
                 {currentUser.role === 'teacher' && mainTab === 'robot-controls' && (
                   <TeacherRobotControls
-                    controllerVersion={controllerVersion}
                     connected={isRobotConnected}
                     busy={
                       isRunning
                       || isRobotConnecting
                       || isTeacherControlBusy
                       || isPositionCaptureRecording
-                      || isDuetCommissioningBusy
                       || lidarScanJob?.status === 'scanning'
                     }
                     stopBusy={isRobotConnecting || isTeacherStopBusy}
-                    currentFsmId={duetFsmStatus?.currentFsmId}
-                    currentFsmAgeMs={duetFsmStatus?.currentFsmAgeMs}
-                    fsmControlAvailable={duetFsmStatus?.fsmControlAvailable === true}
                     transitionStatus={teacherControlStatus}
                     onRun={handleTeacherControlRun}
                     onStop={handleTeacherControlStop}
                     onModeTransition={handleTeacherModeTransition}
-                    onTransition={handleTeacherFsmTransition}
                   />
                 )}
 
@@ -8936,57 +7342,39 @@ export default function App() {
                   >
                     <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
                   <div className="space-y-3 text-slate-200">
-                    {controllerVersion === 'duet' && renderDuetMotionModeSelector()}
                     <div className="rounded-xl border border-cyan-400/30 bg-cyan-500/10 p-3">
                       <p className="text-[10px] uppercase tracking-[0.18em] text-cyan-200">Text to motion</p>
                       <p className="mt-2 text-xs leading-5 text-slate-300">
-                        {controllerVersion === 'duet'
-                          ? 'Describe a bounded movement using the approved DUET locomotion, arm, gesture, and timing library. Unsupported requests stay visible instead of becoming SDK commands.'
-                          : 'Describe a short safe movement sequence. The generated commands sync to Blocks, IDE, and the live G1 simulation.'}
+                        Describe a short movement sequence. The generated commands sync to Blocks, IDE, and the live G1 simulation.
                       </p>
                     </div>
                     <textarea
                       value={motionPrompt}
                       onChange={(event) => setMotionPrompt(event.target.value)}
                       className="h-28 w-full resize-none rounded-xl border border-slate-700 bg-slate-900 p-3 text-sm leading-6 text-slate-100 outline-none focus:border-cyan-400"
-                      placeholder={controllerVersion === 'duet'
-                        ? 'Example: move forward for 1 second, then wave left for 1 second'
-                        : 'Example: walk forward 3 steps, turn left, wave'}
+                      placeholder="Example: walk forward 3 steps, turn left, wave"
                     />
                     <div className="flex flex-wrap gap-2">
-                      {(controllerVersion === 'duet'
-                        ? [
-                          'Move forward for 1 second, then turn left for 1 second',
-                          'Strafe left for 1 second, then wave left high for 1 second',
-                          'Raise both arms high for 2 seconds',
-                          'Hold both arms above head for 3 seconds',
-                        ]
-                        : [
-                          'Walk forward 3 steps, turn left 90 degrees, then wave',
-                          'Walk backward 2 steps and turn right 90 degrees',
-                          'Repeat a square path 2 times',
-                        ]).map((example) => (
+                      {[
+                        'Walk forward 3 steps, turn left 90 degrees, then wave',
+                        'Walk backward 2 steps and turn right 90 degrees',
+                        'Repeat a square path 2 times',
+                      ].map((example) => (
                         <button key={example} type="button" onClick={() => setMotionPrompt(example)} className="rounded-md bg-slate-800 px-2 py-1.5 text-left text-[10px] text-slate-300 hover:bg-slate-700">
                           {example}
                         </button>
                       ))}
                     </div>
-                    <div className={`grid ${controllerVersion === 'duet' ? 'grid-cols-1' : 'grid-cols-2'} gap-2`}>
+                    <div className="grid grid-cols-2 gap-2">
                       <button type="button" onClick={() => generateMotionFromPrompt(false)} className="rounded-md bg-slate-700 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-600">
-                        {controllerVersion === 'duet' && duetMotionMode === 'follow'
-                          ? 'Create DUET follow series'
-                          : controllerVersion === 'duet' ? 'Generate DUET commands' : 'Local generate'}
+                        Local generate
                       </button>
-                      {controllerVersion !== 'duet' && (
-                        <button type="button" onClick={() => generateMotionFromPrompt(true)} disabled={motionPromptStatus === 'loading'} className="rounded-md bg-cyan-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-60">
-                          {motionPromptStatus === 'loading' ? 'Generating...' : 'Generate with HF'}
-                        </button>
-                      )}
+                      <button type="button" onClick={() => generateMotionFromPrompt(true)} disabled={motionPromptStatus === 'loading'} className="rounded-md bg-cyan-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-60">
+                        {motionPromptStatus === 'loading' ? 'Generating...' : 'Generate with HF'}
+                      </button>
                     </div>
                     <p className="text-[10px] text-slate-400">
-                      {controllerVersion === 'duet'
-                        ? 'DUET prompts are compiled locally and validated; video or prompt content is not sent to a text-generation service.'
-                        : motionPromptStatus === 'hf' ? motionPromptResult?.source : motionPromptStatus === 'fallback' ? 'HF unavailable; local compiler used.' : 'Both paths sync to Blocks, IDE, and 3D.'}
+                      {motionPromptStatus === 'hf' ? motionPromptResult?.source : motionPromptStatus === 'fallback' ? 'HF unavailable; local compiler used.' : 'Both paths sync to Blocks, IDE, and 3D.'}
                     </p>
                     {motionPromptResult && (
                       <div className="space-y-2 rounded-xl border border-slate-700 bg-slate-900 p-3">
@@ -9000,229 +7388,6 @@ export default function App() {
                         {motionPromptResult.unknown.map((message) => <p key={message} className="text-xs text-amber-300">{message}</p>)}
                       </div>
                     )}
-                    {controllerVersion === 'duet' && renderDuetMotionLibrary()}
-                  </div>
-                    </div>
-                  </section>
-                )}
-
-                {mainTab === 'camera' && (
-                  <section
-                    data-testid="sidebar-panel-camera"
-                    className="flex min-h-0 flex-[2_1_0%] flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-950/60"
-                  >
-                    <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
-                  <div className="space-y-3 text-slate-200">
-                    {controllerVersion === 'duet' && renderDuetMotionModeSelector()}
-                    <div className="rounded-xl border border-slate-700 bg-slate-900 p-3">
-                      <p className="text-[10px] uppercase tracking-[0.18em] text-slate-400">Camera preview</p>
-                      <label className="mt-2 block text-xs text-slate-300">
-                        Camera source
-                        <select
-                          value={cameraInputSource}
-                          onChange={(event) => setCameraInputSource(event.target.value)}
-                          className="mt-1 block w-full rounded-md border border-slate-600 bg-slate-800 px-2 py-2 text-xs text-white"
-                        >
-                          <option value="device">This device (private preview)</option>
-                          {currentUser.role === 'teacher' && (
-                            <option value="robot">G1 ROS camera (teacher preview)</option>
-                          )}
-                        </select>
-                      </label>
-                      {cameraInputSource === 'device' ? (
-                        <>
-                          <video
-                            ref={deviceCameraVideoRef}
-                            autoPlay
-                            playsInline
-                            muted
-                            aria-label="Private live camera preview from this device"
-                            className="mt-3 aspect-video w-full rounded-lg bg-black object-contain"
-                          />
-                          <div className="mt-2 flex items-center justify-between gap-2">
-                            <span role="status" aria-live="polite" className="text-[10px] text-slate-300">
-                              {deviceCameraStatus}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={isDeviceCameraActive ? stopDeviceCamera : startDeviceCamera}
-                              disabled={deviceCameraStatus === 'Requesting camera permission…'}
-                              className="shrink-0 rounded-md bg-cyan-600 px-2.5 py-1.5 text-[10px] font-semibold text-white disabled:opacity-50"
-                            >
-                              {deviceCameraStatus === 'Requesting camera permission…'
-                                ? 'Requesting…'
-                                : isDeviceCameraActive ? 'Stop preview' : 'Start preview'}
-                            </button>
-                          </div>
-                          {deviceCameraError && (
-                            <p role="alert" className="mt-2 text-[10px] text-rose-300">{deviceCameraError}</p>
-                          )}
-                          <p className="mt-2 text-[10px] text-slate-400">
-                            The preview stays in this browser tab. Frames are not sent to Uni-EDU-Studio, recorded, or saved. Safari requires HTTPS except on localhost.
-                          </p>
-                        </>
-                      ) : currentUser.role === 'teacher' && cameraInputSource === 'robot' ? (
-                        <div className="mt-3 space-y-2">
-                          <label className="block text-xs text-slate-300">
-                            ROS image topic
-                            <select
-                              aria-label="Robot camera topic"
-                              value={selectedRobotCameraTopic}
-                              onChange={(event) => setSelectedRobotCameraTopic(event.target.value)}
-                              className="mt-1 block w-full rounded-md border border-slate-600 bg-slate-800 px-2 py-2 text-xs text-white"
-                            >
-                              <option value="">Select a fresh discovered topic</option>
-                              {Object.values(sensorDiagnostics?.cameras?.sources || {}).flatMap((source) => (
-                                (source.image_topics || [])
-                                  .filter((topic) => topic.fresh && topic.type === 'sensor_msgs/msg/Image')
-                                  .map((topic) => (
-                                    <option key={topic.name} value={topic.name}>
-                                      {topic.name} · {topic.frame_id}
-                                    </option>
-                                  ))
-                              ))}
-                            </select>
-                          </label>
-                          <canvas
-                            ref={robotCameraCanvasRef}
-                            aria-label="Transient G1 ROS camera preview"
-                            className="aspect-video w-full rounded-lg bg-black object-contain"
-                          />
-                          <p role="status" aria-live="polite" className="text-[10px] text-slate-300">
-                            {selectedRobotCameraTopic ? robotCameraStatus : 'Run teacher sensor discovery and select one fresh image topic.'}
-                          </p>
-                          {robotCameraError && (
-                            <p role="alert" className="text-[10px] text-rose-300">{robotCameraError}</p>
-                          )}
-                          <p className="text-[10px] text-slate-400">
-                            Frames are transient, authenticated, and not recorded or uploaded to storage. Camera data is diagnostic-only.
-                          </p>
-                        </div>
-                      ) : null}
-                      <p className="mt-3 text-[10px] text-amber-300">
-                        {controllerVersion === 'duet'
-                          ? 'DUET pose estimation is approximate and maps only to approved arm commands; it does not reproduce human joint angles exactly.'
-                          : 'Camera-to-motion pose inference is not implemented in legacy SDK mode.'}
-                      </p>
-                    </div>
-                    {controllerVersion === 'duet' ? (
-                      <section className="space-y-3 rounded-xl border border-cyan-400/20 bg-slate-900 p-3">
-                        <div>
-                          <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-cyan-200">Vision to DUET motion</p>
-                          <p className="mt-1 text-[10px] leading-4 text-slate-400">
-                            Analyze a local video or capture five seconds from the selected camera. Pose inference runs in this browser; frames are not uploaded or saved.
-                          </p>
-                        </div>
-                        <label className="block text-xs text-slate-300">
-                          Optional DUET prompt guidance
-                          <textarea
-                            value={visionMotionPrompt}
-                            onChange={(event) => setVisionMotionPrompt(event.target.value)}
-                            className="mt-1 h-16 w-full resize-none rounded-md border border-slate-700 bg-slate-950 p-2 text-xs text-slate-100"
-                            placeholder="Example: wave left high for 1 second"
-                          />
-                        </label>
-                        <label className="block text-xs text-slate-300">
-                          Upload a local video (30 seconds maximum)
-                          <input
-                            type="file"
-                            accept="video/*"
-                            onChange={(event) => {
-                              const file = event.target.files?.[0];
-                              if (!file) return;
-                              if (!file.type.startsWith('video/') || file.size > 50 * 1024 * 1024) {
-                                setVisionMotionStatus('Choose a video file smaller than 50 MB.');
-                                event.target.value = '';
-                                return;
-                              }
-                              setMotionVideoUrl(URL.createObjectURL(file));
-                              setVisionMotionStatus('Video loaded locally. Analyze it to draft approved DUET commands.');
-                            }}
-                            className="mt-1 block w-full text-[10px] text-slate-300 file:mr-2 file:rounded-md file:border-0 file:bg-slate-700 file:px-2 file:py-1 file:text-[10px] file:font-semibold file:text-white"
-                          />
-                        </label>
-                        {motionVideoUrl && (
-                          <video
-                            ref={motionVideoRef}
-                            src={motionVideoUrl}
-                            controls
-                            playsInline
-                            preload="metadata"
-                            aria-label="Local uploaded motion video"
-                            className="aspect-video w-full rounded-lg bg-black object-contain"
-                          />
-                        )}
-                        {currentUser.role === 'teacher' ? (
-                          <div className="grid grid-cols-2 gap-2">
-                            <button
-                              type="button"
-                              onClick={() => analyzeVisionMotion(true)}
-                              disabled={!motionVideoUrl || isVisionMotionAnalyzing}
-                              className="rounded-md bg-cyan-600 px-2 py-2 text-[10px] font-semibold text-white disabled:opacity-50"
-                            >
-                              Analyze uploaded video
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => analyzeVisionMotion(false)}
-                              disabled={isVisionMotionAnalyzing || (
-                                cameraInputSource === 'device'
-                                  ? !isDeviceCameraActive
-                                  : !selectedRobotCameraTopic
-                              )}
-                              className="rounded-md bg-blue-600 px-2 py-2 text-[10px] font-semibold text-white disabled:opacity-50"
-                            >
-                              Capture live motion
-                            </button>
-                          </div>
-                        ) : (
-                          <p className="text-[10px] text-amber-300">A teacher must launch vision-to-motion analysis.</p>
-                        )}
-                        {isVisionMotionAnalyzing && (
-                          <progress aria-label="Vision analysis progress" max="1" value={visionMotionProgress} className="w-full" />
-                        )}
-                        {visionMotionStatus && (
-                          <p role="status" aria-live="polite" className="text-[10px] text-slate-300">{visionMotionStatus}</p>
-                        )}
-                        {motionPromptResult?.source === 'Local browser pose estimation' && (
-                          <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded-md bg-slate-950 p-2 font-mono text-[10px] text-cyan-200">{motionPromptResult.code}</pre>
-                        )}
-                        <p className="text-[10px] leading-4 text-slate-500">
-                          The MediaPipe runtime and pose model are fetched from their published CDNs; camera and video frames remain in the browser. Review and explicitly run the generated DUET program before saving it.
-                        </p>
-                      </section>
-                    ) : (
-                      <div className="rounded-xl border border-amber-200/50 bg-amber-500/10 p-3 text-amber-100">
-                        <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-amber-300">Example program</p>
-                        <p className="mt-2 text-xs">This inserts a fixed example program; it does not use camera frames. Saving is a separate, explicit action.</p>
-                        <button type="button" onClick={handleRecordMotionCapture} className="mt-3 w-full rounded-md bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-500">Insert example program</button>
-                      </div>
-                    )}
-                    <div className="rounded-xl border border-slate-700 bg-slate-900 p-3">
-                      <p className="text-[10px] uppercase tracking-[0.18em] text-slate-400">Quick actions</p>
-                      <div className="mt-2 max-h-56 space-y-2 overflow-y-auto text-xs text-slate-200">
-                        {(controllerVersion === 'duet'
-                          ? getDuetCommandExamples(savedDuetMotions)
-                          : [
-                            { label: 'Stand / Ready', code: 'robot.stand()', blockTypes: ['g1_command_stand'] },
-                            { label: 'Walk Forward (3 steps)', code: 'robot.walk(3)', blockTypes: ['g1_command_walk'] },
-                            { label: 'Turn Left (90°)', code: 'robot.turn("left", 90)', blockTypes: ['g1_command_turn'] },
-                            { label: 'Hands Up arm preset', code: 'robot.arm_action("hands up")', blockTypes: ['g1_command_arm_action_hands_up'] },
-                          ])
-                          .filter(({ blockTypes = [] }) => blockTypes.every((type) => !hiddenCommandTypes.includes(type)))
-                          .map(({ label, code }) => (
-                          <button
-                            key={code}
-                            type="button"
-                            onClick={() => insertRobotCommand(code)}
-                            className="block w-full rounded-md bg-slate-800 px-2 py-1.5 text-left hover:bg-slate-700"
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    {controllerVersion === 'duet' && renderDuetMotionLibrary()}
                   </div>
                     </div>
                   </section>
@@ -9231,9 +7396,7 @@ export default function App() {
                 {mainTab === 'ide' && (
                   <div className="min-h-0 flex-[2_1_0%] overflow-y-auto space-y-3 text-slate-200">
                     <div className="rounded-xl border border-slate-700 bg-slate-900 p-3">
-                      <p className="text-[10px] uppercase tracking-[0.18em] text-slate-400">
-                        {controllerVersion === 'duet' ? 'DUET command reference' : 'Legacy command reference'}
-                      </p>
+                      <p className="text-[10px] uppercase tracking-[0.18em] text-slate-400">Legacy command reference</p>
                       <input
                         type="search"
                         aria-label="Search IDE commands and shared motions"
@@ -9268,7 +7431,7 @@ export default function App() {
                         })()}
                         {visibleSharedMotions.length > 0 && <details className="rounded-md border border-cyan-800 bg-slate-800 px-2 py-1.5">
                           <summary className="cursor-pointer font-semibold text-cyan-200">
-                            Shared {controllerVersion.toUpperCase()} motions
+                            Shared Legacy motions
                           </summary>
                           <div className="mt-2 space-y-2">
                             {visibleSharedMotions
@@ -9279,7 +7442,7 @@ export default function App() {
                                   <summary className="cursor-pointer text-slate-100">{motion.name}</summary>
                                   <p className="mt-1 text-slate-400">Type this stable call into the IDE when you want to run the shared sequence:</p>
                                   <code className="mt-1 block break-all text-cyan-300">
-                                    {controllerVersion === 'duet' ? 'duet' : 'robot'}.shared_motion({JSON.stringify(motion.id)})
+                                    robot.shared_motion({JSON.stringify(motion.id)})
                                   </code>
                                   <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-950 p-2 font-mono text-slate-300">{motion.code}</pre>
                                 </details>
@@ -9289,7 +7452,7 @@ export default function App() {
                         <details className="rounded-md bg-slate-800 px-2 py-1.5">
                           <summary className="cursor-pointer font-semibold text-slate-200">Loops</summary>
                           <code className="mt-2 block text-cyan-300">for _ in range(3):</code>
-                          <code className="block pl-3 text-cyan-300">{controllerVersion === 'duet' ? 'duet.move(0.15, 0, 0, 1)' : 'robot.walk(2)'}</code>
+                          <code className="block pl-3 text-cyan-300">robot.walk(2)</code>
                           <p className="mt-1 text-slate-400">Repeat an indented group of commands.</p>
                         </details>
                       </div>
@@ -9306,59 +7469,6 @@ export default function App() {
                       spellCheck={false}
                       className="h-64 w-full resize-none rounded-xl border border-slate-700 bg-slate-900 p-3 font-mono text-[11px] leading-6 text-slate-100 outline-none"
                     />
-                    {controllerVersion === 'duet' && (
-                      <section className="rounded-xl border border-slate-700 bg-slate-900 p-3">
-                        <div className="flex items-start justify-between gap-3">
-                          <div>
-                            <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-slate-300">Saved arm sequences</p>
-                            <p className="mt-1 text-[10px] leading-4 text-slate-400">
-                              Save an arm-only program assembled from approved DUET pose and gesture blocks. Stored in this browser for this user.
-                            </p>
-                          </div>
-                          <span className="shrink-0 text-[10px] text-slate-500">
-                            {savedDuetArmMotions.length}/{MAX_SAVED_DUET_ARM_MOTIONS}
-                          </span>
-                        </div>
-                        <div className="mt-3 flex gap-2">
-                          <input
-                            aria-label="Saved arm sequence name"
-                            value={duetArmMotionName}
-                            onChange={(event) => setDuetArmMotionName(event.target.value)}
-                            maxLength={40}
-                            placeholder="Sequence name"
-                            className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 outline-none focus:border-blue-500"
-                          />
-                          <button
-                            type="button"
-                            onClick={saveDuetArmMotion}
-                            disabled={duetArmMotionError.startsWith('Could not load saved DUET arm sequences:')}
-                            className="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            Save current sequence
-                          </button>
-                        </div>
-                        {duetArmMotionError && (
-                          <div className="mt-2 flex items-start justify-between gap-3" role="alert">
-                            <p className="text-[10px] text-amber-300">{duetArmMotionError}</p>
-                            {duetArmMotionError.startsWith('Could not load saved DUET arm sequences:')
-                              && <button type="button" onClick={clearSavedDuetArmMotions} className="shrink-0 text-[10px] text-amber-200 underline">Clear corrupt library</button>}
-                          </div>
-                        )}
-                        {savedDuetArmMotions.length > 0 && (
-                          <ul className="mt-3 space-y-2">
-                            {savedDuetArmMotions.map((motion) => (
-                              <li key={motion.name} className="flex items-center justify-between gap-2 rounded-md bg-slate-800 px-2 py-1.5">
-                                <span className="min-w-0 truncate text-xs text-slate-200">{motion.name}</span>
-                                <div className="flex shrink-0 gap-2">
-                                  <button type="button" onClick={() => insertSavedDuetArmMotion(motion)} className="text-[10px] font-semibold text-cyan-300 hover:text-cyan-200">Insert</button>
-                                  <button type="button" onClick={() => deleteSavedDuetArmMotion(motion.name)} className="text-[10px] text-slate-400 hover:text-red-300">Delete</button>
-                                </div>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </section>
-                    )}
                     {blockSyncError && <p role="alert" className="text-xs text-amber-300">{blockSyncError}</p>}
                     {safetyNotice && <p className="text-[10px] text-amber-300">{safetyNotice}</p>}
                     <p className="text-[10px] text-slate-400">IDE text is synchronized to Blocks when you leave the editor. Incomplete or unsupported lines remain editable here but cannot be shown as Blocks.</p>
@@ -9368,9 +7478,7 @@ export default function App() {
                         <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-5 text-amber-100">{originalPlannerCode}</pre>
                       </details>
                     )}
-                    {controllerVersion === 'duet'
-                      ? <p className="text-[10px] text-amber-300">DUET arm poses and gestures use an approved, mirrored 23-DOF target catalog. Timed holds return to carry; hold-until-reset requires an explicit reset. Physical arm targets remain unavailable unless the deployed gateway advertises arm_targets and the separate hardware acceptance gates are satisfied. Simulator motion is only a command-space preview; direct posture/height control is not exposed.</p>
-                      : <p className="text-[10px] text-slate-400">The IDE and Blocks support front-obstacle distance conditions. Physical conditions require a fresh MID-360 reading (500 ms maximum) from the configured provider; missing or stale readings abort and request a stop.</p>}
+                    <p className="text-[10px] text-slate-400">The IDE and Blocks support front-obstacle distance conditions. Physical conditions require a fresh MID-360 reading (500 ms maximum) from the configured provider; missing or stale readings abort and request a stop.</p>
                   </div>
                 )}
               </div>
@@ -9401,7 +7509,7 @@ export default function App() {
                 <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-cyan-300">Teacher approval required</p>
                 <h2 id="queue-review-title" className="mt-1 truncate text-base font-semibold">{queueReviewItem.name}</h2>
                 <p className="mt-1 text-xs text-slate-400">
-                  Submitted by {queueReviewItem.student} · {queueReviewItem.controller_version === 'duet' ? 'DUET v2' : 'G1 SDK'} · {queueReviewItem.status}
+                  Submitted by {queueReviewItem.student} · G1 SDK · {queueReviewItem.status}
                 </p>
               </div>
               <button
@@ -9504,7 +7612,6 @@ export default function App() {
                   ['Saved planner waypoints', queueReviewSnapshot.plannerWaypoints || []],
                   ['Planner route variants', queueReviewSnapshot.plannerVariants || queueReviewPlannerRequest?.route_variants || {}],
                   ['Legacy generated code', queueReviewSnapshot.generatedCode || ''],
-                  ['DUET generated code', queueReviewSnapshot.duetCode || ''],
                 ].map(([label, value]) => (
                   <details key={label} open className="mt-2 rounded bg-black/30 p-2">
                     <summary className="cursor-pointer text-[10px] font-semibold text-slate-300">{label}</summary>
@@ -9522,7 +7629,6 @@ export default function App() {
                 </p>
               )}
               {queueReviewStatus && <p role="status" aria-live="polite" className="text-xs text-cyan-200">{queueReviewStatus}</p>}
-              {queueReviewItem?.controller_version === 'duet' && renderDuetMotionSaveForm()}
               {queueReviewSavedProject && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-800 bg-emerald-950/40 p-3">
                   <p className="min-w-0 text-xs text-emerald-200">Saved project: {queueReviewSavedProject.name}</p>

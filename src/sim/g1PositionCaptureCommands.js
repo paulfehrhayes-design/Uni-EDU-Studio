@@ -3,12 +3,6 @@ import {
   formatG1Program,
   parseG1Program,
 } from './g1Commands.js';
-import {
-  flattenDuetCommands,
-  formatDuetProgram,
-  getDuetCommand,
-  parseDuetProgram,
-} from './duetCommands.js';
 
 const MAX_CAPTURE_COMMANDS = 20;
 const MAX_CAPTURE_COMMAND_SECONDS = 300;
@@ -146,76 +140,5 @@ export function validateLegacyPositionCapture(name, code) {
     name: normalizedName,
     code: formatG1Program(nodes),
     usesLocomotion: commands.some(({ method }) => LEGACY_LOCOMOTION_COMMANDS.has(method)),
-  };
-}
-
-function isDuetArmCommand(method) {
-  const definition = getDuetCommand(method);
-  return Boolean(definition?.armPoses || definition?.poseInput);
-}
-
-function isAllowedDuetCommand(method) {
-  const definition = getDuetCommand(method);
-  return Boolean(
-    method === 'move'
-    || definition?.motion
-    || isDuetArmCommand(method)
-    || ['wait', 'reset_arms', 'stop'].includes(method),
-  );
-}
-
-function estimateDuetCommandSeconds(command) {
-  const definition = getDuetCommand(command.method);
-  if (command.method === 'move') return command.values[3];
-  if (command.method === 'turn_around_180') return command.values[0];
-  if (command.method === 'hold_pose_until_reset') return 30;
-  if (command.method === 'hold_pose') return command.values[0];
-  if (definition?.motion) return command.values[0];
-  if (definition?.armPoses) return command.values[0] * definition.armPoses.length;
-  if (command.method === 'wait') return command.values[0];
-  return command.method === 'reset_arms' ? 3 : 0;
-}
-
-function validateDuetArmResets(commands) {
-  let poseHeldUntilReset = false;
-  commands.forEach(({ method }) => {
-    if (poseHeldUntilReset && isDuetArmCommand(method) && method !== 'reset_arms') {
-      throw new Error('Reset arms with duet.reset_arms() before starting another arm motion.');
-    }
-    if (method === 'reset_arms') poseHeldUntilReset = false;
-    else if (method === 'hold_pose_until_reset') poseHeldUntilReset = true;
-  });
-  if (poseHeldUntilReset) {
-    throw new Error('Position captures must include duet.reset_arms() after every hold-until-reset pose.');
-  }
-}
-
-export function validateDuetPositionCapture(name, code) {
-  const normalizedName = validateCaptureInput(name, code, 'DUET');
-  const nodes = parseDuetProgram(code);
-  validateSequentialCommands(nodes, 'DUET');
-  const commands = flattenDuetCommands(nodes);
-  validateCommandCount(commands, 'DUET');
-
-  if (commands.some(({ method }) => !isAllowedDuetCommand(method))) {
-    throw new Error('DUET position captures allow bounded walking, turning, approved arm motions, waits, resets, and a final stop only.');
-  }
-  if (!commands.some(({ method }) => (
-    method === 'move' || getDuetCommand(method)?.motion || isDuetArmCommand(method)
-  ))) {
-    throw new Error('Add at least one approved arm or locomotion command before recording.');
-  }
-  validateDuetArmResets(commands);
-  validateCommandDuration(commands.reduce(
-    (total, command) => total + estimateDuetCommandSeconds(command),
-    0,
-  ));
-
-  return {
-    name: normalizedName,
-    code: formatDuetProgram(nodes),
-    usesLocomotion: commands.some(({ method }) => (
-      method === 'move' || Boolean(getDuetCommand(method)?.motion)
-    )),
   };
 }

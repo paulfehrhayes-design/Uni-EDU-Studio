@@ -1,5 +1,4 @@
 import { G1_MODEL_INFO } from './g1ModelRuntime.js';
-import { getDuetArmCatalog } from './duetArmCatalog.js';
 
 const RADIANS_TO_DEGREES = 180 / Math.PI;
 
@@ -16,30 +15,21 @@ export function buildG1RecordedMotionFrames(recording) {
     throw new Error(`Recorded motion must contain 2 to ${maximumSamples} measured samples.`);
   }
 
-  const jointNames = recording.joint_names || getDuetArmCatalog().jointOrder;
+  const jointNames = recording.joint_names || G1_MODEL_INFO.joints;
   const knownJoints = new Set(G1_MODEL_INFO.joints);
-  const duetJointNames = getDuetArmCatalog().jointOrder;
   if (!Array.isArray(jointNames)) {
     throw new Error('Recorded motion joint names do not match the supported G1 model.');
   }
-  const controllerVersion = recording.controller_version
-    ?? (jointNames.length === 23 ? 'legacy' : 'duet');
-  if (!['legacy', 'duet'].includes(controllerVersion)) {
+  if (recording.controller_version !== undefined && recording.controller_version !== 'legacy') {
     throw new Error('Recorded motion controller version is unsupported.');
   }
-  const isLegacy = controllerVersion === 'legacy';
   const isPositionCalibration = captureType === 'position_calibration';
   const hasLegacyLayout = jointNames.length === 23
     && new Set(jointNames).size === knownJoints.size
     && jointNames.every((name) => knownJoints.has(name));
-  const hasDuetLayout = jointNames.length === duetJointNames.length
-    && jointNames.every((name, index) => name === duetJointNames[index]);
-  const hasValidLayout = isPositionCalibration
-    ? hasLegacyLayout || (controllerVersion === 'duet' && hasDuetLayout)
-    : isLegacy ? hasLegacyLayout : hasDuetLayout;
   if (
     new Set(jointNames).size !== jointNames.length
-    || !hasValidLayout
+    || !hasLegacyLayout
   ) {
     throw new Error('Recorded motion joint names do not match the supported G1 model.');
   }

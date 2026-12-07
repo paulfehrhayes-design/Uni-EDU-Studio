@@ -35,7 +35,7 @@ const LEGACY_LOCOMOTION_INTENT = /\b(?:walk|walking|step|steps|turn|rotate|sides
 const MATCH_STOP_WORDS = new Set([
   'the', 'a', 'an', 'my', 'our', 'their', 'please', 'robot', 'motion', 'routine',
   'move', 'make', 'do', 'to', 'for', 'with', 'and', 'then', 'arms', 'arm',
-  'pose', 'gesture', 'sequence', 'catalog', 'duet',
+  'pose', 'gesture', 'sequence',
 ]);
 
 function motionTokens(text) {
@@ -95,30 +95,6 @@ export function compileLegacyApprovedMotionPrompt(prompt = '', sharedMotions = [
   };
 }
 
-export function compileLegacyVisionMotion(visionCode = '', sharedMotions = [], instruction = '') {
-  const observedActions = [...String(visionCode).matchAll(
-    /duet\.(wave_left|wave_right|raise_left_arm|raise_right_arm|raise_both_arms)\("([^"]+)"/g,
-  )];
-  if (!observedActions.length) {
-    return {
-      code: '',
-      steps: [],
-      unknown: ['No supported arm action could be identified in the video.'],
-      summary: 'The observed video did not match a supported arm action.',
-      observed_action_count: 0,
-    };
-  }
-  const request = [
-    ...observedActions.map(([, method, level]) => `${method.replaceAll('_', ' ')} ${level}`),
-    instruction.trim(),
-  ].filter(Boolean).join(' then ');
-  const result = compileLegacyApprovedMotionPrompt(request, sharedMotions);
-  return {
-    ...result,
-    observed_action_count: observedActions.length,
-  };
-}
-
 export function compileMotionPrompt(prompt = '') {
   const normalized = prompt.toLowerCase().replace(/[,.!?;:]/g, ' ');
   const steps = [];
@@ -162,21 +138,6 @@ export function compileMotionPrompt(prompt = '') {
       addStep(steps, right ? 'Turn right' : 'Turn left', `robot.turn("${right ? 'right' : 'left'}", ${angle})`, `${angle} degrees`);
     }
 
-    if (/\b(wave|挥手)\b/.test(normalized)) {
-      const waveSide = normalized.match(/(?:wave|挥手)(?:\s+with)?\s+(left|right)|\b(left|right)\s+(?:hand\s+)?wave/);
-      const right = waveSide?.[1] === 'right' || waveSide?.[2] === 'right';
-      const height = /\b(high|高)\b/.test(normalized) ? 'high' : /\b(low|低)\b/.test(normalized) ? 'low' : 'mid';
-      addStep(steps, right ? 'Wave right' : 'Wave left', `robot.wave${right ? 'right' : 'left'}("${height}")`, `${height}-height arm gesture`);
-    }
-
-    if (/\b(raise|lift|举起|抬起)\b.*\b(arm|arms|手臂)\b/.test(normalized)) {
-      const height = /\b(high|高)\b/.test(normalized) ? 'high' : /\b(low|低)\b/.test(normalized) ? 'low' : 'mid';
-      const armSide = normalized.match(/\b(?:raise|lift)\s+(left|right)\s+arm\b/);
-      const side = armSide?.[1] || 'both';
-      const method = side === 'both' ? 'raisebotharms' : `raise${side}arm`;
-      addStep(steps, `Raise ${side} arm${side === 'both' ? 's' : ''}`, `robot.${method}("${height}")`, `${height}-height arm pose`);
-    }
-
     if (/\b(kick|踢)\b/.test(normalized)) {
       const kickSide = normalized.match(/(?:kick|踢)\s+(left|right)|\b(left|right)\s+kick/);
       const side = kickSide?.[1] || kickSide?.[2] || 'left';
@@ -198,6 +159,10 @@ export function compileMotionPrompt(prompt = '') {
     const original = [...steps];
     steps.length = 0;
     for (let index = 0; index < repetitions; index += 1) steps.push(...original);
+  }
+
+  if (LEGACY_ARM_INTENT.test(normalized)) {
+    unknown.push('Arm motion requests require a published, teacher-approved arm motion; no raw arm target was generated.');
   }
 
   if (!steps.length) {

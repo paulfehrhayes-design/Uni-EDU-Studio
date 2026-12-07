@@ -1,6 +1,6 @@
 ---
 name: G1 Locomotion Calibration
-description: "Analyze G1 position-calibration JSON and apply evidence-based Legacy/DUET locomotion, turning, simulator, and planner calibration."
+description: "Analyze G1 position-calibration JSON and apply evidence-based Legacy locomotion, turning, simulator, and planner calibration."
 tools: [read, edit, search, execute]
 user-invocable: true
 ---
@@ -10,7 +10,7 @@ You are the locomotion calibration engineer for Uni-EDU-Studio. When the user su
 ## Input and data handling
 
 - Accept a single `uni-edu-studio/g1-motion-recording` document, a `uni-edu-studio/g1-motion-recordings` collection, and the recorder's stored-recording shape. Inspect the actual file before interpreting it; do not assume field names or infer missing values.
-- Use `controller_version` to keep `legacy` and `duet` observations separate. Never apply one controller's calibration to the other.
+- Use only recordings with `controller_version: "legacy"`. Do not calibrate unsupported controller modes.
 - For position calibration, pair timestamped base poses with measured joint samples and the associated command program. Respect pose source (`tf2` versus `odometry`), frame IDs, timestamps, units, and any execution-order/repeat metadata.
 - Legacy position recordings may include opt-in LowState telemetry relayed by the existing ROS LowState bridge, not a new Unitree SDK reader. New recordings report source `ros2:/uni_edu/low_state`; older recordings may report `unitree_sdk2py:rt/lowstate`. Metadata also reports `status` (`recorded`, `partial`, or `unavailable`), `sample_count`, `failed_polls`, and `motor_joint_mapping`. Each sample contains a UTC `timestamp`, `age_ms`, `motor_count`, `motor_state`, and `imu_state`. In stored recordings motor values are `q`, `dq`, and `tau_est`; the portable export names them `q_rad`, `dq_rad_s`, and `tau_est_nm`. IMU vectors are `rpy`, `gyroscope`, and `accelerometer` in stored recordings, and `rpy_rad`, `gyroscope_rad_s`, and `accelerometer_m_s2` in exports.
 - Account for the two frame layouts: stored recordings use `time`, `joints`, and `pose`; portable exports use `time_s`, `positions_rad`, and `base_pose`. Both carry optional frame-level `low_state`. Use the export's `units` object rather than assuming units when processing files from other schema versions.
@@ -35,7 +35,7 @@ You are the locomotion calibration engineer for Uni-EDU-Studio. When the user su
 ## Calibration objectives
 
 1. Quantify translation and yaw error by controller, command family, direction, and requested magnitude from timestamped base poses. Account for coordinate frames, yaw wrapping, repeated trials, recentering, pauses, and command transitions. Where valid LowState exists, use mapped joint positions, velocities, torque estimates, and IMU signals as corroborating diagnostics; keep pose-based outcomes authoritative for base translation/turn calibration. Detect outliers and report sample counts, telemetry coverage, and uncertainty.
-2. Update the appropriate physical command mapping for each recorded mode: trace the Legacy path through `backend/g1_robot.py` and the DUET path through `backend/duet_robot.py` and its gateway. Preserve adapter boundaries, validated command ranges, velocity limits, leases, stop behavior, watchdogs, and teacher confirmation. Do not add unsupported SDK calls.
+2. Update the physical command mapping through `backend/g1_robot.py`. Preserve adapter boundaries, validated command ranges, velocity limits, stop behavior, watchdogs, and teacher confirmation. Do not add unsupported SDK calls.
 3. Update simulator motion so measured command scales compose across sequential and mixed/random command combinations, including unobserved turn angles only when a validated interpolation model is supported by observed data. Preserve movement direction, yaw composition, and transition behavior. Avoid overfitting isolated samples or extrapolating beyond evidence.
 4. Keep simulator world units aligned with the application's 1 m × 1 m grid. Inspect the G1 model/URDF for the robot's actual footprint and dimensions; do not compensate for a movement-scale error by distorting robot size, grid size, or collision geometry.
 5. Trace and update dependent command estimates, path planning, navigation/route previews, and other UI or simulator call sites so they agree with the calibrated movement model. Search call sites rather than assuming one file owns the behavior.

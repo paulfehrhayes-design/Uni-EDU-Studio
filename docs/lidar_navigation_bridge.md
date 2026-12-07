@@ -11,9 +11,8 @@ The Path Planner can submit ordered map-frame goals to a separate ROS 2 Humble
 Nav2 gateway. Nav2 owns route planning and publishes controller output to
 `/cmd_vel`. The ROS gateway subscribes to that topic and forwards bounded
 commands to the app backend only while a matching route or scan owns locomotion.
-The backend pins the uniquely verified active mode for the operation: Legacy
-uses the existing SDK `SetVelocity`/`StopMove` path; DUET uses its existing
-leased local-gateway `MOVE`/`STOP` path. The browser does not publish ROS
+The backend pins the verified Legacy SDK path for the operation and forwards
+bounded velocity commands through `SetVelocity`/`StopMove`. The browser does not publish ROS
 messages or velocity commands. This integration has not been commissioned or
 physically tested on a G1.
 Upstream repository, license, ROS-distro, and hardware-assumption notes are
@@ -39,13 +38,10 @@ browser uses only teacher-authenticated application API routes and never
 connects directly to ROS or receives the bridge token. `G1_NAV_EXECUTION_ENABLED`
 defaults off; enable it only after commissioning the gateway and Nav2 deployment.
 `G1_NAV_LOCOMOTION_OWNER` must be
-`nav2_via_active_backend_controller`. The app chooses Legacy only when the SDK
-is connected and the DUET service and ownership are verified inactive; it
-chooses DUET only when DUET reports connected/ready, a valid app control lease,
-and sole `rt/lowcmd` ownership. Neither, ambiguous, or unknown states are
-rejected. The chosen mode is pinned to the operation; app commands and mode
-disconnects/transitions are blocked until the route/scan is terminal and its
-stop is confirmed.
+`nav2_via_active_backend_controller`. Execution is rejected unless the Legacy
+SDK connection and ownership are verified. Ambiguous or unknown states are
+rejected. App commands and connection transitions are blocked until the
+route/scan is terminal and its stop is confirmed.
 
 The ROS gateway uses `G1_NAV_CMD_VEL_TOPIC` (default `/cmd_vel`) and
 `G1_NAV_MOTION_BACKEND_URL` (default `http://127.0.0.1:5179`). For a remote
@@ -54,20 +50,19 @@ backend use HTTPS. The gateway's `G1_NAV_GATEWAY_TOKEN` must be the same
 to the browser. The subscriber ignores Twist messages without an active
 operation. The adapter accepts only finite forward/reverse speed up to
 0.20 m/s and yaw rate up to 0.30 rad/s; lateral and non-planar components are
-rejected. SDK SetVelocity and DUET MOVE use 250 ms leases. A 300 ms stale-topic
+rejected. SDK SetVelocity uses a 250 ms lease. A 300 ms stale-topic
 timeout after the first command requests stop and Nav2 cancellation (with a
 1 s initial-command timeout).
 
 Keep `G1_NAV_CMD_VEL_BRIDGE_VERIFIED=0` and `G1_NAV_EXECUTION_ENABLED=0` by
 default. Set them to `1` only after independently reviewing this adapter,
-commissioning the exact SDK/DUET stop and lease behavior, and validating the
+commissioning the exact SDK stop and lease behavior, and validating the
 network, model, map, frames, e-stop and health signals on the target robot. A
 failed backend stop latches motion in the app database and blocks later
 navigation starts; the latch requires onsite inspection and an explicit
 operator recovery procedure. SDK `StopMove` success confirms the SDK RPC was
-accepted, not physical immobility. DUET STOP confirms its controller reports
-inactive leased velocity while it owns lowcmd, not physical immobility. Physical
-stop behavior remains unverified. Ownership-confirmed settings do not detect
+accepted, not physical immobility. Physical stop behavior remains unverified.
+Ownership-confirmed settings do not detect
 other publishers or prove hardware safety.
 The backend reports the execution-enable state in navigation diagnostics, and
 both physical route execution and Spin scans remain blocked while that switch

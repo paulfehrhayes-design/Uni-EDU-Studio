@@ -59,7 +59,7 @@ COPY backend/ros/g1_joint_state.py /opt/uni-edu/ros/g1_joint_state.py
 COPY backend/g1_low_state.py /opt/uni-edu/g1_low_state.py
 COPY backend/ros_lidar_provider.py /opt/uni-edu/ros_lidar_provider.py
 COPY backend/sensor_calibration.py /opt/uni-edu/sensor_calibration.py
-COPY vendor/DUET/src/assets/robots/unitree_g1/xmls/g1_23dof.xml /opt/uni-edu/g1_23dof.xml
+COPY backend/static/g1/g1_23dof.xml /opt/uni-edu/g1_23dof.xml
 COPY g1_23dof.urdf.txt /opt/uni-edu/g1_23dof.urdf.txt
 COPY backend/ros/docker/entrypoint.sh /usr/local/bin/uni-edu-ros-entrypoint
 

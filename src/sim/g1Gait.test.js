@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import recordedMotions from '../../g1-recorded-motions.json' with { type: 'json' };
 import { getG1GaitEnvelope, getG1GaitJointTargets } from './g1Gait.js';
 import { buildLegacyG1SimulationFrames, createEmptyG1Edu23State } from './g1Edu23Env.js';
-import { simulateDuetG1Edu23Program } from './duetG1Edu23Env.js';
-import { getMujocoJointAngle, G1_MESH_ARM_JOINT_NAMES } from './g1MeshRigAxes.js';
+import { G1_MESH_ARM_JOINT_NAMES } from './g1MeshRigAxes.js';
 import { G1_MODEL_INFO } from './g1ModelRuntime.js';
+import { DEFAULT_ARM_POSE_RAD } from './g1ArmTrajectory.js';
 
 test('G1 gait alternates flexion and coordinates opposite arm swing across the full joint set', () => {
   const targets = getG1GaitJointTargets(Math.PI / 3);
@@ -29,7 +28,6 @@ test('G1 gait alternates flexion and coordinates opposite arm swing across the f
   assert.equal(Object.hasOwn(targets, 'left_wrist_pitch_joint'), false);
   assert.equal(Object.hasOwn(targets, 'waist_pitch_joint'), false);
 });
-
 test('G1 gait ramps in and out rather than freezing mid-stride', () => {
   assert.equal(getG1GaitEnvelope(0), 0);
   assert.ok(getG1GaitEnvelope(0.1) > 0 && getG1GaitEnvelope(0.1) < 1);
@@ -38,24 +36,17 @@ test('G1 gait ramps in and out rather than freezing mid-stride', () => {
   assert.equal(getG1GaitEnvelope(1), 0);
 });
 
-test('simulator starts with the measured relaxed arm pose', () => {
+test('simulator starts with the configured relaxed arm pose', () => {
   const { joints } = createEmptyG1Edu23State();
-  const firstRecording = recordedMotions.recordings[0];
-  const initialFrames = [
-    buildLegacyG1SimulationFrames('robot.wait(1)')[0],
-    simulateDuetG1Edu23Program('duet.wait(1)')[0],
-  ];
+  const initialFrame = buildLegacyG1SimulationFrames('robot.wait(1)')[0];
 
   assert.equal(Object.keys(joints).length, 23);
   assert.equal(Object.keys(joints).length, G1_MODEL_INFO.jointCount);
-  G1_MESH_ARM_JOINT_NAMES.forEach((joint) => {
-    const recordedAngle = firstRecording.frames[0].positions_rad[firstRecording.joint_names.indexOf(joint)];
-    const expectedAngle = recordedAngle * 180 / Math.PI;
+  G1_MESH_ARM_JOINT_NAMES.forEach((joint, index) => {
+    const expectedAngle = DEFAULT_ARM_POSE_RAD[index] * 180 / Math.PI;
     assert.ok(Object.hasOwn(joints, joint));
     assert.ok(Math.abs(joints[joint] - expectedAngle) < 1e-10);
-    initialFrames.forEach(({ joints: frameJoints }) => {
-      assert.ok(Math.abs(frameJoints[joint] - expectedAngle) < 1e-10);
-    });
+    assert.ok(Math.abs(initialFrame.joints[joint] - expectedAngle) < 1e-10);
   });
   assert.ok(
     Object.entries(joints)
@@ -99,8 +90,8 @@ test('Legacy concurrent arm and locomotion branches preview together and fork-jo
   );
   const finalFrame = frames.at(-1);
 
-  assert.equal(finalFrame.time, 3);
-  assert.ok(Math.abs(finalFrame.x - 1.2) < 0.01);
+  assert.ok(Math.abs(finalFrame.time - 3) < 1e-9);
+  assert.ok(Math.abs(finalFrame.x - 0.81) < 0.01);
   assert.ok(Math.abs(finalFrame.joints.left_shoulder_pitch_joint - 0.2 * 180 / Math.PI) < 0.01);
   assert.ok(frames.some(({ joints }) => joints.left_knee_joint > 0));
   assert.ok(frames.some(({ joints }) => joints.left_shoulder_pitch_joint !== frames[0].joints.left_shoulder_pitch_joint));
@@ -115,25 +106,4 @@ test('legacy turns step in place while rotating the base without duplicating wai
   assert.ok(frames.some(({ joints }) => joints.left_knee_joint > 0));
   assert.ok(frames.some(({ joints }) => joints.right_knee_joint > 0));
   assert.ok(frames.some(({ joints }) => joints.left_elbow_joint > 0));
-});
-
-test('DUET locomotion uses the same articulated gait and settles at the end', () => {
-  const frames = simulateDuetG1Edu23Program('duet.forward(1)');
-
-  assert.ok(frames.every(({ joints }) => Object.keys(joints).length === 23));
-  assert.ok(frames.some(({ joints }) => joints.left_elbow_joint > 0));
-  assert.ok(frames.some(({ joints }) => joints.right_elbow_joint > 0));
-  assert.equal(frames.at(-1).joints.left_elbow_joint, 0);
-  assert.equal(frames.at(-1).joints.right_elbow_joint, 0);
-  assert.equal(frames.at(-1).joints.waist_yaw_joint, 0);
-});
-
-test('DUET turning in place plays a step-in-place gait', () => {
-  const frames = simulateDuetG1Edu23Program('duet.turn_left(1)');
-
-  assert.ok(frames.at(-1).heading > 0);
-  assert.ok(frames.some(({ joints }) => getMujocoJointAngle(joints, 'left_knee_joint') > 0));
-  assert.ok(frames.some(({ joints }) => joints.left_elbow_joint > 0));
-  assert.equal(getMujocoJointAngle(frames.at(-1).joints, 'left_knee_joint'), 0);
-  assert.equal(frames.at(-1).joints.left_elbow_joint, 0);
 });

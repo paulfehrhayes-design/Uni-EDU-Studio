@@ -508,7 +508,7 @@ fi
 
 TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 SENSOR_URDF_PATH="$PROJECT_DIR/g1_23dof.urdf.txt"
-SENSOR_GEOMETRY_PATH="$PROJECT_DIR/vendor/DUET/src/assets/robots/unitree_g1/xmls/g1_23dof.xml"
+SENSOR_GEOMETRY_PATH="$PROJECT_DIR/backend/static/g1/g1_23dof.xml"
 umask 077
 cat > "$ENV_FILE" <<EOF
 G1_DISTANCE_PROVIDER_URL=http://127.0.0.1:8181/distance/front

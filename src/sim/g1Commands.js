@@ -1,6 +1,3 @@
-import { getDuetArmCatalog } from './duetArmCatalog.js';
-import { DUET_COMMANDS } from './duetCommands.js';
-
 const numberArgument = (name, label, value, min, max, step = 1) => ({
   name,
   label,
@@ -137,24 +134,6 @@ const ARM_PRESETS = [
 const ARM_HOLD_PRESETS = ARM_PRESETS.filter(([, preset]) => (
   !['release arm', 'clap', 'face wave', 'high wave', 'shake hand'].includes(preset)
 ));
-const expandedArmCatalog = getDuetArmCatalog();
-const expandedArmSimulationChoices = [
-  ...Object.keys(expandedArmCatalog.poses).map((poseName) => [
-    `Pose: ${poseName.replaceAll('_', ' ')}`,
-    `pose:${poseName}`,
-  ]),
-  ...Object.entries(expandedArmCatalog.gestures).map(([gestureName, gesture]) => [
-    `Gesture: ${gesture.label}`,
-    `gesture:${gestureName}`,
-  ]),
-  ...DUET_COMMANDS
-    .filter((definition) => definition.armPoses)
-    .map((definition) => [
-      `Sequence: ${definition.label.replace(/%1.*$/, '').trim()}`,
-      `sequence:${definition.method}`,
-    ]),
-];
-
 const commandGroups = [
   [
     command('stand', 'Stand / ready', 'Basics', 'Stand ready to move.'),
@@ -196,23 +175,6 @@ const commandGroups = [
       'Run a static arm preset and keep the program on that pose for the selected time. The SDK does not confirm pose completion or actively maintain joint targets.',
       [choiceArgument('ACTION', 'static arm pose', ARM_HOLD_PRESETS, 'hands up'), seconds(3)],
     ),
-    command(
-      'simulate_arm_action',
-      'Preview arm candidate (tester only)',
-      'Gestures',
-      'Preview an expanded arm pose, gesture, or sequence in the simulator. This tester-only command does not control the robot or count as physical calibration.',
-      [choiceArgument('ACTION', 'arm candidate', expandedArmSimulationChoices, expandedArmSimulationChoices[0][1])],
-    ),
-    command('waveleft', 'Wave left hand', 'Gestures', 'Preview a left-hand wave.', [level()]),
-    command('waveleftDegrees', 'Wave left hand by', 'Gestures', 'Preview a left-hand wave.', [degrees()]),
-    command('waveright', 'Wave right hand', 'Gestures', 'Preview a right-hand wave.', [level()]),
-    command('waverightDegrees', 'Wave right hand by', 'Gestures', 'Preview a right-hand wave.', [degrees()]),
-    command('raisebotharms', 'Raise both arms', 'Gestures', 'Preview raising both arms.', [level()]),
-    command('raisebotharmsDegrees', 'Raise both arms by', 'Gestures', 'Preview raising both arms.', [degrees()]),
-    command('raiseleftarm', 'Raise left arm', 'Gestures', 'Preview raising the left arm.', [level()]),
-    command('raiseleftarmDegrees', 'Raise left arm by', 'Gestures', 'Preview raising the left arm.', [degrees()]),
-    command('raiserightarm', 'Raise right arm', 'Gestures', 'Preview raising the right arm.', [level()]),
-    command('raiserightarmDegrees', 'Raise right arm by', 'Gestures', 'Preview raising the right arm.', [degrees()]),
     command('kickleft', 'Kick with left leg', 'Gestures', 'Preview a left-leg kick.', [level()]),
     command('kickleftDegrees', 'Kick with left leg by', 'Gestures', 'Preview a left-leg kick.', [degrees()]),
     command('kickright', 'Kick with right leg', 'Gestures', 'Preview a right-leg kick.', [level()]),
@@ -239,7 +201,15 @@ const commandGroups = [
 
 export const G1_NOMINAL_STEP_METERS = 0.345;
 export const G1_NOMINAL_LATERAL_METERS_PER_SECOND = 0.2;
-export const G1_NOMINAL_TURN_RATE_RAD_PER_SECOND = 0.6;
+export const G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND = 0.27;
+export const G1_ESTIMATED_BACKWARD_SPEED_METERS_PER_SECOND = 0.29;
+export const G1_ESTIMATED_SLOW_WALK_SPEED_METERS_PER_SECOND = 0.12;
+export const G1_ESTIMATED_FAST_WALK_SPEED_METERS_PER_SECOND = 0.52;
+export const G1_ESTIMATED_FAST_STEP_SPEED_METERS_PER_SECOND = 0.503;
+export const G1_FAST_STEP_STARTUP_DISTANCE_LOSS_METERS = 0.256;
+export const G1_ESTIMATED_SIDESTEP_LEFT_SPEED_METERS_PER_SECOND = 0.19;
+export const G1_ESTIMATED_SIDESTEP_RIGHT_SPEED_METERS_PER_SECOND = 0.13;
+export const G1_ESTIMATED_TURN_RATE_RAD_PER_SECOND = 0.5;
 export const G1_COMMANDS = Object.freeze(commandGroups.flat());
 export const G1_EXECUTABLE_COMMANDS = Object.freeze(
   G1_COMMANDS.filter((entry) => (
@@ -458,12 +428,26 @@ function estimatedLegacyCommandDuration(node) {
   if (node.method === 'wait') return first;
   if (node.method.endsWith('time')) return first;
   if (['walk', 'backward', 'slowwalk', 'fastwalk'].includes(node.method)) {
-    const speed = node.method.startsWith('slow') ? 0.2 : node.method.startsWith('fast') ? 0.8 : 0.4;
-    return first * 0.345 / speed;
+    if (node.method === 'fastwalk') {
+      return (
+        first * G1_NOMINAL_STEP_METERS + G1_FAST_STEP_STARTUP_DISTANCE_LOSS_METERS
+      ) / G1_ESTIMATED_FAST_STEP_SPEED_METERS_PER_SECOND;
+    }
+    const speed = node.method === 'backward'
+      ? G1_ESTIMATED_BACKWARD_SPEED_METERS_PER_SECOND
+      : node.method === 'slowwalk'
+        ? G1_ESTIMATED_SLOW_WALK_SPEED_METERS_PER_SECOND
+        : G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND;
+    return first * G1_NOMINAL_STEP_METERS / speed;
   }
-  if (node.method === 'sidestep') return second * 0.345 / 0.2;
-  if (node.method === 'turn') return (second * Math.PI / 180) / 0.6;
-  if (node.method === 'turn_around_180') return Math.PI / 0.6;
+  if (node.method === 'sidestep') {
+    const speed = first === 'left'
+      ? G1_ESTIMATED_SIDESTEP_LEFT_SPEED_METERS_PER_SECOND
+      : G1_ESTIMATED_SIDESTEP_RIGHT_SPEED_METERS_PER_SECOND;
+    return second * G1_NOMINAL_STEP_METERS / speed;
+  }
+  if (node.method === 'turn') return (second * Math.PI / 180) / G1_ESTIMATED_TURN_RATE_RAD_PER_SECOND;
+  if (node.method === 'turn_around_180') return Math.PI / G1_ESTIMATED_TURN_RATE_RAD_PER_SECOND;
   if (node.method === 'hold_arm') return Math.max(2, second);
   if (node.method === 'arm_action') return 2;
   if (node.method === 'pose') return second;

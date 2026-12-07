@@ -27,7 +27,6 @@ MAX_NAVIGATION_PREVIEW_POINTS = 50_000
 MAX_SCAN_POINTS = 300_000
 REQUIRED_LOCOMOTION_OWNERS = {
     "nav2_via_legacy_sdk",
-    "nav2_via_duet_controller",
     "nav2_via_active_backend_controller",
 }
 

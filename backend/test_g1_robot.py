@@ -926,8 +926,17 @@ class G1RobotProgramTests(unittest.TestCase):
                 result = g1_robot.execute_robot_program("robot.turn_around_180()")
             self.assertEqual(move.call_count, 1)
             self.assertEqual(move.call_args.args[:3], (0, 0, 0.6))
-            self.assertAlmostEqual(move.call_args.args[3], 3.141592653589793 / 0.6)
+            self.assertAlmostEqual(move.call_args.args[3], 3.141592653589793 / 0.5)
             self.assertEqual(result["status"], "completed")
+
+            with patch.object(
+                g1_robot,
+                "_move",
+                return_value=(None, (0.0, 0.0, 0.0)),
+            ) as move:
+                g1_robot.execute_robot_program('robot.turn("right", 90)')
+            self.assertEqual(move.call_args.args[:3], (0, 0, -0.6))
+            self.assertAlmostEqual(move.call_args.args[3], (3.141592653589793 / 2) / 0.5)
         finally:
             g1_robot._client = original_client
 
@@ -1754,14 +1763,19 @@ class G1RobotProgramTests(unittest.TestCase):
         )
         self.assertEqual(client.fsm_requests, [500])
         self.assertEqual(moves[0][:3], (0.4, 0, 0))
-        self.assertAlmostEqual(moves[0][3], 1.725)
+        self.assertAlmostEqual(moves[0][3], 2 * g1_robot._STEP_METERS / 0.27)
         self.assertAlmostEqual(moves[1][2], -0.6)
 
-    def test_step_count_durations_use_measured_345mm_step_estimate(self):
+    def test_step_count_durations_use_provisional_measured_motion_rates(self):
         speed_durations = [
-            ("robot.walk(1)", 0.4, 0.8625),
-            ("robot.slowwalk(1)", 0.2, 1.725),
-            ("robot.fastwalk(1)", 0.8, 0.43125),
+            ("robot.walk(1)", 0.4, g1_robot._STEP_METERS / 0.27),
+            ("robot.backward(1)", -0.4, g1_robot._STEP_METERS / 0.29),
+            ("robot.slowwalk(1)", 0.2, g1_robot._STEP_METERS / 0.12),
+            (
+                "robot.fastwalk(1)",
+                0.8,
+                (g1_robot._STEP_METERS + 0.256) / 0.503,
+            ),
         ]
         for code, speed, duration in speed_durations:
             with self.subTest(code=code):
@@ -1775,9 +1789,10 @@ class G1RobotProgramTests(unittest.TestCase):
                 command = parse_robot_program(f'robot.sidestep("{direction}", 3)')[0]
                 self.assertEqual(command["direction"], direction)
                 self.assertEqual(command["steps"], 3)
+                expected_speed = 0.19 if direction == "left" else 0.13
                 self.assertAlmostEqual(
                     g1_robot._estimated_duration(command),
-                    3 * g1_robot._STEP_METERS / 0.2,
+                    3 * g1_robot._STEP_METERS / expected_speed,
                 )
 
         self.assertEqual(parse_robot_program('robot.sidestep("left")')[0]["steps"], 1)
@@ -1804,7 +1819,7 @@ class G1RobotProgramTests(unittest.TestCase):
             g1_robot._client = original_client
 
         self.assertEqual(moves[0][:3], (0, -0.2, 0))
-        self.assertAlmostEqual(moves[0][3], 3 * g1_robot._STEP_METERS / 0.2)
+        self.assertAlmostEqual(moves[0][3], 3 * g1_robot._STEP_METERS / 0.13)
 
     def test_robot_program_dispatches_stand_to_the_sdk_ready_fsm(self):
         class FakeLocoClient:
@@ -1890,6 +1905,18 @@ class G1RobotProgramTests(unittest.TestCase):
             self.assertEqual(started_at.utcoffset().total_seconds(), 0)
             self.assertEqual(completed_at.utcoffset().total_seconds(), 0)
             self.assertLessEqual(started_at, completed_at)
+
+            with patch.object(g1_robot._stop_requested, "wait", return_value=False):
+                sequence = g1_robot.execute_robot_program(
+                    "robot.wait(1)\nrobot.wait(2)",
+                    include_command_events=True,
+                )
+            sequence_events = sequence["command_events"]
+            self.assertEqual([item["index"] for item in sequence_events], [1, 2])
+            self.assertLessEqual(
+                g1_robot.datetime.fromisoformat(sequence_events[0]["completed_at"]),
+                g1_robot.datetime.fromisoformat(sequence_events[1]["started_at"]),
+            )
         finally:
             g1_robot._client = original_client
 

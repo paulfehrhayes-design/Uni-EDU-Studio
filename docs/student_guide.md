@@ -12,7 +12,6 @@ This is the easiest way to use the robot coding app.
 ## 2. Choose a tab
 You will see tabs like:
 - Blocks
-- Camera Motion Tracker
 - IDE
 
 For beginners, start with `Blocks`.
@@ -98,7 +97,7 @@ robot.arm_action("hands up")
 
 The available preset names are: `release arm`, `two-hand kiss`, `left kiss`, `right kiss`, `hands up`, `clap`, `high five`, `hug`, `heart`, `right heart`, `reject`, `right hand up`, `x-ray`, `face wave`, `high wave`, and `shake hand`.
 
-`wait(seconds)` pauses a v1 program for 1 to 10 whole seconds. Walking step counts are whole numbers from 1 to 20. Neither v1 nor DUET v2 has an aggregate program-duration cap. Their individual command durations remain bounded; each loop allows up to 20 repetitions and programs allow up to 400 expanded commands (v1 counts the maximum execution path).
+`wait(seconds)` pauses a program for 1 to 10 whole seconds. Walking step counts are whole numbers from 1 to 20. Programs have no aggregate duration cap; each loop allows up to 20 repetitions and programs allow up to 400 expanded commands (the maximum execution path is counted).
 
 Arm presets:
 - Release arm: relax the arms.

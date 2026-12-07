@@ -7,7 +7,6 @@ import {
   Plus, RotateCcw,
 } from 'lucide-react';
 import { buildG1SimulationFrames, G1_EDU_23_ENV } from '../sim/g1Edu23Env';
-import { simulateDuetG1Edu23Program } from '../sim/duetG1Edu23Env';
 import {
   clampMujocoJointAngle, composeMujocoJointQuaternion, convertMujocoAxisToView, getMujocoJointAngle,
 } from '../sim/g1MeshRigAxes.js';
@@ -562,6 +561,8 @@ function setWaypointMarkerDragging(marker, isDragging) {
   marker.userData.ring.material.opacity = isDragging ? 1 : 0.82;
 }
 
+// Shared by the simulator and the Legacy arm preview.
+// eslint-disable-next-line react-refresh/only-export-components
 export async function loadG1MeshRig({
   modelPath = '/g1/g1.xml',
   meshPath = '/g1/meshes',
@@ -692,7 +693,7 @@ export async function loadG1MeshRig({
   return { robot, joints };
 }
 
-export default function G1Simulation3D({ code, simulatorState, controllerVersion = 'legacy', recordedMotionPreview = null, armTrajectoryFrames = null, armEditorMode = false, onArmJointDrag, sharedMotions = EMPTY_SHARED_MOTIONS, obstacles = [], waypoints = [], onObstacleChange, onObstacleSelect, onWaypointChange, isWaypointPlacementEnabled = false, onWaypointPlace, isPlaying = false, playbackSpeed = 1, playbackProgress = 0, gridSize = 20, onPlaybackProgress, onPlaybackToggle, onPlaybackReset, onPlaybackSpeedChange, workspacePanelRef }) {
+export default function G1Simulation3D({ code, simulatorState, recordedMotionPreview = null, armTrajectoryFrames = null, armEditorMode = false, onArmJointDrag, sharedMotions = EMPTY_SHARED_MOTIONS, obstacles = [], waypoints = [], onObstacleChange, onObstacleSelect, onWaypointChange, isWaypointPlacementEnabled = false, onWaypointPlace, isPlaying = false, playbackSpeed = 1, playbackProgress = 0, gridSize = 20, onPlaybackProgress, onPlaybackToggle, onPlaybackReset, onPlaybackSpeedChange, workspacePanelRef }) {
   const mountRef = useRef(null);
   const sceneRef = useRef(null);
   const rendererRef = useRef(null);
@@ -919,14 +920,12 @@ export default function G1Simulation3D({ code, simulatorState, controllerVersion
       }))
       : recordedMotionPreview
       ? buildG1RecordedArmMotionFrames(recordedMotionPreview)
-      : controllerVersion === 'duet'
-        ? simulateDuetG1Edu23Program(code)
-        : buildG1SimulationFrames(code, {
-          obstacles,
-          challenge: simulatorState?.goal ? { goal: simulatorState.goal } : null,
-          sharedMotions,
-        });
-  }, [armTrajectoryFrames, code, controllerVersion, obstacles, recordedMotionPreview, sharedMotions, simulatorState?.goal]);
+      : buildG1SimulationFrames(code, {
+        obstacles,
+        challenge: simulatorState?.goal ? { goal: simulatorState.goal } : null,
+        sharedMotions,
+      });
+  }, [armTrajectoryFrames, code, obstacles, recordedMotionPreview, sharedMotions, simulatorState?.goal]);
 
   useEffect(() => {
     const group = obstacleGroupRef.current;

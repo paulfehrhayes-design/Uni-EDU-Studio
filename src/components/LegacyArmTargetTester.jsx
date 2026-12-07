@@ -200,7 +200,7 @@ export default function LegacyArmTargetTester({
         Legacy Arm SDK target tester
       </h3>
       <p className="mt-1 text-xs text-amber-900">
-        Teacher-only physical test using <code>rt/arm_sdk</code> (not DUET or <code>rt/lowcmd</code>).
+        Teacher-only physical test using <code>rt/arm_sdk</code>, separate from the locomotion low-level command channel.
         Create and test a custom sequence of up to {MAX_TARGETS} waypoints. A complete motion runs in order under one arm-SDK session.
         Motions stay out of IDE and Blocks until tested, physically reviewed, and approved.
       </p>

@@ -203,7 +203,6 @@ def validate_pointcloud_timestamp(
 def controller_ownership_ready(owner: str, confirmed: bool, bridge_verified: bool = False) -> bool:
     return owner in {
         "nav2_via_legacy_sdk",
-        "nav2_via_duet_controller",
         "nav2_via_active_backend_controller",
     } and confirmed is True and bridge_verified is True
 

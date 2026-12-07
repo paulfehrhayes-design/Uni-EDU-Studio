@@ -1,4 +1,3 @@
-import { getDuetArmCatalog } from './duetArmCatalog.js';
 import { G1_MODEL_INFO } from './g1ModelRuntime.js';
 
 export const G1_RECORDING_FORMAT = 'uni-edu-studio/g1-motion-recording';
@@ -7,16 +6,15 @@ export const G1_RECORDING_SCHEMA_VERSION = 1;
 
 function getRecordingJointNames(recording) {
   if (Array.isArray(recording?.joint_names)) return recording.joint_names;
-  return getDuetArmCatalog().jointOrder;
+  return G1_MODEL_INFO.joints;
 }
 
 function validateRecording(recording) {
   const jointNames = getRecordingJointNames(recording);
   const knownJoints = new Set(G1_MODEL_INFO.joints);
-  const controllerVersion = recording?.controller_version ?? 'duet';
+  const controllerVersion = recording?.controller_version ?? 'legacy';
   const captureType = recording?.capture_type ?? 'motion';
-  const duetJointNames = getDuetArmCatalog().jointOrder;
-  if (!['legacy', 'duet'].includes(controllerVersion)) {
+  if (controllerVersion !== 'legacy') {
     throw new Error('Recorded motion controller version is unsupported.');
   }
   if (!['motion', 'position_calibration'].includes(captureType)) {
@@ -28,14 +26,9 @@ function validateRecording(recording) {
   const hasLegacyLayout = jointNames.length === 23
     && new Set(jointNames).size === knownJoints.size
     && jointNames.every((name) => knownJoints.has(name));
-  const hasDuetLayout = jointNames.length === duetJointNames.length
-    && jointNames.every((name, index) => name === duetJointNames[index]);
-  const isValidJointLayout = captureType === 'position_calibration'
-    ? hasLegacyLayout || (controllerVersion === 'duet' && hasDuetLayout)
-    : controllerVersion === 'legacy' ? hasLegacyLayout : hasDuetLayout;
   if (
     new Set(jointNames).size !== jointNames.length
-    || !isValidJointLayout
+    || !hasLegacyLayout
   ) {
     throw new Error('Recorded motion joint names do not match the supported G1 model.');
   }
@@ -65,7 +58,7 @@ function validateRecording(recording) {
     }
     previousTime = frame.time;
   });
-  if (recording.command_events !== undefined) {
+  if (recording.command_events !== undefined && recording.command_events !== null) {
     validateCommandEvents(recording.command_events, controllerVersion, captureType);
   }
   return jointNames;
@@ -91,6 +84,8 @@ function validateCommandEvents(events, controllerVersion, captureType) {
       || Array.isArray(event.command)
       || typeof event.command.method !== 'string'
       || !event.command.method
+      || typeof event.started_at !== 'string'
+      || typeof event.completed_at !== 'string'
       || !Number.isFinite(startedAt)
       || !Number.isFinite(completedAt)
       || completedAt < startedAt
@@ -160,7 +155,7 @@ function isValidBasePose(pose) {
 
 export function buildG1MotionRecordingExport(recording) {
   const jointNames = validateRecording(recording);
-  const controllerVersion = recording.controller_version ?? 'duet';
+  const controllerVersion = recording.controller_version ?? 'legacy';
   const captureType = recording.capture_type ?? 'motion';
   const commandEvents = recording.command_events || [];
   return {
@@ -169,13 +164,10 @@ export function buildG1MotionRecordingExport(recording) {
     robot_model: 'unitree_g1_23dof',
     model_dof: 23,
     recorded_dof: jointNames.length,
-    controller: controllerVersion === 'legacy' ? 'legacy_sdk' : 'duet_v2',
+    controller: 'legacy_sdk',
     controller_version: controllerVersion,
     capture_type: captureType,
-    measurement_source: controllerVersion === 'legacy'
-      || (captureType === 'position_calibration' && jointNames.length === 23)
-      ? 'ros:/joint_states'
-      : 'duet_status:measuredJoints',
+    measurement_source: 'ros:/joint_states',
     name: recording.name,
     command: recording.command || '',
     joint_names: [...jointNames],

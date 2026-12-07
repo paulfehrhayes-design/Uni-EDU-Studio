@@ -4,9 +4,15 @@ import { readFileSync } from 'node:fs';
 import {
   flattenG1Commands,
   G1_COMMANDS,
-  G1_NOMINAL_LATERAL_METERS_PER_SECOND,
   G1_NOMINAL_STEP_METERS,
-  G1_NOMINAL_TURN_RATE_RAD_PER_SECOND,
+  G1_ESTIMATED_BACKWARD_SPEED_METERS_PER_SECOND,
+  G1_ESTIMATED_FAST_STEP_SPEED_METERS_PER_SECOND,
+  G1_ESTIMATED_FAST_WALK_SPEED_METERS_PER_SECOND,
+  G1_FAST_STEP_STARTUP_DISTANCE_LOSS_METERS,
+  G1_ESTIMATED_SIDESTEP_LEFT_SPEED_METERS_PER_SECOND,
+  G1_ESTIMATED_SIDESTEP_RIGHT_SPEED_METERS_PER_SECOND,
+  G1_ESTIMATED_SLOW_WALK_SPEED_METERS_PER_SECOND,
+  G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND,
   parseG1Program,
 } from './g1Commands.js';
 import { parseG1Urdf, G1_MODEL_INFO } from './g1ModelRuntime.js';
@@ -80,24 +86,31 @@ test('planner simulation reaches fractional waypoint coordinates exactly', () =>
   assert.ok(finalFrame.path.some((point) => point.x === 4.75 && point.y === 3.5));
 });
 
-test('simulation movement distance and timing match SDK velocity command estimates', () => {
+test('simulation movement reflects calibrated speeds and nominal step distances', () => {
   const scenarios = [
-    { code: 'robot.walk(2)', distance: 0.69, seconds: 1.725 },
-    { code: 'robot.slowwalk(2)', distance: 0.69, seconds: 3.45 },
-    { code: 'robot.fastwalk(2)', distance: 0.69, seconds: 0.8625 },
-    { code: 'robot.walktime(2)', distance: 0.8, seconds: 2 },
-    { code: 'robot.slowwalktime(2)', distance: 0.4, seconds: 2 },
-    { code: 'robot.fastwalktime(2)', distance: 1.6, seconds: 2 },
+    { code: 'robot.walk(2)', distance: 0.69, seconds: 0.69 / G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND },
+    { code: 'robot.backward(2)', distance: -0.69, seconds: 0.69 / G1_ESTIMATED_BACKWARD_SPEED_METERS_PER_SECOND },
+    { code: 'robot.slowwalk(2)', distance: 0.69, seconds: 0.69 / G1_ESTIMATED_SLOW_WALK_SPEED_METERS_PER_SECOND },
+    {
+      code: 'robot.fastwalk(2)',
+      distance: 0.69,
+      seconds: (0.69 + G1_FAST_STEP_STARTUP_DISTANCE_LOSS_METERS)
+        / G1_ESTIMATED_FAST_STEP_SPEED_METERS_PER_SECOND,
+    },
+    { code: 'robot.walktime(2)', distance: 2 * G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND, seconds: 2 },
+    { code: 'robot.backwardtime(2)', distance: -2 * G1_ESTIMATED_BACKWARD_SPEED_METERS_PER_SECOND, seconds: 2 },
+    { code: 'robot.slowwalktime(2)', distance: 2 * G1_ESTIMATED_SLOW_WALK_SPEED_METERS_PER_SECOND, seconds: 2 },
+    { code: 'robot.fastwalktime(2)', distance: 2 * G1_ESTIMATED_FAST_WALK_SPEED_METERS_PER_SECOND, seconds: 2 },
   ];
 
   scenarios.forEach(({ code, distance, seconds }) => {
     const finalFrame = buildG1SimulationFrames(code).at(-1);
-    assert.ok(Math.abs(finalFrame.x - distance) < 1e-9, `${code} distance should match the SDK estimate`);
+    assert.ok(Math.abs(finalFrame.x - distance) < 1e-9, `${code} distance should match the calibration estimate`);
     assert.ok(Math.abs(finalFrame.time - seconds) < 1e-9, `${code} duration should match the SDK estimate`);
   });
 });
 
-test('legacy turns preserve requested degrees, direction, and nominal duration at command bounds', () => {
+test('legacy turns preserve requested degrees, direction, and calibrated duration at command bounds', () => {
   for (const degrees of [5, 15, 37.25, 45, 90, 180]) {
     for (const direction of ['left', 'right']) {
       const sign = direction === 'left' ? 1 : -1;
@@ -106,7 +119,7 @@ test('legacy turns preserve requested degrees, direction, and nominal duration a
 
       assert.ok(Math.abs(frame.heading - expectedHeading) < 1e-9, `${direction} ${degrees}° heading`);
       assert.ok(
-        Math.abs(frame.time - (degrees * Math.PI / 180) / G1_NOMINAL_TURN_RATE_RAD_PER_SECOND) < 1e-9,
+        Math.abs(frame.time - (degrees * Math.PI / 180) / 0.5) < 1e-9,
         `${direction} ${degrees}° duration`,
       );
     }
@@ -114,17 +127,30 @@ test('legacy turns preserve requested degrees, direction, and nominal duration a
 
   const around = buildG1SimulationFrames('robot.turn_around_180()').at(-1);
   assert.equal(around.heading, 180);
-  assert.ok(Math.abs(around.time - Math.PI / G1_NOMINAL_TURN_RATE_RAD_PER_SECOND) < 1e-9);
+  assert.ok(Math.abs(around.time - Math.PI / 0.5) < 1e-9);
 });
 
-test('legacy sidestep distance and duration use the same nominal step and lateral speed as the SDK mapping', () => {
-  for (const [direction, sign] of [['left', 1], ['right', -1]]) {
+test('legacy turn aliases use the calibrated rate for angle and duration', () => {
+  const left = buildG1SimulationFrames('robot.turnLeft(90)').at(-1);
+  const right = buildG1SimulationFrames('robot.turnRight(90)').at(-1);
+
+  assert.equal(left.heading, 90);
+  assert.equal(right.heading, 270);
+  assert.ok(Math.abs(left.time - Math.PI / 2 / 0.5) < 1e-9);
+  assert.ok(Math.abs(right.time - Math.PI / 2 / 0.5) < 1e-9);
+});
+
+test('legacy sidestep distance and duration use direction-specific calibration estimates', () => {
+  for (const [direction, sign, speed] of [
+    ['left', 1, G1_ESTIMATED_SIDESTEP_LEFT_SPEED_METERS_PER_SECOND],
+    ['right', -1, G1_ESTIMATED_SIDESTEP_RIGHT_SPEED_METERS_PER_SECOND],
+  ]) {
     for (const steps of [1, 3]) {
       const frame = buildG1SimulationFrames(`robot.sidestep("${direction}", ${steps})`).at(-1);
       assert.ok(Math.abs(frame.x) < 1e-9);
       assert.ok(Math.abs(frame.y - sign * steps * G1_NOMINAL_STEP_METERS) < 1e-9);
       assert.ok(
-        Math.abs(frame.time - (steps * G1_NOMINAL_STEP_METERS) / G1_NOMINAL_LATERAL_METERS_PER_SECOND) < 1e-9,
+        Math.abs(frame.time - (steps * G1_NOMINAL_STEP_METERS) / speed) < 1e-9,
       );
       assert.equal(frame.heading, 0);
     }
@@ -132,12 +158,13 @@ test('legacy sidestep distance and duration use the same nominal step and latera
 });
 
 test('simulator sequential turn composition and translation stay in meter-scale grid coordinates', () => {
-  const oneMeter = buildG1SimulationFrames('robot.walktime(2.5)').at(-1);
+  const oneMeterSeconds = 1 / G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND;
+  const oneMeter = buildG1SimulationFrames(`robot.walktime(${oneMeterSeconds})`).at(-1);
   assert.ok(Math.abs(oneMeter.x - 1) < 1e-9);
   assert.ok(Math.abs(oneMeter.y) < 1e-9);
 
   const mixed = buildG1SimulationFrames(
-    'robot.turn("left", 90)\nrobot.turn("right", 45)\nrobot.walktime(2.5)',
+    `robot.turn("left", 90)\nrobot.turn("right", 45)\nrobot.walktime(${oneMeterSeconds})`,
   ).at(-1);
   assert.ok(Math.abs(mixed.heading - 45) < 1e-9);
   assert.ok(Math.abs(mixed.x - Math.SQRT1_2) < 0.001);

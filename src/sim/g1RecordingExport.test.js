@@ -4,33 +4,32 @@ import {
   buildG1MotionRecordingExport,
   buildG1MotionRecordingsExport,
 } from './g1RecordingExport.js';
-import { getDuetArmCatalog } from './duetArmCatalog.js';
 import { G1_MODEL_INFO } from './g1ModelRuntime.js';
 
 const makeRecording = (overrides = {}) => ({
   name: 'Measured wave',
-  controller_version: 'duet',
-  command: 'duet.wave_right("mid", 1.5)',
-  joint_names: getDuetArmCatalog().jointOrder,
+  controller_version: 'legacy',
+  command: 'robot.arm_action("hands up")',
+  joint_names: [...G1_MODEL_INFO.joints],
   captured_at: '2026-03-01T10:00:00Z',
   frames: [
-    { time: 0, joints: Array(10).fill(0) },
-    { time: 0.1, joints: Array(10).fill(0.1) },
+    { time: 0, joints: Array(23).fill(0) },
+    { time: 0.1, joints: Array(23).fill(0.1) },
   ],
   ...overrides,
 });
 
-test('portable DUET export records controller, joint order, units, command, and samples', () => {
+test('portable Legacy export records controller, joint order, units, command, and samples', () => {
   const exported = buildG1MotionRecordingExport(makeRecording());
 
   assert.equal(exported.format, 'uni-edu-studio/g1-motion-recording');
   assert.equal(exported.version, 1);
   assert.equal(exported.robot_model, 'unitree_g1_23dof');
-  assert.equal(exported.controller, 'duet_v2');
-  assert.equal(exported.measurement_source, 'duet_status:measuredJoints');
+  assert.equal(exported.controller, 'legacy_sdk');
+  assert.equal(exported.measurement_source, 'ros:/joint_states');
   assert.deepEqual(exported.units, { time: 'seconds', joint_position: 'radians' });
-  assert.deepEqual(exported.joint_names, getDuetArmCatalog().jointOrder);
-  assert.deepEqual(exported.frames[1], { time_s: 0.1, positions_rad: Array(10).fill(0.1) });
+  assert.deepEqual(exported.joint_names, G1_MODEL_INFO.joints);
+  assert.deepEqual(exported.frames[1], { time_s: 0.1, positions_rad: Array(23).fill(0.1) });
 });
 
 test('portable legacy export preserves all 23 named joint positions', () => {
@@ -66,8 +65,8 @@ test('position calibration export preserves timestamped TF pose with joint sampl
     capture_type: 'position_calibration',
     command: '90 degree left turn',
     frames: [
-      { time: 0, joints: Array(10).fill(0), pose },
-      { time: 0.1, joints: Array(10).fill(0.1), pose: { ...pose, x: 1.3, timestamp: '2026-03-01T10:00:00.1Z' } },
+      { time: 0, joints: Array(23).fill(0), pose },
+      { time: 0.1, joints: Array(23).fill(0.1), pose: { ...pose, x: 1.3, timestamp: '2026-03-01T10:00:00.1Z' } },
     ],
   }));
 
@@ -87,8 +86,8 @@ test('position calibration export preserves timestamped TF pose with joint sampl
   assert.throws(() => buildG1MotionRecordingExport(makeRecording({
     capture_type: 'position_calibration',
     frames: [
-      { time: 0, joints: Array(10).fill(0) },
-      { time: 0.1, joints: Array(10).fill(0.1) },
+      { time: 0, joints: Array(23).fill(0) },
+      { time: 0.1, joints: Array(23).fill(0.1) },
     ],
   })), /sample 1 is invalid/);
 });
@@ -127,14 +126,14 @@ test('Legacy position export preserves ordered command event boundaries', () => 
     completed_at: '2026-03-01T10:00:01.010Z',
   }]);
   assert.throws(() => buildG1MotionRecordingExport(makeRecording({
-    controller_version: 'duet',
+    controller_version: 'unsupported',
     command_events: [{
       index: 1,
       command: { method: 'turn' },
       started_at: '2026-03-01T10:00:00Z',
       completed_at: '2026-03-01T10:00:01Z',
     }],
-  })), /only supported for Legacy position calibration/);
+  })), /controller version is unsupported/);
 });
 
 test('legacy position export preserves timestamped LowState motor and IMU measurements', () => {
@@ -201,7 +200,7 @@ test('legacy position export preserves timestamped LowState motor and IMU measur
   });
 });
 
-test('DUET position calibration exports all 23 ROS-measured joints', () => {
+test('Legacy position calibration exports all 23 ROS-measured joints', () => {
   const names = [...G1_MODEL_INFO.joints];
   const pose = {
     frame_id: 'odom',
@@ -223,7 +222,7 @@ test('DUET position calibration exports all 23 ROS-measured joints', () => {
     ],
   }));
 
-  assert.equal(exported.controller, 'duet_v2');
+  assert.equal(exported.controller, 'legacy_sdk');
   assert.equal(exported.measurement_source, 'ros:/joint_states');
   assert.equal(exported.recorded_dof, 23);
   assert.deepEqual(exported.joint_names, names);
@@ -269,7 +268,7 @@ test('position calibration exports support the 30 Hz thirty-minute sample limit'
   };
   const frames = Array.from({ length: 54001 }, (_, index) => ({
     time: index / 30,
-    joints: Array(10).fill(0),
+    joints: Array(23).fill(0),
     pose,
   }));
   assert.equal(buildG1MotionRecordingExport(makeRecording({
@@ -278,13 +277,13 @@ test('position calibration exports support the 30 Hz thirty-minute sample limit'
   })).frames.length, 54001);
   assert.throws(() => buildG1MotionRecordingExport(makeRecording({
     capture_type: 'position_calibration',
-    frames: [...frames, { time: 1800.1, joints: Array(10).fill(0), pose }],
+    frames: [...frames, { time: 1800.1, joints: Array(23).fill(0), pose }],
   })), /2 to 54001 samples/);
   assert.throws(() => buildG1MotionRecordingExport(makeRecording({
     capture_type: 'position_calibration',
     frames: [
-      { time: 0, joints: Array(10).fill(0), pose },
-      { time: 1800.001, joints: Array(10).fill(0), pose },
+      { time: 0, joints: Array(23).fill(0), pose },
+      { time: 1800.001, joints: Array(23).fill(0), pose },
     ],
   })), /sample 2 is invalid/);
 });

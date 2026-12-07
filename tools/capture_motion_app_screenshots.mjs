@@ -74,7 +74,7 @@ const captureElement = async (page, locator, outputPath) => {
 const browser = await chromium.launch({ headless: true });
 
 try {
-  for (const version of ['legacy', 'duet']) {
+  for (const version of ['legacy']) {
     const activities = library.filter((entry) => (
       entry.controller_version === version && shouldCapture(version, entry.name)
     ));
@@ -180,7 +180,7 @@ try {
   await browser.close();
 }
 
-for (const version of ['legacy', 'duet']) {
+for (const version of ['legacy']) {
   const entries = library.filter((entry) => entry.controller_version === version);
   for (const entry of entries) {
     for (const view of ['blocks', 'ide']) {
