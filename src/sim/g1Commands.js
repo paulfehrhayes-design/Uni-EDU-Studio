@@ -134,6 +134,9 @@ const ARM_PRESETS = [
 const ARM_HOLD_PRESETS = ARM_PRESETS.filter(([, preset]) => (
   !['release arm', 'clap', 'face wave', 'high wave', 'shake hand'].includes(preset)
 ));
+export const G1_ARM_HOLD_PRESETS = Object.freeze(
+  ARM_HOLD_PRESETS.map(([, preset]) => preset),
+);
 const commandGroups = [
   [
     command('stand', 'Stand / ready', 'Basics', 'Stand ready to move.'),

@@ -1751,6 +1751,7 @@ class ServerClassroomTests(unittest.TestCase):
                 "transition_seconds": None,
                 "hold_seconds": request.hold_seconds,
                 "hold_seconds_by_target": None,
+                "trajectory_profile": "smoothstep",
                 "confirm_robot_stationary": True,
                 "confirm_arm_area_clear": True,
                 "include_recording": True,

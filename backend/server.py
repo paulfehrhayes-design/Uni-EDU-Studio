@@ -4399,6 +4399,8 @@ def _normalize_arm_workspace_ending(workspace: dict) -> None:
 def _normalize_arm_workspace_type(workspace: dict) -> None:
     if not isinstance(workspace, dict):
         return
+    trajectory_profile = workspace.get("trajectory_profile", "smoothstep")
+    peak_speed_multiplier = 1.5 if trajectory_profile == "smoothstep" else 1.0
     motion_type = workspace.get("motion_type")
     if motion_type is None:
         keyframes = workspace.get("keyframes")
@@ -4419,7 +4421,7 @@ def _normalize_arm_workspace_type(workspace: dict) -> None:
                 max(
                     abs(float(value) - default_value)
                     for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
-                ) / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+                ) * peak_speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
             )
             current = workspace.get("return_transition_seconds")
             if current is None:
@@ -4436,6 +4438,10 @@ def _validate_arm_workspace(workspace: dict) -> None:
         raise HTTPException(status_code=400, detail="Arm workspace ID is invalid.")
     if not isinstance(name, str) or not name.strip() or len(name) > 120:
         raise HTTPException(status_code=400, detail="Arm workspace name must contain 1 to 120 characters.")
+    trajectory_profile = workspace.get("trajectory_profile", "smoothstep")
+    if not isinstance(trajectory_profile, str) or trajectory_profile not in {"smoothstep", "recorded_linear"}:
+        raise HTTPException(status_code=400, detail="Arm workspace trajectory profile is unsupported.")
+    peak_speed_multiplier = 1.5 if trajectory_profile == "smoothstep" else 1.0
     catalog_source = workspace.get("catalog_source")
     if catalog_source is not None and (
         not isinstance(catalog_source, dict)
@@ -4470,7 +4476,7 @@ def _validate_arm_workspace(workspace: dict) -> None:
             max(
                 abs(value - default_value)
                 for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
-            ) / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+            ) * peak_speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
         )
     if (
         isinstance(return_duration, bool)
@@ -4539,7 +4545,7 @@ def _validate_arm_workspace(workspace: dict) -> None:
         minimum = max(
             abs(target[joint_index] - previous_target[joint_index])
             for joint_index in range(len(ARM_JOINT_NAMES))
-        ) / MAX_JOINT_SPEED_RAD_PER_SECOND
+        ) * peak_speed_multiplier / MAX_JOINT_SPEED_RAD_PER_SECOND
         if float(transition) + 1e-9 < minimum:
             raise HTTPException(
                 status_code=400,
@@ -4563,7 +4569,7 @@ def _validate_arm_workspace(workspace: dict) -> None:
         max(
             abs(previous_target[joint_index] - default_value)
             for joint_index, default_value in enumerate(DEFAULT_ARM_POSE_RAD)
-        ) / MAX_JOINT_SPEED_RAD_PER_SECOND,
+        ) * peak_speed_multiplier / MAX_JOINT_SPEED_RAD_PER_SECOND,
     )
     if float(return_duration) + 1e-9 < return_minimum:
         raise HTTPException(
@@ -4638,6 +4644,7 @@ def _arm_workspace_motion_signature(workspace: dict) -> tuple:
         workspace.get("ending"),
         workspace.get("return_transition_seconds"),
         workspace.get("catalog_source"),
+        workspace.get("trajectory_profile", "smoothstep"),
     )
 
 
@@ -5160,6 +5167,9 @@ def run_legacy_arm_target_test(
             )
             expected_holds = [frame["hold_seconds"] for frame in trajectory["keyframes"]]
             final_target = trajectory["keyframes"][-1]["target_rad"]
+            speed_multiplier = (
+                1.5 if trajectory.get("trajectory_profile", "smoothstep") == "smoothstep" else 1.0
+            )
             if trajectory.get("motion_type") == "gesture":
                 first_target = trajectory["keyframes"][0]["target_rad"]
                 wrap_duration = max(
@@ -5167,7 +5177,7 @@ def run_legacy_arm_target_test(
                     max(
                         abs(float(value) - float(first_value))
                         for value, first_value in zip(final_target, first_target)
-                    ) / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+                    ) * speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
                 )
                 expected_targets.append(first_target)
                 expected_transitions.append(wrap_duration)
@@ -5179,7 +5189,7 @@ def run_legacy_arm_target_test(
                     max(
                         abs(float(value) - default_value)
                         for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
-                    ) / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+                    ) * speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
                 )
             expected_targets.append(list(DEFAULT_ARM_POSE_RAD))
             expected_transitions.append(return_transition)
@@ -5254,6 +5264,11 @@ def run_legacy_arm_target_test(
                 hold_seconds=request.hold_seconds,
                 transition_seconds=request.transition_seconds,
                 hold_seconds_by_target=request.hold_seconds_by_target,
+                trajectory_profile=(
+                    request.workspace.get("trajectory_profile", "smoothstep")
+                    if request.workspace is not None
+                    else "smoothstep"
+                ),
                 include_recording=True,
                 confirm_robot_stationary=request.confirm_robot_stationary,
                 confirm_arm_area_clear=request.confirm_arm_area_clear,

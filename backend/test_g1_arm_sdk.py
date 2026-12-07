@@ -191,6 +191,65 @@ class G1ArmSdkTests(unittest.TestCase):
             for index in (0, 12, 20, 27, 28, 30)
         ))
 
+    def test_smoothstep_profile_accelerates_and_decelerates_but_recorded_profile_is_linear(self):
+        target = [0.0, 0.0, 0.0, 0.87, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0]
+        target[0] = 0.5
+
+        smooth_controller, smooth_publisher = self.make_controller()
+        smooth_controller.move_to(target, duration_seconds=0.2)
+        smooth_positions = [
+            message.motor_cmd[ARM_MOTOR_INDICES[0]].q
+            for message in smooth_publisher.messages
+        ]
+        smooth_steps = [
+            current - previous
+            for previous, current in zip(smooth_positions, smooth_positions[1:])
+        ]
+        self.assertLess(smooth_steps[0], smooth_steps[1])
+        self.assertLess(smooth_steps[-1], smooth_steps[-2])
+        self.assertAlmostEqual(smooth_positions[-1], target[0])
+
+        linear_controller, linear_publisher = self.make_controller()
+        linear_controller.move_to(target, duration_seconds=0.2, profile="recorded_linear")
+        linear_positions = [
+            message.motor_cmd[ARM_MOTOR_INDICES[0]].q
+            for message in linear_publisher.messages
+        ]
+        linear_steps = [
+            current - previous
+            for previous, current in zip(linear_positions, linear_positions[1:])
+        ]
+        self.assertAlmostEqual(linear_steps[0], linear_steps[-1])
+
+    def test_smoothstep_duration_accounts_for_its_higher_peak_speed(self):
+        controller, publisher = self.make_controller()
+        target = [0.3, 0.0, 0.0, 0.87, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0]
+        with self.assertRaisesRegex(G1ArmSdkError, "at least"):
+            controller.move_to(target, duration_seconds=0.01)
+        self.assertEqual(publisher.messages, [])
+        self.assertEqual(
+            controller.move_to(target, duration_seconds=0.01, profile="recorded_linear"),
+            3 * CONTROL_PERIOD_SECONDS,
+        )
+
+    def test_recorded_profile_calls_sample_callback_at_control_rate(self):
+        controller, publisher = self.make_controller()
+        target = [0.2, 0.0, 0.0, 0.87, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0]
+        samples = []
+
+        duration = controller.move_to(
+            target,
+            duration_seconds=0.02,
+            profile="recorded_linear",
+            on_tick=lambda positions: samples.append(tuple(positions)),
+        )
+
+        self.assertEqual(duration, 5 * CONTROL_PERIOD_SECONDS)
+        self.assertEqual(len(samples), 5)
+        for index, sample in enumerate(samples):
+            self.assertAlmostEqual(sample[0], target[0] * (index + 1) / 5)
+        self.assertEqual(len(publisher.messages), 6)
+
     def test_move_to_honors_a_slower_requested_duration_and_rejects_an_unsafe_short_one(self):
         controller, publisher = self.make_controller()
         target = [0.3, 0.3, 0.3, 1.1, 0.3, 0.3, -0.3, 0.3, 1.1, 0.3]

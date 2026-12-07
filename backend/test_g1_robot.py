@@ -536,9 +536,9 @@ class G1RobotProgramTests(unittest.TestCase):
             def measured_arm_positions(self):
                 return self.position
 
-            def move_to(self, target, stop_requested, duration_seconds):
+            def move_to(self, target, stop_requested, duration_seconds, **options):
                 target = tuple(target)
-                self.moves.append((target, duration_seconds))
+                self.moves.append((target, duration_seconds, options))
                 self.position = target
                 return duration_seconds
 
@@ -570,11 +570,25 @@ class G1RobotProgramTests(unittest.TestCase):
             tuple(target),
             tuple(g1_robot.DEFAULT_ARM_POSE_RAD),
         ])
-        for _, duration in controller.moves:
-            self.assertAlmostEqual(duration, 0.2)
+        self.assertAlmostEqual(controller.moves[0][1], 0.3)
+        self.assertAlmostEqual(controller.moves[1][1], 0.3)
+        self.assertEqual(controller.moves[0][2], {})
         self.assertEqual(controller.holds, [(tuple(target), 0.25)])
         self.assertEqual(result["ending_behavior"], "return_to_default")
         self.assertTrue(controller.released)
+
+        recorded_workspace = {**workspace, "trajectory_profile": "recorded_linear"}
+        recorded_controller = FakeController()
+        g1_robot.execute_approved_arm_workspace(
+            recorded_workspace,
+            recorded_controller,
+            speed_rad_s=3,
+            hold_seconds=0.25,
+            return_to_default=True,
+        )
+        self.assertAlmostEqual(recorded_controller.moves[0][1], 0.2)
+        self.assertAlmostEqual(recorded_controller.moves[1][1], 0.2)
+        self.assertEqual(recorded_controller.moves[0][2], {"profile": "recorded_linear"})
 
     def test_gesture_cycle_count_runs_exact_cycles_then_returns_to_default(self):
         first_target = list(g1_robot.DEFAULT_ARM_POSE_RAD)

@@ -27,6 +27,10 @@ import {
   validateArmMotionWorkspace,
 } from '../sim/g1ArmTrajectory.js';
 import {
+  buildLegacyArmMotionWorkspaces,
+} from '../sim/legacyArmMotionMappings.js';
+import legacyRecordingCollectionUrl from '../../g1-recorded-motions.json?url';
+import {
   clampG1ArmJointPosition,
   G1_ARM_JOINT_LIMITS,
   roundG1ArmJointPosition,
@@ -45,26 +49,43 @@ function resetLifecycle() {
   return { test_status: 'untested', test_evidence: null, approved: false, published_command: null };
 }
 
+function workspaceContentSignature(workspace) {
+  return JSON.stringify([
+    workspace.name,
+    workspace.motion_type,
+    workspace.keyframes.map((frame) => [frame.target_rad, frame.hold_seconds]),
+    workspace.transitions.map((transition) => transition.duration_seconds),
+    workspace.return_transition_seconds,
+    workspace.trajectory_profile,
+    workspace.preview_sample_hz,
+    workspace.ending,
+  ]);
+}
+
 function updateWorkspace(setWorkspace, updater, onRejected) {
   setWorkspace((current) => {
     const updated = updater(current);
-    try {
-      validateArmMotionWorkspace(updated);
-    } catch (error) {
-      queueMicrotask(() => onRejected(`Motion was not changed: ${error.message}`));
-      return current;
+    if (!current.catalog_source) {
+      try {
+        validateArmMotionWorkspace(updated);
+      } catch (error) {
+        queueMicrotask(() => onRejected(`Motion was not changed: ${error.message}`));
+        return current;
+      }
     }
     const sameTrajectory = JSON.stringify([
       current.motion_type,
       current.keyframes,
       current.transitions,
       current.return_transition_seconds,
+      current.trajectory_profile,
       current.ending,
     ]) === JSON.stringify([
       updated.motion_type,
       updated.keyframes,
       updated.transitions,
       updated.return_transition_seconds,
+      updated.trajectory_profile,
       updated.ending,
     ]);
     return {
@@ -81,6 +102,7 @@ function ensureSafeTiming(
   ending,
   returnTransitionSeconds,
   previousKeyframes = keyframes,
+  trajectoryProfile = 'smoothstep',
 ) {
   let previous = DEFAULT_ARM_POSE_RAD;
   const durationByFrameId = new Map(
@@ -103,8 +125,9 @@ function ensureSafeTiming(
         previousDuration,
         previous,
         frame.target_rad,
+        trajectoryProfile,
       )
-      : defaultArmTransitionSeconds(previous, frame.target_rad);
+      : defaultArmTransitionSeconds(previous, frame.target_rad, trajectoryProfile);
     previous = frame.target_rad;
     return {
       ...frame,
@@ -125,7 +148,11 @@ function ensureSafeTiming(
   const previousLastTarget = previousKeyframes.at(-1)?.target_rad || DEFAULT_ARM_POSE_RAD;
   const previousReturnDuration = Number.isFinite(returnTransitionSeconds)
     ? returnTransitionSeconds
-    : defaultArmTransitionSeconds(previousLastTarget, DEFAULT_ARM_POSE_RAD);
+    : defaultArmTransitionSeconds(
+      previousLastTarget,
+      DEFAULT_ARM_POSE_RAD,
+      trajectoryProfile,
+    );
   return {
     keyframes: safeFrames,
     transitions: adjusted.map(({ transition }) => transition),
@@ -135,6 +162,7 @@ function ensureSafeTiming(
       previousReturnDuration,
       lastTarget,
       DEFAULT_ARM_POSE_RAD,
+      trajectoryProfile,
     ),
     ending,
   };
@@ -160,9 +188,14 @@ export default function ArmMotionPlanner({
   onMotionPublished,
   fullPage = false,
 }) {
-  const [workspace, setWorkspace] = useState(() => createArmMotionWorkspace());
+  const [workspace, setWorkspace] = useState(() => ({
+    ...createArmMotionWorkspace(),
+    name: '',
+  }));
   const [numericDrafts, setNumericDrafts] = useState({});
   const [savedWorkspaces, setSavedWorkspaces] = useState([]);
+  const [legacyWorkspaces, setLegacyWorkspaces] = useState([]);
+  const [legacyCatalogError, setLegacyCatalogError] = useState('');
   const [selectedId, setSelectedId] = useState(workspace.keyframes[0].id);
   const [playbackTime, setPlaybackTime] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -172,7 +205,7 @@ export default function ArmMotionPlanner({
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmObserved, setConfirmObserved] = useState(false);
   const [observationNotes, setObservationNotes] = useState('');
-  const fileInputRef = useRef(null);
+  const backupInputRef = useRef(null);
   const lastTickRef = useRef(0);
   const initialWorkspaceRef = useRef(initialWorkspace);
   const workspaceIdRef = useRef(workspace.id);
@@ -187,16 +220,66 @@ export default function ArmMotionPlanner({
     returnFromTarget,
     DEFAULT_ARM_POSE_RAD,
     workspace.return_transition_seconds,
+    workspace.trajectory_profile,
   );
-  const previewFrames = useMemo(() => buildArmMotionFrames(workspace), [workspace]);
-  const robotTrajectory = useMemo(() => createRobotTrajectoryTargets(workspace), [workspace]);
+  const isLegacyAction = Boolean(workspace.catalog_source);
+  const validationCandidate = useMemo(() => ({
+    schema_version: workspace.schema_version,
+    id: workspace.id,
+    name: 'Safety check',
+    trajectory_profile: workspace.trajectory_profile,
+    motion_type: workspace.motion_type,
+    keyframes: workspace.keyframes,
+    transitions: workspace.transitions,
+    return_transition_seconds: workspace.return_transition_seconds,
+    preview_sample_hz: workspace.preview_sample_hz,
+    ending: workspace.ending,
+  }), [
+    workspace.schema_version,
+    workspace.id,
+    workspace.trajectory_profile,
+    workspace.motion_type,
+    workspace.keyframes,
+    workspace.transitions,
+    workspace.return_transition_seconds,
+    workspace.preview_sample_hz,
+    workspace.ending,
+  ]);
+  const workspaceSafetyError = useMemo(() => {
+    try {
+      validateArmMotionWorkspace(validationCandidate);
+      return '';
+    } catch (error) {
+      return error.message;
+    }
+  }, [validationCandidate]);
+  const previewFrames = useMemo(
+    () => buildArmMotionFrames(workspace, { allowUnsafePreview: isLegacyAction }),
+    [workspace, isLegacyAction],
+  );
+  const robotTrajectory = useMemo(() => (
+    workspaceSafetyError ? { targets: [] } : createRobotTrajectoryTargets(workspace)
+  ), [workspace, workspaceSafetyError]);
   const timeline = useMemo(() => getArmMotionTimeline(workspace), [workspace]);
   const duration = previewFrames.at(-1)?.time || 0;
   const nearestPreviewFrame = previewFrames.reduce((nearest, frame) => (
     Math.abs(frame.time - playbackTime) < Math.abs(nearest.time - playbackTime) ? frame : nearest
   ), previewFrames[0]);
   const currentPreviewFrame = getArmMotionFrameAtTime(workspace, playbackTime) || nearestPreviewFrame;
-  const canTest = connected && !blocked && !busy && confirmStationary && confirmClear;
+  const workspaceCanBeSaved = !workspaceSafetyError
+    && typeof workspace.name === 'string'
+    && Boolean(workspace.name.trim());
+  const isWorkspaceSaved = savedWorkspaces.some((item) => item.id === workspace.id);
+  const savedWorkspace = savedWorkspaces.find((item) => item.id === workspace.id);
+  const blankActionSignature = useMemo(
+    () => workspaceContentSignature(createArmMotionWorkspace('')),
+    [],
+  );
+  const hasUnsavedChanges = savedWorkspace
+    ? workspaceContentSignature(savedWorkspace) !== workspaceContentSignature(workspace)
+    : workspaceContentSignature(workspace) !== blankActionSignature;
+  const canTest = connected && !blocked && !busy && confirmStationary && confirmClear
+    && workspaceCanBeSaved && isWorkspaceSaved && !hasUnsavedChanges;
   const setNumericDraft = (key, value) => {
     setNumericDrafts((current) => ({ ...current, [key]: value }));
   };
@@ -226,6 +309,57 @@ export default function ArmMotionPlanner({
       event.currentTarget.blur();
     }
   };
+
+  const confirmDiscardDraftChanges = () => (
+    !hasUnsavedChanges || window.confirm('Discard the unsaved changes to this action?')
+  );
+
+  const openLegacyDraft = (template) => {
+    if (!confirmDiscardDraftChanges()) return;
+    const newId = createArmMotionWorkspace().id;
+    const draft = {
+      ...template,
+      id: newId,
+      lifecycle: resetLifecycle(),
+      editor: {
+        ...template.editor,
+        playback_time_seconds: 0,
+        is_playing: false,
+      },
+    };
+    setWorkspace(draft);
+    setSelectedId(draft.keyframes[0].id);
+    setPlaybackTime(0);
+    setPlaying(false);
+    setConfirmStationary(false);
+    setConfirmClear(false);
+    setConfirmObserved(false);
+    setObservationNotes('');
+    setMessage(
+      `${draft.name} opened as an unsaved draft. Edit until all targets and paths pass safety checks, then save before testing.`,
+    );
+  };
+
+  useEffect(() => {
+    if (!open || legacyWorkspaces.length) return undefined;
+    let active = true;
+    fetch(legacyRecordingCollectionUrl)
+      .then((response) => {
+        if (!response.ok) throw new Error(`Catalog request failed with status ${response.status}.`);
+        return response.json();
+      })
+      .then((collection) => {
+        const mappedWorkspaces = buildLegacyArmMotionWorkspaces(collection);
+        if (active) setLegacyWorkspaces(mappedWorkspaces);
+      })
+      .catch((error) => {
+        if (active) {
+          setLegacyCatalogError(error.message);
+          setMessage(`Built-in Legacy actions could not be loaded: ${error.message}`);
+        }
+      });
+    return () => { active = false; };
+  }, [open, legacyWorkspaces.length]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -289,7 +423,7 @@ export default function ArmMotionPlanner({
     const target = selectedFrame.target_rad.map((position, index) => (
       index === jointIndex ? clampG1ArmJointPosition(index, requestedPosition) : position
     ));
-    if (!isG1ArmTargetCollisionFree(target)) {
+    if (!isG1ArmTargetCollisionFree(target) && !workspace.catalog_source) {
       const currentPosition = selectedFrame.target_rad[jointIndex];
       let safePosition = currentPosition;
       let unsafePosition = target[jointIndex];
@@ -328,6 +462,7 @@ export default function ArmMotionPlanner({
         current.ending,
         current.return_transition_seconds,
         current.keyframes,
+        current.trajectory_profile,
       );
       return { ...current, ...safe };
     }, setMessage);
@@ -335,7 +470,7 @@ export default function ArmMotionPlanner({
 
   const mirrorSelectedArm = (sourceSide) => {
     const target = mirrorG1ArmTarget(selectedFrame.target_rad, sourceSide);
-    if (!isG1ArmTargetCollisionFree(target)) {
+    if (!isG1ArmTargetCollisionFree(target) && !workspace.catalog_source) {
       setMessage('That mirrored pose would move an arm through the robot. The pose was not changed.');
       return;
     }
@@ -351,6 +486,7 @@ export default function ArmMotionPlanner({
           current.ending,
           current.return_transition_seconds,
           current.keyframes,
+          current.trajectory_profile,
         ),
       };
     }, setMessage);
@@ -376,7 +512,11 @@ export default function ArmMotionPlanner({
       const previousTarget = index > 0
         ? current.keyframes[index - 1].target_rad
         : DEFAULT_ARM_POSE_RAD;
-      const minimum = minimumArmTransitionSeconds(previousTarget, current.keyframes[index].target_rad);
+      const minimum = minimumArmTransitionSeconds(
+        previousTarget,
+        current.keyframes[index].target_rad,
+        current.trajectory_profile,
+      );
       const boundedValue = Math.min(3600, Math.max(minimum, value));
       const transitions = current.transitions.map((item, transitionIndex) => (
         transitionIndex === index
@@ -394,7 +534,12 @@ export default function ArmMotionPlanner({
       : DEFAULT_ARM_POSE_RAD;
     const minimumSpeed = Math.max(
       Number.EPSILON,
-      maximumArmJointDelta(from, workspace.keyframes[index].target_rad) / 3600,
+      armTransitionSpeedForDuration(
+        from,
+        workspace.keyframes[index].target_rad,
+        3600,
+        workspace.trajectory_profile,
+      ),
     );
     const boundedSpeed = Math.min(
       ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
@@ -404,6 +549,7 @@ export default function ArmMotionPlanner({
       from,
       workspace.keyframes[index].target_rad,
       boundedSpeed,
+      workspace.trajectory_profile,
     );
     updateWorkspace(setWorkspace, (current) => ({
       ...current,
@@ -418,7 +564,7 @@ export default function ArmMotionPlanner({
   const updateReturnTransition = (value) => {
     if (!Number.isFinite(value)) return;
     const from = workspace.keyframes.at(-1).target_rad;
-    const minimum = minimumArmTransitionSeconds(from, DEFAULT_ARM_POSE_RAD);
+    const minimum = minimumArmTransitionSeconds(from, DEFAULT_ARM_POSE_RAD, workspace.trajectory_profile);
     updateWorkspace(setWorkspace, (current) => ({
       ...current,
       return_transition_seconds: Math.min(3600, Math.max(minimum, value)),
@@ -430,7 +576,12 @@ export default function ArmMotionPlanner({
     const from = workspace.keyframes.at(-1).target_rad;
     const minimumSpeed = Math.max(
       Number.EPSILON,
-      maximumArmJointDelta(from, DEFAULT_ARM_POSE_RAD) / 3600,
+      armTransitionSpeedForDuration(
+        from,
+        DEFAULT_ARM_POSE_RAD,
+        3600,
+        workspace.trajectory_profile,
+      ),
     );
     const boundedSpeed = Math.min(
       ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
@@ -442,6 +593,7 @@ export default function ArmMotionPlanner({
         from,
         DEFAULT_ARM_POSE_RAD,
         boundedSpeed,
+        workspace.trajectory_profile,
       ),
     }), setMessage);
   };
@@ -463,6 +615,7 @@ export default function ArmMotionPlanner({
           current.ending,
           current.return_transition_seconds,
           current.keyframes,
+          current.trajectory_profile,
         ),
       }), setMessage);
       setSelectedId(frame.id);
@@ -491,7 +644,11 @@ export default function ArmMotionPlanner({
         id: `transition-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
         from_keyframe_id: first.id,
         to_keyframe_id: second.id,
-        duration_seconds: defaultArmTransitionSeconds(first.target_rad, second.target_rad),
+        duration_seconds: defaultArmTransitionSeconds(
+          first.target_rad,
+          second.target_rad,
+          workspace.trajectory_profile,
+        ),
       },
     ];
     updateWorkspace(setWorkspace, (current) => ({
@@ -503,6 +660,7 @@ export default function ArmMotionPlanner({
         current.ending,
         current.return_transition_seconds,
         current.keyframes,
+        current.trajectory_profile,
       ),
     }), setMessage);
   };
@@ -528,7 +686,11 @@ export default function ArmMotionPlanner({
       to_keyframe_id: newFrame.id,
       duration_seconds: duplicate
         ? 1
-        : defaultArmTransitionSeconds(previousTarget, newFrame.target_rad),
+        : defaultArmTransitionSeconds(
+          previousTarget,
+          newFrame.target_rad,
+          workspace.trajectory_profile,
+        ),
     });
     updateWorkspace(setWorkspace, (current) => ({
       ...current,
@@ -539,6 +701,7 @@ export default function ArmMotionPlanner({
         current.ending,
         current.return_transition_seconds,
         current.keyframes,
+        current.trajectory_profile,
       ),
     }), setMessage);
     setSelectedId(newFrame.id);
@@ -558,6 +721,7 @@ export default function ArmMotionPlanner({
           current.ending,
           current.return_transition_seconds,
           current.keyframes,
+          current.trajectory_profile,
         ),
       };
     }, setMessage);
@@ -577,12 +741,21 @@ export default function ArmMotionPlanner({
         current.ending,
         current.return_transition_seconds,
         current.keyframes,
+        current.trajectory_profile,
       ),
     }), setMessage);
     setSelectedId(next.id);
   };
 
   const persist = async () => {
+    if (!workspace.name.trim()) {
+      setMessage('Name this action before saving it.');
+      return;
+    }
+    if (workspaceSafetyError) {
+      setMessage(`This draft cannot be saved until its targets and paths pass safety checks: ${workspaceSafetyError}`);
+      return;
+    }
     setBusy(true);
     setMessage('');
     try {
@@ -592,6 +765,7 @@ export default function ArmMotionPlanner({
         method: 'PUT',
         body: JSON.stringify({
           ...workspace,
+          name: workspace.name.trim(),
           editor: { ...workspace.editor, selected_keyframe_id: selectedId, playback_time_seconds: playbackTime, is_playing: false },
         }),
       });
@@ -603,7 +777,7 @@ export default function ArmMotionPlanner({
       if (previousPublishedId && !saved.lifecycle?.published_command) {
         onMotionPublished?.(null, previousPublishedId);
       }
-      setMessage('Arm workspace saved.');
+      setMessage('Draft saved to your Action library.');
     } catch (error) {
       setMessage(error.message || 'Could not save this arm workspace.');
     } finally {
@@ -612,6 +786,18 @@ export default function ArmMotionPlanner({
   };
 
   const testTrajectory = async () => {
+    if (!isWorkspaceSaved) {
+      setMessage('Save this draft to your Action library before physical testing.');
+      return;
+    }
+    if (hasUnsavedChanges) {
+      setMessage('Save your changes before physical testing.');
+      return;
+    }
+    if (workspaceSafetyError) {
+      setMessage(`This action cannot be tested until it passes safety checks: ${workspaceSafetyError}`);
+      return;
+    }
     if (!canTest) return;
     setBusy(true);
     setMessage('');
@@ -698,6 +884,20 @@ export default function ArmMotionPlanner({
   };
 
   const exportWorkspaces = async (includeAll = false) => {
+    if (!isWorkspaceSaved) {
+      setMessage('Save this draft to your Action library before creating a backup.');
+      return;
+    }
+    if (hasUnsavedChanges) {
+      setMessage('Save your changes before creating a backup.');
+      return;
+    }
+    if (!workspaceCanBeSaved) {
+      setMessage(workspace.name.trim()
+        ? `Save/export is unavailable until this draft passes safety checks: ${workspaceSafetyError}`
+        : 'Name this action before exporting a backup.');
+      return;
+    }
     setBusy(true);
     setMessage('');
     try {
@@ -725,7 +925,7 @@ export default function ArmMotionPlanner({
         includeAll ? 'arm-motion-workspaces.json' : `${saved.id}.json`,
         { export_token: exported.export_token, workspaces: exported.workspaces },
       );
-      setMessage(`Exported ${exported.workspaces.length} server-authenticated workspace${exported.workspaces.length === 1 ? '' : 's'}.`);
+      setMessage(`Created a backup of ${exported.workspaces.length} saved draft${exported.workspaces.length === 1 ? '' : 's'}.`);
     } catch (error) {
       setMessage(error.message || 'Could not export the arm workspace.');
     } finally {
@@ -749,12 +949,20 @@ export default function ArmMotionPlanner({
     }
   };
 
-  const importWorkspace = async (event) => {
+  const restoreWorkspaceBackup = async (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    if (!confirmDiscardDraftChanges()) {
+      event.target.value = '';
+      return;
+    }
     setBusy(true);
+    setMessage('');
     try {
       const parsed = JSON.parse(await file.text());
+      if (parsed.format === 'uni-edu-studio/g1-motion-recordings') {
+        throw new Error('Legacy actions are built into the Action library. Choose one under Built-in Legacy actions.');
+      }
       const workspaces = Array.isArray(parsed.workspaces)
         ? parsed.workspaces
         : [parsed.workspace || parsed];
@@ -765,13 +973,21 @@ export default function ArmMotionPlanner({
       const imported = normalizeArmMotionWorkspace(result.workspaces[0]);
       const importedWorkspaces = result.workspaces.map(normalizeArmMotionWorkspace);
       setWorkspace(imported);
+      setPlaying(false);
       setSavedWorkspaces((current) => [
         ...current.filter((item) => !importedWorkspaces.some((entry) => entry.id === item.id)),
         ...importedWorkspaces,
       ].sort((a, b) => a.name.localeCompare(b.name)));
       setSelectedId(imported.editor?.selected_keyframe_id || imported.keyframes[0].id);
+      setPlaybackTime(imported.editor?.playback_time_seconds || 0);
+      setConfirmStationary(false);
+      setConfirmClear(false);
+      setConfirmObserved(false);
+      setObservationNotes('');
       result.motions?.forEach((motion) => onMotionPublished?.(motion, null));
-      setMessage(`Imported ${result.workspaces.length} arm workspace${result.workspaces.length === 1 ? '' : 's'}.`);
+      setMessage(
+        `Restored ${result.workspaces.length} saved draft${result.workspaces.length === 1 ? '' : 's'} from backup.`,
+      );
     } catch (error) {
       setMessage(error.message || 'The selected arm workspace file is invalid.');
     } finally {
@@ -795,7 +1011,7 @@ export default function ArmMotionPlanner({
             ? clampG1ArmJointPosition(index, position + delta)
             : position
         ));
-        if (!isG1ArmTargetCollisionFree(target)) return frame;
+        if (!isG1ArmTargetCollisionFree(target) && !current.catalog_source) return frame;
         return { ...frame, target_rad: target };
       });
       return {
@@ -806,6 +1022,7 @@ export default function ArmMotionPlanner({
           current.ending,
           current.return_transition_seconds,
           current.keyframes,
+          current.trajectory_profile,
         ),
       };
     }, setMessage);
@@ -841,7 +1058,7 @@ export default function ArmMotionPlanner({
       >
         <header className="flex items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3">
           <div className="min-w-0 flex-1">
-            <label htmlFor="arm-motion-name" className="sr-only">Motion name</label>
+            <label htmlFor="arm-motion-name" className="sr-only">Action name</label>
             <input
               id="arm-motion-name"
               value={workspace.name}
@@ -849,14 +1066,17 @@ export default function ArmMotionPlanner({
                 ...current,
                 name: event.target.value.slice(0, 120),
               }), setMessage)}
+              placeholder="Name this action"
               className="w-full truncate bg-transparent text-lg font-bold text-slate-900 outline-none"
             />
             <p id="arm-motion-planner-title" className="text-xs text-slate-600">
-              G1 upper-body motion planner · teacher workspace
-              {workspace.catalog_source && ` · ${workspace.catalog_source.label}`}
+              {isWorkspaceSaved
+                ? (hasUnsavedChanges ? 'Saved draft · unsaved changes; save to keep them.' : 'Saved draft')
+                : 'Unsaved draft · save it to add it to your library.'}
+              {isLegacyAction && ` · Legacy source: ${workspace.catalog_source.label}`}
             </p>
           </div>
-          <div className="flex shrink-0 rounded-md border border-slate-300 p-0.5" aria-label="Create a pose or gesture">
+          <div className="flex shrink-0 rounded-md border border-slate-300 p-0.5" aria-label="Action type">
             {['pose', 'gesture'].map((motionType) => (
               <button
                 key={motionType}
@@ -869,51 +1089,80 @@ export default function ArmMotionPlanner({
                     : 'text-slate-700 hover:bg-slate-100'
                 }`}
               >
-                Create {motionType}
+                {motionType}
               </button>
             ))}
           </div>
           <label className="min-w-32 text-xs text-slate-600 sm:min-w-48">
-            Saved motions
+            Action library
             <select
-              value={workspace.id}
+              value={isWorkspaceSaved ? workspace.id : 'unsaved'}
               onChange={(event) => {
-                const next = savedWorkspaces.find((item) => item.id === event.target.value);
+                const { value } = event.target;
+                if (value.startsWith('legacy:')) {
+                  const template = legacyWorkspaces.find((item) => item.id === value.slice(7));
+                  if (template) openLegacyDraft(template);
+                  return;
+                }
+                const next = savedWorkspaces.find((item) => item.id === value);
                 if (!next) return;
+                if (!confirmDiscardDraftChanges()) return;
                 try {
                   const normalizedNext = normalizeArmMotionWorkspace(next);
                   validateArmMotionWorkspace(normalizedNext);
                   setWorkspace(normalizedNext);
                   setSelectedId(normalizedNext.editor?.selected_keyframe_id || normalizedNext.keyframes[0].id);
                   setPlaybackTime(normalizedNext.editor?.playback_time_seconds || 0);
+                  setPlaying(false);
+                  setConfirmStationary(false);
+                  setConfirmClear(false);
                   setConfirmObserved(false);
                   setObservationNotes('');
+                  setMessage(`Opened saved draft: ${normalizedNext.name}.`);
                 } catch (error) {
                   setMessage(`This saved motion is unsafe to edit or play: ${error.message}`);
                 }
               }}
               className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-slate-900"
             >
-              {!savedWorkspaces.some((item) => item.id === workspace.id)
-                && <option value={workspace.id}>Unsaved motion</option>}
-              {savedWorkspaces.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+              {!isWorkspaceSaved && (
+                <option value="unsaved">Unsaved draft · {workspace.name || 'Name this action'}</option>
+              )}
+              <optgroup label="Saved drafts">
+                {savedWorkspaces.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </optgroup>
+              <optgroup label="Built-in Legacy actions · open as draft">
+                {legacyWorkspaces.map((item) => (
+                  <option key={item.id} value={`legacy:${item.id}`}>
+                    {item.name} · {item.motion_type}
+                  </option>
+                ))}
+                {!legacyWorkspaces.length && (
+                  <option disabled value="legacy-loading">
+                    {legacyCatalogError ? 'Legacy catalog unavailable' : 'Loading Legacy actions…'}
+                  </option>
+                )}
+              </optgroup>
             </select>
           </label>
           <button
             type="button"
             onClick={() => {
-              const next = createArmMotionWorkspace();
-              next.name = `Untitled arm motion ${savedWorkspaces.length + 1}`;
+              if (!confirmDiscardDraftChanges()) return;
+              const next = createArmMotionWorkspace('');
               setWorkspace(next);
               setSelectedId(next.keyframes[0].id);
               setPlaybackTime(0);
+              setPlaying(false);
+              setConfirmStationary(false);
+              setConfirmClear(false);
               setConfirmObserved(false);
               setObservationNotes('');
               setMessage('');
             }}
             className="rounded border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
           >
-            New motion
+            New blank action
           </button>
           <button
             type="button"
@@ -969,7 +1218,7 @@ export default function ArmMotionPlanner({
                   onClick={() => {
                     try {
                       const promoted = promoteArmMotionFrame(workspace, currentPreviewFrame);
-                      validateArmMotionWorkspace(promoted);
+                      if (!workspace.catalog_source) validateArmMotionWorkspace(promoted);
                       setWorkspace(promoted);
                       setSelectedId(promoted.editor.selected_keyframe_id);
                       setMessage('Generated sample promoted to an editable keyframe.');
@@ -1108,8 +1357,8 @@ export default function ArmMotionPlanner({
               <button type="button" onClick={removeFrame} disabled={workspace.keyframes.length <= 1} className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-white px-2.5 py-1.5 text-xs text-rose-700 hover:bg-rose-50 disabled:opacity-40"><Trash2 size={13} /> Delete</button>
             </div>
             <p className="mt-2 text-[11px] text-slate-600">
-              Set movement time on each transition segment; set pauses on poses. Arrival times are calculated from both.
-              New transitions default to {ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND} rad/s. You can set a different speed up to {ARM_MAX_JOINT_SPEED_RAD_PER_SECOND} rad/s.
+              Set movement time on each transition segment; set pauses on poses. New motions use smooth acceleration and deceleration; Legacy actions retain linear timing, rounded up to the 250 Hz control tick during physical playback.
+              New transitions default to {ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND} rad/s. You can set a different peak speed up to {ARM_MAX_JOINT_SPEED_RAD_PER_SECOND} rad/s.
             </p>
             <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
               {workspace.keyframes.map((frame, index) => {
@@ -1121,6 +1370,7 @@ export default function ArmMotionPlanner({
                   fromTarget,
                   frame.target_rad,
                   workspace.transitions[index].duration_seconds,
+                  workspace.trajectory_profile,
                 );
                 return (
                   <Fragment key={frame.id}>
@@ -1135,6 +1385,7 @@ export default function ArmMotionPlanner({
                           type="text" inputMode="decimal" min={minimumArmTransitionSeconds(
                             fromTarget,
                             frame.target_rad,
+                            workspace.trajectory_profile,
                           ).toFixed(2)}
                           max="3600" step="0.01"
                           value={numericInputValue(
@@ -1151,7 +1402,11 @@ export default function ArmMotionPlanner({
                             (value) => Math.min(
                               3600,
                               Math.max(
-                                minimumArmTransitionSeconds(fromTarget, frame.target_rad),
+                                minimumArmTransitionSeconds(
+                                  fromTarget,
+                                  frame.target_rad,
+                                  workspace.trajectory_profile,
+                                ),
                                 value,
                               ),
                             ),
@@ -1230,7 +1485,11 @@ export default function ArmMotionPlanner({
                     <input
                       type="text"
                       inputMode="decimal"
-                      min={minimumArmTransitionSeconds(returnFromTarget, DEFAULT_ARM_POSE_RAD).toFixed(2)}
+                      min={minimumArmTransitionSeconds(
+                        returnFromTarget,
+                        DEFAULT_ARM_POSE_RAD,
+                        workspace.trajectory_profile,
+                      ).toFixed(2)}
                       max="3600"
                       step="0.01"
                       value={numericInputValue(
@@ -1243,7 +1502,14 @@ export default function ArmMotionPlanner({
                         'return-duration',
                         (value) => Math.min(
                           3600,
-                          Math.max(minimumArmTransitionSeconds(returnFromTarget, DEFAULT_ARM_POSE_RAD), value),
+                          Math.max(
+                            minimumArmTransitionSeconds(
+                              returnFromTarget,
+                              DEFAULT_ARM_POSE_RAD,
+                              workspace.trajectory_profile,
+                            ),
+                            value,
+                          ),
                         ),
                         updateReturnTransition,
                       )}
@@ -1293,29 +1559,77 @@ export default function ArmMotionPlanner({
 
         <footer className="border-t border-slate-200 bg-white p-3">
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" onClick={persist} disabled={busy} className="inline-flex items-center gap-1 rounded bg-slate-800 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"><Save size={14} /> Save</button>
-            <button type="button" onClick={() => exportWorkspaces(false)} disabled={busy} className="inline-flex items-center gap-1 rounded border px-3 py-2 text-xs disabled:opacity-50"><Download size={14} /> Export workspace</button>
+            <button type="button" onClick={persist} disabled={busy || !workspaceCanBeSaved} title={workspaceSafetyError || undefined} className="inline-flex items-center gap-1 rounded bg-slate-800 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"><Save size={14} /> Save draft</button>
+            {isWorkspaceSaved && hasUnsavedChanges && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  if (!savedWorkspace) return;
+                  const restored = normalizeArmMotionWorkspace(savedWorkspace);
+                  setWorkspace(restored);
+                  setSelectedId(restored.editor?.selected_keyframe_id || restored.keyframes[0].id);
+                  setPlaybackTime(restored.editor?.playback_time_seconds || 0);
+                  setPlaying(false);
+                  setConfirmStationary(false);
+                  setConfirmClear(false);
+                  setConfirmObserved(false);
+                  setObservationNotes('');
+                  setMessage('Unsaved changes discarded; loaded the saved draft.');
+                }}
+                className="rounded border px-3 py-2 text-xs disabled:opacity-50"
+              >
+                Discard changes
+              </button>
+            )}
+            <button type="button" onClick={() => exportWorkspaces(false)} disabled={busy || !workspaceCanBeSaved || !isWorkspaceSaved || hasUnsavedChanges} className="inline-flex items-center gap-1 rounded border px-3 py-2 text-xs disabled:opacity-50"><Download size={14} /> Backup this draft</button>
             <button
               type="button"
               onClick={() => exportWorkspaces(true)}
-              disabled={busy}
+              disabled={busy || !workspaceCanBeSaved || !isWorkspaceSaved || hasUnsavedChanges}
               className="inline-flex items-center gap-1 rounded border px-3 py-2 text-xs disabled:opacity-50"
             >
-              <Download size={14} /> Export all
+              <Download size={14} /> Backup all drafts
             </button>
             {workspace.lifecycle?.test_evidence && (
               <button type="button" onClick={downloadTestEvidence} disabled={busy} className="inline-flex items-center gap-1 rounded border px-3 py-2 text-xs disabled:opacity-50">
                 <Download size={14} /> Test evidence
               </button>
             )}
-            <button type="button" onClick={() => fileInputRef.current?.click()} disabled={busy} className="inline-flex items-center gap-1 rounded border px-3 py-2 text-xs"><Upload size={14} /> Import</button>
-            <input ref={fileInputRef} type="file" accept="application/json,.json" onChange={importWorkspace} className="hidden" />
+            <button type="button" onClick={() => backupInputRef.current?.click()} disabled={busy} className="inline-flex items-center gap-1 rounded border px-3 py-2 text-xs"><Upload size={14} /> Restore backup</button>
+            <input ref={backupInputRef} type="file" accept="application/json,.json" onChange={restoreWorkspaceBackup} className="hidden" />
             <span className="ml-auto text-[11px] text-slate-600">
-              {workspace.lifecycle?.test_status === 'passed'
+              {hasUnsavedChanges
+                ? 'Unsaved changes'
+                : workspace.lifecycle?.test_status === 'passed'
                 ? (workspace.lifecycle.approved ? 'Teacher approved' : 'Test passed · approval required')
                 : workspace.lifecycle?.test_status === 'failed' ? 'Physical test failed' : 'Not physically tested'}
             </span>
           </div>
+          {isLegacyAction && workspaceSafetyError && (
+            <p role="status" className="mt-2 rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-950">
+              Legacy reference draft · not safe to save or test yet. Edit the targets until all joint and path checks pass. {workspaceSafetyError}
+            </p>
+          )}
+          {isLegacyAction && !workspaceSafetyError && (
+            <p className="mt-2 rounded border border-sky-200 bg-sky-50 p-2 text-xs text-sky-950">
+              Legacy reference draft · safety checks pass. Save this draft before physical testing; saving does not publish it to students.
+            </p>
+          )}
+          {!isLegacyAction && !workspaceCanBeSaved && workspaceSafetyError && (
+            <p role="status" className="mt-2 rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-950">
+              Safety checks failed; save and physical testing are disabled. {workspaceSafetyError}
+            </p>
+          )}
+          {!workspace.name.trim() && (
+            <p className="mt-2 text-xs text-slate-600">Name this action to enable <strong>Save draft</strong>.</p>
+          )}
+          {workspaceCanBeSaved && !isWorkspaceSaved && (
+            <p className="mt-2 text-xs text-slate-600">Save this draft to your Action library before testing or creating a backup.</p>
+          )}
+          {hasUnsavedChanges && isWorkspaceSaved && (
+            <p className="mt-2 text-xs text-slate-600">Save your changes before testing or creating a backup.</p>
+          )}
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <label className="flex items-start gap-1.5 text-[11px] text-slate-700">
               <input type="checkbox" checked={confirmStationary} onChange={(event) => setConfirmStationary(event.target.checked)} disabled={busy} />

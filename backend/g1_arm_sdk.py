@@ -386,14 +386,20 @@ class G1ArmSdkController:
         target: Sequence[float],
         stop_requested: Callable[[], bool] = lambda: False,
         duration_seconds: float | None = None,
+        profile: str = "smoothstep",
+        on_tick: Callable[[Sequence[float]], None] | None = None,
     ) -> float:
         checked_target = validate_arm_target(target)
+        if not isinstance(profile, str) or profile not in {"smoothstep", "recorded_linear"}:
+            raise G1ArmSdkError("Arm trajectory profile is unsupported.")
         measured = self._measured_arm_positions()
         if stop_requested():
             raise G1ArmSdkError("Legacy arm target test stopped by teacher.")
+        peak_speed_multiplier = 1.5 if profile == "smoothstep" else 1.0
         minimum_duration = max(
             self._control_period,
             max(abs(end - start) for start, end in zip(measured, checked_target))
+            * peak_speed_multiplier
             / self._max_joint_speed,
         )
         if duration_seconds is not None and (
@@ -410,19 +416,21 @@ class G1ArmSdkController:
         steps = max(1, math.ceil(duration / self._control_period))
         next_tick = self._monotonic()
         for step in range(1, steps + 1):
+            next_tick += self._control_period
+            self._sleep(max(0.0, next_tick - self._monotonic()))
             if stop_requested():
                 raise G1ArmSdkError("Legacy arm target test stopped by teacher.")
             self._measured_arm_positions()
-            ratio = step / steps
+            progress = step / steps
+            ratio = progress if profile == "recorded_linear" else progress * progress * (3 - 2 * progress)
             positions = tuple(
                 start + (end - start) * ratio
                 for start, end in zip(measured, checked_target)
             )
             self._publish(positions, 1.0)
-            next_tick += self._control_period
-            if step < steps:
-                self._sleep(max(0.0, next_tick - self._monotonic()))
-        return duration
+            if on_tick:
+                on_tick(positions)
+        return steps * self._control_period
 
     def hold(
         self,

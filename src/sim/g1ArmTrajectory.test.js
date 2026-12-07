@@ -104,7 +104,23 @@ test('new arm workspaces use the default joint speed for pose transitions', () =
   const target = [...createArmMotionWorkspace().keyframes[0].target_rad];
   target[0] += 0.6;
   const workspace = createArmMotionWorkspace('Default-speed motion', { targets: [target] });
-  assert.equal(workspace.transitions[0].duration_seconds, 0.6 / ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND);
+  assert.equal(workspace.trajectory_profile, 'smoothstep');
+  assert.equal(workspace.transitions[0].duration_seconds, (0.6 * 1.5) / ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND);
+});
+
+test('new motions ease in and out while Legacy recordings retain linear interpolation', () => {
+  const target = [...DEFAULT_ARM_POSE_RAD];
+  target[0] += 0.9;
+  const workspace = createArmMotionWorkspace('Eased motion', { targets: [target] });
+  workspace.keyframes[0].hold_seconds = 0;
+  workspace.transitions[0].duration_seconds = 1;
+  workspace.return_transition_seconds = 1;
+  const easedQuarter = getArmMotionFrameAtTime(workspace, 0.25).joints_rad[0];
+  assert.ok(Math.abs(easedQuarter - (DEFAULT_ARM_POSE_RAD[0] + 0.9 * 0.15625)) < 1e-9);
+
+  workspace.trajectory_profile = 'recorded_linear';
+  const linearQuarter = getArmMotionFrameAtTime(workspace, 0.25).joints_rad[0];
+  assert.equal(linearQuarter, DEFAULT_ARM_POSE_RAD[0] + 0.9 * 0.25);
 });
 
 test('arm motion preview interpolates transition and hold samples at the selected density', () => {
@@ -116,6 +132,17 @@ test('arm motion preview interpolates transition and hold samples at the selecte
   assert.equal(frames.at(-1).kind, 'return');
   assert.equal(frames.at(-1).joints_rad[0], DEFAULT_ARM_POSE_RAD[0]);
   assert.ok(frames.some((frame) => frame.kind === 'hold'));
+});
+
+test('unsafe Legacy references can be previewed without becoming valid robot trajectories', () => {
+  const workspace = createArmMotionWorkspace('Legacy reference');
+  workspace.trajectory_profile = 'recorded_linear';
+  workspace.keyframes[0].target_rad[3] = -0.9;
+
+  assert.throws(() => buildArmMotionFrames(workspace), /invalid joint values/);
+  const previewFrames = buildArmMotionFrames(workspace, { allowUnsafePreview: true });
+  assert.equal(previewFrames.at(-1).kind, 'return');
+  assert.throws(() => createRobotTrajectoryTargets(workspace), /invalid joint values/);
 });
 
 test('robot gesture test trajectory includes its repeat path and return to relaxed default', () => {

@@ -387,6 +387,7 @@ def test_legacy_arm_targets(
     hold_seconds: float = 1.5,
     transition_seconds: list[float] | None = None,
     hold_seconds_by_target: list[float] | None = None,
+    trajectory_profile: str = "smoothstep",
     catalog_id: str | None = None,
     include_recording: bool = True,
     confirm_robot_stationary: bool = False,
@@ -445,6 +446,8 @@ def test_legacy_arm_targets(
         )
     ):
         raise HTTPException(status_code=400, detail="Each arm target must have a positive finite transition duration.")
+    if not isinstance(trajectory_profile, str) or trajectory_profile not in {"smoothstep", "recorded_linear"}:
+        raise HTTPException(status_code=400, detail="Arm trajectory profile is unsupported.")
     if _client is None:
         raise HTTPException(status_code=409, detail="Connect the Legacy G1 SDK before testing arm targets.")
     if not _run_lock.acquire(blocking=False):
@@ -486,18 +489,47 @@ def test_legacy_arm_targets(
             target_error_samples = {joint_name: [] for joint_name in ARM_JOINT_NAMES}
             target_low_state_ages: list[float] = []
             target_sample_count = 0
-            if requested_transition is None:
-                movement_duration = controller.move_to(checked_target, _stop_requested.is_set)
-            else:
-                movement_duration = controller.move_to(
-                    checked_target,
-                    _stop_requested.is_set,
-                    duration_seconds=max(CONTROL_PERIOD_SECONDS, float(requested_transition)),
-                )
-            movement_durations.append(movement_duration)
-            target_frames = []
             hold_started = time.monotonic()
             last_capture_time = 0.0
+
+            def capture_recorded_sample(commanded_target: Sequence[float]) -> None:
+                nonlocal last_received_at, target_sample_count, total_sample_count
+                state = robot_low_state()
+                if state.get("status") != "available":
+                    raise G1ArmSdkError(
+                        state.get("reason", "G1 LowState became unavailable during recorded arm playback.")
+                    )
+                received_at = state["received_at"]
+                if received_at == last_received_at:
+                    return
+                last_received_at = received_at
+                sample_age_ms = float(state["age_ms"])
+                low_state_ages.append(sample_age_ms)
+                target_low_state_ages.append(sample_age_ms)
+                joint_positions = [
+                    float(state["motor_state"][entry["motor_index"]]["q"])
+                    for entry in state["motor_joint_mapping"]
+                ]
+                for joint_name, target_position in zip(ARM_JOINT_NAMES, commanded_target):
+                    target_error_samples[joint_name].append(
+                        abs(joint_positions[joint_offsets[joint_name]] - target_position)
+                    )
+                target_sample_count += 1
+                total_sample_count += 1
+                if include_recording:
+                    low_state = {
+                        "timestamp": received_at,
+                        "age_ms": state["age_ms"],
+                        "motor_count": state["motor_count"],
+                        "motor_state": state["motor_state"],
+                        "imu_state": state["imu_state"],
+                    }
+                    frame = {
+                        "time": round(time.monotonic() - test_started, 3),
+                        "joints": joint_positions,
+                        "low_state": low_state,
+                    }
+                    frames.append(frame)
 
             def capture_settled_sample() -> None:
                 nonlocal last_capture_time, last_received_at, target_sample_count, total_sample_count
@@ -545,25 +577,52 @@ def test_legacy_arm_targets(
                         "low_state": low_state,
                     }
                     frames.append(frame)
-                    target_frames.append(frame)
                 last_capture_time = elapsed
 
-            controller.hold(
-                checked_target,
-                _ARM_TEST_SETTLE_SECONDS + max(1.0, float(target_hold)),
-                _stop_requested.is_set,
-                on_tick=capture_settled_sample,
-            )
-            if pose_provider is not None:
+            move_options = {}
+            if trajectory_profile != "smoothstep":
+                move_options["profile"] = trajectory_profile
+            if trajectory_profile == "recorded_linear":
+                move_options["on_tick"] = capture_recorded_sample
+            if requested_transition is None:
+                movement_duration = controller.move_to(
+                    checked_target,
+                    _stop_requested.is_set,
+                    **move_options,
+                )
+            else:
+                movement_duration = controller.move_to(
+                    checked_target,
+                    _stop_requested.is_set,
+                    duration_seconds=max(CONTROL_PERIOD_SECONDS, float(requested_transition)),
+                    **move_options,
+                )
+            movement_durations.append(movement_duration)
+            if trajectory_profile == "recorded_linear":
+                if float(target_hold) > 0:
+                    controller.hold(
+                        checked_target,
+                        float(target_hold),
+                        _stop_requested.is_set,
+                    )
+            else:
+                controller.hold(
+                    checked_target,
+                    _ARM_TEST_SETTLE_SECONDS + max(1.0, float(target_hold)),
+                    _stop_requested.is_set,
+                    on_tick=capture_settled_sample,
+                )
+            if pose_provider is not None and trajectory_profile != "recorded_linear":
                 calibration_readings.append({
                     "target_index": min(target_index, len(checked_targets) - 1),
                     "sampled_at": datetime.now(timezone.utc).isoformat(),
                     "readings": pose_provider(),
                 })
-            if target_sample_count < 5:
+            minimum_samples = 1 if trajectory_profile == "recorded_linear" else 5
+            if target_sample_count < minimum_samples:
                 raise G1ArmSdkError(
                     f"Target {target_index + 1} captured only {target_sample_count} distinct LowState samples; "
-                    "at least five are required."
+                    f"at least {minimum_samples} are required."
                 )
             target_errors = {
                 joint_name: _percentile_95(samples)
@@ -577,12 +636,26 @@ def test_legacy_arm_targets(
                 "p95_error_rad_by_joint": target_errors,
                 "passed_threshold": all(error <= 0.10 for error in target_errors.values()),
                 "telemetry_quality": {
-                    "low_state_complete": target_sample_count >= 5,
+                    "low_state_complete": (
+                        total_sample_count >= 5
+                        if trajectory_profile == "recorded_linear"
+                        else target_sample_count >= 5
+                    ),
                     "distinct_low_state_samples": target_sample_count,
                     "max_low_state_age_ms": max(target_low_state_ages) if target_low_state_ages else None,
                     "failed_low_state_polls": 0,
-                    "pose_snapshot_captured": pose_provider is not None,
+                    "pose_snapshot_captured": (
+                        pose_provider is not None
+                        and trajectory_profile != "recorded_linear"
+                    ),
                 },
+            })
+
+        if pose_provider is not None and trajectory_profile == "recorded_linear":
+            calibration_readings.append({
+                "target_index": len(checked_targets) - 1,
+                "sampled_at": datetime.now(timezone.utc).isoformat(),
+                "readings": pose_provider(),
             })
 
         errors_by_joint = {
@@ -611,6 +684,7 @@ def test_legacy_arm_targets(
                 "tested_at": tested_at.isoformat(),
                 "requested_targets_rad": [list(target) for target in checked_targets],
                 "requested_transition_seconds": transition_seconds,
+                "requested_trajectory_profile": trajectory_profile,
                 "requested_hold_seconds_by_target": planned_holds[:len(checked_targets)],
                 "ending_behavior": "release_in_final",
                 "frames": frames,
@@ -619,7 +693,11 @@ def test_legacy_arm_targets(
                 "threshold_rad": 0.10,
                 "passed_threshold": passed_threshold,
                 "telemetry_quality": {
-                    "low_state_complete": total_sample_count >= 5 * len(planned_targets),
+                    "low_state_complete": (
+                        total_sample_count >= 5
+                        if trajectory_profile == "recorded_linear"
+                        else total_sample_count >= 5 * len(planned_targets)
+                    ),
                     "distinct_low_state_samples": total_sample_count,
                     "max_low_state_age_ms": max(low_state_ages) if low_state_ages else None,
                     "failed_low_state_polls": 0,
@@ -654,7 +732,11 @@ def test_legacy_arm_targets(
             "calibration_capture": pose_provider is not None,
             "calibration_readings": calibration_readings,
             "telemetry_quality": {
-                "low_state_complete": total_sample_count >= 5 * len(planned_targets),
+                "low_state_complete": (
+                    total_sample_count >= 5
+                    if trajectory_profile == "recorded_linear"
+                    else total_sample_count >= 5 * len(planned_targets)
+                ),
                 "distinct_low_state_samples": total_sample_count,
                 "max_low_state_age_ms": max(low_state_ages) if low_state_ages else None,
                 "failed_low_state_polls": 0,
@@ -815,22 +897,30 @@ def execute_approved_arm_workspace(
         stop_callback: Callable[[], bool] | None = None,
     ) -> float:
         should_stop = stop_callback or command_stopped
+        trajectory_profile = workspace.get("trajectory_profile", "smoothstep")
+        peak_speed_multiplier = 1.5 if trajectory_profile == "smoothstep" else 1.0
+        move_options = (
+            {"profile": trajectory_profile}
+            if trajectory_profile != "smoothstep"
+            else {}
+        )
         if not return_to_default and speed_rad_s == DEFAULT_JOINT_SPEED_RAD_PER_SECOND:
             return controller.move_to(
                 target,
                 should_stop,
                 duration_seconds=max(CONTROL_PERIOD_SECONDS, float(planned_duration or 0.0)),
+                **move_options,
             )
         current = controller.measured_arm_positions()
         delta = max(abs(end - start) for start, end in zip(current, target))
         duration = max(
             CONTROL_PERIOD_SECONDS,
-            delta / float(speed_rad_s),
+            delta * peak_speed_multiplier / float(speed_rad_s),
             (planned_duration or 0.0) * DEFAULT_JOINT_SPEED_RAD_PER_SECOND / float(speed_rad_s),
         )
         if duration > 3600:
             raise HTTPException(status_code=400, detail="Arm transition would exceed 3600 seconds at the selected speed.")
-        return controller.move_to(target, should_stop, duration_seconds=duration)
+        return controller.move_to(target, should_stop, duration_seconds=duration, **move_options)
 
     try:
         transitions = workspace.get("transitions")

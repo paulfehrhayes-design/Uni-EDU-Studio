@@ -11,6 +11,18 @@ export const ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND = 3;
 export const ARM_CONTROL_PERIOD_SECONDS = 1 / ARM_SDK_TARGET_RATE_HZ;
 export const ARM_PREVIEW_SAMPLE_RATES_HZ = Object.freeze([5, 10, 15, 20, 30, 60]);
 export const ARM_MAX_KEYFRAMES = 128;
+export const ARM_TRAJECTORY_PROFILES = Object.freeze(['smoothstep', 'recorded_linear']);
+
+function peakSpeedMultiplier(profile) {
+  if (profile === 'smoothstep') return 1.5;
+  if (profile === 'recorded_linear') return 1;
+  throw new Error('Arm trajectory profile is unsupported.');
+}
+
+function interpolateProgress(progress, profile) {
+  if (profile === 'recorded_linear') return progress;
+  return progress * progress * (3 - 2 * progress);
+}
 
 export const G1_ARM_JOINT_NAMES = Object.freeze([
   'left_shoulder_pitch_joint',
@@ -40,16 +52,17 @@ function isValidTarget(target) {
     && isG1ArmTargetCollisionFree(target);
 }
 
-export function minimumArmTransitionSeconds(from, to) {
+export function minimumArmTransitionSeconds(from, to, profile = 'recorded_linear') {
   if (!isValidTarget(from) || !isValidTarget(to)) {
     throw new Error('Both arm poses must contain ten joint angles within the G1 limits.');
   }
   const maximumJointDelta = Math.max(...from.map((position, index) => (
     Math.abs(to[index] - position)
   )));
+  const speedMultiplier = peakSpeedMultiplier(profile);
   return Math.max(
     ARM_CONTROL_PERIOD_SECONDS,
-    maximumJointDelta / ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+    (maximumJointDelta * speedMultiplier) / ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
   );
 }
 
@@ -60,20 +73,21 @@ export function maximumArmJointDelta(from, to) {
   return Math.max(...from.map((position, index) => Math.abs(to[index] - position)));
 }
 
-export function defaultArmTransitionSeconds(from, to) {
+export function defaultArmTransitionSeconds(from, to, profile = 'recorded_linear') {
   return Math.max(
     ARM_CONTROL_PERIOD_SECONDS,
-    maximumArmJointDelta(from, to) / ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+    (maximumArmJointDelta(from, to) * peakSpeedMultiplier(profile))
+      / ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
   );
 }
 
-export function armTransitionDurationForSpeed(from, to, speed) {
+export function armTransitionDurationForSpeed(from, to, speed, profile = 'recorded_linear') {
   if (!Number.isFinite(speed) || speed <= 0 || speed > ARM_MAX_JOINT_SPEED_RAD_PER_SECOND) {
     throw new Error(`Arm transition speed must be above 0 and no greater than ${ARM_MAX_JOINT_SPEED_RAD_PER_SECOND} rad/s.`);
   }
   const duration = Math.max(
     ARM_CONTROL_PERIOD_SECONDS,
-    maximumArmJointDelta(from, to) / speed,
+    (maximumArmJointDelta(from, to) * peakSpeedMultiplier(profile)) / speed,
   );
   if (duration > 3600) {
     throw new Error('That speed would require a transition longer than 3600 seconds.');
@@ -81,14 +95,17 @@ export function armTransitionDurationForSpeed(from, to, speed) {
   return duration;
 }
 
-export function armTransitionSpeedForDuration(from, to, duration) {
+export function armTransitionSpeedForDuration(from, to, duration, profile = 'recorded_linear') {
   if (!Number.isFinite(duration) || duration <= 0) {
     throw new Error('Arm transition duration must be positive.');
   }
   const maximumJointDelta = maximumArmJointDelta(from, to);
   return maximumJointDelta === 0
     ? 0
-    : Math.min(ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, maximumJointDelta / duration);
+    : Math.min(
+      ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+      (maximumJointDelta * peakSpeedMultiplier(profile)) / duration,
+    );
 }
 
 export function retimeArmTransitionAtConstantSpeed(
@@ -97,6 +114,7 @@ export function retimeArmTransitionAtConstantSpeed(
   previousDuration,
   nextFrom,
   nextTo,
+  profile = 'recorded_linear',
 ) {
   if (!isValidTarget(previousFrom) || !isValidTarget(previousTo)
       || !isValidTarget(nextFrom) || !isValidTarget(nextTo)) {
@@ -106,11 +124,13 @@ export function retimeArmTransitionAtConstantSpeed(
     previousFrom,
     previousTo,
     previousDuration,
+    profile,
   );
   return armTransitionDurationForSpeed(
     nextFrom,
     nextTo,
     previousSpeed || ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+    profile,
   );
 }
 
@@ -146,7 +166,11 @@ export function getArmMotionTimeline(workspace) {
   });
   const lastTarget = workspace.keyframes.at(-1)?.target_rad || DEFAULT_ARM_POSE_RAD;
   const returnDuration = workspace.return_transition_seconds
-    ?? defaultArmTransitionSeconds(lastTarget, DEFAULT_ARM_POSE_RAD);
+    ?? defaultArmTransitionSeconds(
+      lastTarget,
+      DEFAULT_ARM_POSE_RAD,
+      workspace.trajectory_profile || 'smoothstep',
+    );
   const returnTransition = {
     start_time_seconds: time,
     end_time_seconds: time + returnDuration,
@@ -166,11 +190,12 @@ export function getArmMotionFrameAtTime(workspace, time) {
   const playbackTime = Math.max(0, Math.min(time, timeline.duration_seconds));
   if (playbackTime > timeline.authored_duration_seconds) {
     const last = workspace.keyframes.at(-1);
-    const amount = Math.max(0, Math.min(
+    const progress = Math.max(0, Math.min(
       1,
       (playbackTime - timeline.return_transition.start_time_seconds)
         / timeline.return_transition.duration_seconds,
     ));
+    const amount = interpolateProgress(progress, workspace.trajectory_profile || 'smoothstep');
     return {
       time: playbackTime,
       joints_rad: last.target_rad.map((position, index) => (
@@ -190,9 +215,10 @@ export function getArmMotionFrameAtTime(workspace, time) {
         ? workspace.keyframes[index - 1].target_rad
         : DEFAULT_ARM_POSE_RAD;
       const duration = transition.duration_seconds;
-      const amount = duration > 0
+      const progress = duration > 0
         ? Math.max(0, Math.min(1, (playbackTime - transition.start_time_seconds) / duration))
         : 1;
+      const amount = interpolateProgress(progress, workspace.trajectory_profile || 'smoothstep');
       const isKeyframe = amount >= 1 - 1e-9;
       return {
         time: playbackTime,
@@ -245,7 +271,7 @@ export function createArmMotionWorkspace(
     }
     const transitionSeconds = targets === null && index === 0
       ? ARM_CONTROL_PERIOD_SECONDS
-      : defaultArmTransitionSeconds(previousTarget, target);
+      : defaultArmTransitionSeconds(previousTarget, target, 'smoothstep');
     previousTarget = target;
     transitionDurations.push(transitionSeconds);
     return {
@@ -259,12 +285,14 @@ export function createArmMotionWorkspace(
     id: `arm-motion-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
     name,
     ...(catalogSource ? { catalog_source: { ...catalogSource } } : {}),
+    trajectory_profile: 'smoothstep',
     motion_type: initialTargets.length === 1 ? 'pose' : 'gesture',
     keyframes,
     transitions: createTransitions(keyframes, transitionDurations),
     return_transition_seconds: defaultArmTransitionSeconds(
       keyframes.at(-1).target_rad,
       DEFAULT_ARM_POSE_RAD,
+      'smoothstep',
     ),
     preview_sample_hz: 15,
     ending: {
@@ -285,6 +313,7 @@ export function createArmMotionWorkspace(
 }
 
 export function normalizeArmMotionWorkspace(workspace) {
+  const trajectoryProfile = workspace.trajectory_profile || 'smoothstep';
   const keyframes = workspace.keyframes.map((frame) => {
     const pose = { ...frame };
     delete pose.transition_seconds;
@@ -296,7 +325,7 @@ export function normalizeArmMotionWorkspace(workspace) {
     const durations = keyframes.map((frame, index) => {
       const duration = Math.max(
         workspace.keyframes[index].transition_seconds,
-        minimumArmTransitionSeconds(previousTarget, frame.target_rad),
+        minimumArmTransitionSeconds(previousTarget, frame.target_rad, trajectoryProfile),
       );
       previousTarget = frame.target_rad;
       return duration;
@@ -309,7 +338,7 @@ export function normalizeArmMotionWorkspace(workspace) {
       transitions = transitions.map((transition, index) => {
         const duration = Math.max(
           transition.duration_seconds,
-          minimumArmTransitionSeconds(previousTarget, keyframes[index].target_rad),
+          minimumArmTransitionSeconds(previousTarget, keyframes[index].target_rad, trajectoryProfile),
         );
         previousTarget = keyframes[index].target_rad;
         return { ...transition, duration_seconds: duration };
@@ -329,12 +358,21 @@ export function normalizeArmMotionWorkspace(workspace) {
   return {
     ...workspace,
     schema_version: ARM_TRAJECTORY_SCHEMA_VERSION,
+    trajectory_profile: trajectoryProfile,
     motion_type: workspace.motion_type || (keyframes.length === 1 ? 'pose' : 'gesture'),
     return_transition_seconds: Math.max(
-      minimumArmTransitionSeconds(keyframes.at(-1).target_rad, DEFAULT_ARM_POSE_RAD),
+      minimumArmTransitionSeconds(
+        keyframes.at(-1).target_rad,
+        DEFAULT_ARM_POSE_RAD,
+        trajectoryProfile,
+      ),
       Number.isFinite(workspace.return_transition_seconds)
         ? workspace.return_transition_seconds
-        : defaultArmTransitionSeconds(keyframes.at(-1).target_rad, DEFAULT_ARM_POSE_RAD),
+        : defaultArmTransitionSeconds(
+          keyframes.at(-1).target_rad,
+          DEFAULT_ARM_POSE_RAD,
+          trajectoryProfile,
+        ),
     ),
     keyframes,
     transitions,
@@ -349,6 +387,8 @@ export function validateArmMotionWorkspace(workspace) {
   if (typeof workspace.id !== 'string' || !workspace.id || typeof workspace.name !== 'string') {
     throw new Error('Arm motion workspace requires an ID and name.');
   }
+  const trajectoryProfile = workspace.trajectory_profile || 'smoothstep';
+  peakSpeedMultiplier(trajectoryProfile);
   if (!Array.isArray(workspace.keyframes) || workspace.keyframes.length < 1
       || workspace.keyframes.length > ARM_MAX_KEYFRAMES) {
     throw new Error(`Arm motion must contain between one and ${ARM_MAX_KEYFRAMES} keyframes.`);
@@ -390,7 +430,7 @@ export function validateArmMotionWorkspace(workspace) {
         || transition.duration_seconds < 0 || transition.duration_seconds > 3600) {
       throw new Error(`Transition ${index + 1} duration must be between 0 and 3600 seconds.`);
     }
-    const minimum = minimumArmTransitionSeconds(previousTarget, frame.target_rad);
+    const minimum = minimumArmTransitionSeconds(previousTarget, frame.target_rad, trajectoryProfile);
     if (transition.duration_seconds + 1e-9 < minimum) {
       throw new Error(`Transition ${index + 1} is too short; minimum is ${minimum.toFixed(2)} seconds.`);
     }
@@ -410,6 +450,7 @@ export function validateArmMotionWorkspace(workspace) {
   const returnTransitionMinimum = minimumArmTransitionSeconds(
     previousTarget,
     DEFAULT_ARM_POSE_RAD,
+    trajectoryProfile,
   );
   if (!Number.isFinite(workspace.return_transition_seconds)
       || workspace.return_transition_seconds < returnTransitionMinimum
@@ -425,8 +466,8 @@ export function validateArmMotionWorkspace(workspace) {
   return workspace;
 }
 
-export function buildArmMotionFrames(workspace) {
-  validateArmMotionWorkspace(workspace);
+export function buildArmMotionFrames(workspace, { allowUnsafePreview = false } = {}) {
+  if (!allowUnsafePreview) validateArmMotionWorkspace(workspace);
   const frames = [];
   let time = 0;
   let previousTarget = [...DEFAULT_ARM_POSE_RAD];
@@ -435,9 +476,10 @@ export function buildArmMotionFrames(workspace) {
   const appendTransition = (target, duration, keyframeId, transitionId, kind) => {
     const steps = Math.max(1, Math.ceil(duration * samplesPerSecond));
     for (let step = 1; step <= steps; step += 1) {
-      const amount = step / steps;
+      const progress = step / steps;
+      const amount = interpolateProgress(progress, workspace.trajectory_profile || 'smoothstep');
       frames.push({
-        time: Number((time + (duration * amount)).toFixed(4)),
+        time: Number((time + (duration * progress)).toFixed(4)),
         joints_rad: previousTarget.map((position, index) => (
           position + (target[index] - position) * amount
         )),
@@ -479,11 +521,12 @@ export function buildArmMotionFrames(workspace) {
     returnTransition.duration_seconds * samplesPerSecond,
   ));
   for (let step = 1; step <= steps; step += 1) {
-    const amount = step / steps;
+    const progress = step / steps;
+    const amount = interpolateProgress(progress, workspace.trajectory_profile || 'smoothstep');
     frames.push({
       time: Number((
         returnTransition.start_time_seconds
-        + returnTransition.duration_seconds * amount
+        + returnTransition.duration_seconds * progress
       ).toFixed(4)),
       joints_rad: lastTarget.map((position, index) => (
         position + (DEFAULT_ARM_POSE_RAD[index] - position) * amount
@@ -509,7 +552,11 @@ export function promoteArmMotionFrame(workspace, frame) {
   let insertAt;
   let durations = workspace.transitions.map((transition) => transition.duration_seconds);
   let keyframes = workspace.keyframes.map((item) => ({ ...item, target_rad: [...item.target_rad] }));
-  let targetDuration = Math.max(0.02, minimumArmTransitionSeconds(DEFAULT_ARM_POSE_RAD, frame.joints_rad));
+  const trajectoryProfile = workspace.trajectory_profile || 'smoothstep';
+  let targetDuration = Math.max(
+    ARM_CONTROL_PERIOD_SECONDS,
+    minimumArmTransitionSeconds(DEFAULT_ARM_POSE_RAD, frame.joints_rad, trajectoryProfile),
+  );
 
   if (frame.kind === 'hold' && targetIndex >= 0) {
     insertAt = targetIndex + 1;
@@ -554,9 +601,17 @@ export function promoteArmMotionFrame(workspace, frame) {
       ? { target_rad: DEFAULT_ARM_POSE_RAD }
       : keyframes[insertAt - 1];
     const destination = keyframes[insertAt];
-    const minimumIncoming = minimumArmTransitionSeconds(previous.target_rad, frame.joints_rad);
+    const minimumIncoming = minimumArmTransitionSeconds(
+      previous.target_rad,
+      frame.joints_rad,
+      trajectoryProfile,
+    );
     const minimumOutgoing = destination
-      ? minimumArmTransitionSeconds(frame.joints_rad, destination.target_rad)
+      ? minimumArmTransitionSeconds(
+        frame.joints_rad,
+        destination.target_rad,
+        trajectoryProfile,
+      )
       : 0;
     const originalDuration = durations[insertAt] ?? 0;
     if (transitionIndex >= 0 && Number.isFinite(frame.time)) {
@@ -602,10 +657,15 @@ export function promoteArmMotionFrame(workspace, frame) {
 
 export function createRobotTrajectoryTargets(workspace) {
   validateArmMotionWorkspace(workspace);
+  const trajectoryProfile = workspace.trajectory_profile || 'smoothstep';
   const targets = [];
   let previousTarget = [...DEFAULT_ARM_POSE_RAD];
   for (const [index, keyframe] of workspace.keyframes.entries()) {
-    const minimum = minimumArmTransitionSeconds(previousTarget, keyframe.target_rad);
+    const minimum = minimumArmTransitionSeconds(
+      previousTarget,
+      keyframe.target_rad,
+      trajectoryProfile,
+    );
     const transition = workspace.transitions[index];
     if (transition.duration_seconds + 1e-9 < minimum) {
       throw new Error(`Keyframe ${keyframe.id} transition is below the safe minimum.`);
@@ -614,6 +674,7 @@ export function createRobotTrajectoryTargets(workspace) {
       target_rad: [...keyframe.target_rad],
       transition_seconds: transition.duration_seconds,
       hold_seconds: keyframe.hold_seconds,
+      trajectory_profile: trajectoryProfile,
       keyframe_id: keyframe.id,
       transition_id: transition.id,
     });
@@ -623,7 +684,11 @@ export function createRobotTrajectoryTargets(workspace) {
     const firstKeyframe = workspace.keyframes[0];
     targets.push({
       target_rad: [...firstKeyframe.target_rad],
-      transition_seconds: defaultArmTransitionSeconds(previousTarget, firstKeyframe.target_rad),
+      transition_seconds: defaultArmTransitionSeconds(
+        previousTarget,
+        firstKeyframe.target_rad,
+        trajectoryProfile,
+      ),
       hold_seconds: 0,
       keyframe_id: firstKeyframe.id,
       transition_id: null,
@@ -633,6 +698,7 @@ export function createRobotTrajectoryTargets(workspace) {
   targets.push({
     target_rad: [...DEFAULT_ARM_POSE_RAD],
     transition_seconds: workspace.return_transition_seconds,
+    trajectory_profile: trajectoryProfile,
     hold_seconds: 0,
     keyframe_id: null,
     transition_id: null,
@@ -640,6 +706,7 @@ export function createRobotTrajectoryTargets(workspace) {
   });
   return {
     target_rate_hz: ARM_SDK_TARGET_RATE_HZ,
+    trajectory_profile: trajectoryProfile,
     ending_behavior: workspace.ending.behavior,
     targets,
   };

@@ -27,14 +27,20 @@ class FakeArmController:
         self.released = False
         self.targets = []
         self.transition_durations = []
+        self.trajectory_profiles = []
         self.held_targets = []
         self.hold_durations = []
 
-    def move_to(self, target, stop_requested, duration_seconds=None):
+    def move_to(self, target, stop_requested, duration_seconds=None, profile="smoothstep", on_tick=None):
         self.targets.append(tuple(target))
         self.transition_durations.append(duration_seconds)
+        self.trajectory_profiles.append(profile)
         if self.move_error:
             raise self.move_error
+        if on_tick:
+            for _ in range(5):
+                on_tick(target)
+                g1_robot.time.sleep(0.004)
         return duration_seconds or 0.8
 
     def hold(self, target, duration, stop_requested, on_tick=None):
@@ -97,6 +103,7 @@ class LegacyArmTargetTestTests(unittest.TestCase):
         hold_seconds=1.0,
         transition_seconds=None,
         hold_seconds_by_target=None,
+        trajectory_profile="smoothstep",
         include_recording=True,
         state_factory=None,
         pose_provider=None,
@@ -121,6 +128,7 @@ class LegacyArmTargetTestTests(unittest.TestCase):
                 hold_seconds=hold_seconds,
                 transition_seconds=transition_seconds,
                 hold_seconds_by_target=hold_seconds_by_target,
+                trajectory_profile=trajectory_profile,
                 include_recording=include_recording,
                 confirm_robot_stationary=True,
                 confirm_arm_area_clear=True,
@@ -200,6 +208,28 @@ class LegacyArmTargetTestTests(unittest.TestCase):
         )
         self.assertEqual(result["movement_duration_seconds"], 5.5)
         self.assertEqual(len(controller.held_targets), 2)
+
+    def test_recorded_profile_captures_during_linear_motion_without_settling_holds(self):
+        controller = FakeArmController()
+        result = self._run_with_controller(
+            controller,
+            targets=[TARGET, TARGET],
+            transition_seconds=[0.02, 0.024],
+            hold_seconds_by_target=[0.0, 0.0],
+            trajectory_profile="recorded_linear",
+        )
+
+        self.assertEqual(controller.trajectory_profiles, ["recorded_linear", "recorded_linear"])
+        self.assertEqual(controller.held_targets, [])
+        self.assertEqual(result["movement_duration_seconds"], 0.044)
+        self.assertEqual(result["sample_count"], 10)
+        self.assertEqual(
+            [target_result["sample_count"] for target_result in result["target_results"]],
+            [5, 5],
+        )
+        frame_times = [frame["time"] for frame in result["recording"]["frames"]]
+        self.assertEqual(frame_times, sorted(frame_times))
+        self.assertGreater(frame_times[-1], frame_times[0])
 
     def test_test_operation_holds_the_final_pose_then_releases_control(self):
         controller = FakeArmController()
