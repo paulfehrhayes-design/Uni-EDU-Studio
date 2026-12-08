@@ -169,6 +169,134 @@ elif [[ -f "$LIDAR_ENV_FILE" ]]; then
     echo "No existing LiDAR provider service is available to start; sensor diagnostics will report it unavailable." >&2
   fi
 fi
+
+if [[ -f "$LIDAR_ENV_FILE" ]]; then
+  ROS_RUNTIME="$(awk -F= '$1 == "G1_LIDAR_ROS_RUNTIME" {sub(/^[^=]*=/, ""); print; exit}' "$LIDAR_ENV_FILE")"
+  if [[ "$ROS_RUNTIME" == "host" && -f /opt/ros/humble/setup.bash ]]; then
+    SLAM_WS="${G1_SLAM_WS:-$HOME/uni-edu-g1-slam-ws}"
+    echo "Building the bundled G1 SLAM/Nav2 workspace."
+    mkdir -p "$SLAM_WS/src"
+    ln -sfn "$PROJECT_DIR/vendor/unitree-g1-slam-nav/src/g1_slam_bringup" \
+      "$SLAM_WS/src/g1_slam_bringup"
+    if bash -c '
+      set -e
+      source /opt/ros/humble/setup.bash
+      cd "$1"
+      rosdep install --from-paths src --ignore-src -r -y 2>/dev/null || true
+      colcon build --packages-select g1_slam_bringup
+    ' bash "$SLAM_WS"; then
+      NAV_TOKEN="$(awk -F= '$1 == "G1_NAV_BRIDGE_TOKEN" {sub(/^[^=]*=/, ""); print; exit}' "$LIDAR_ENV_FILE")"
+      cat > "$UNIT_DIR/uni-edu-navigation-gateway.service" <<EOF
+[Unit]
+Description=Uni EDU G1 Nav2 status and route gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=$LIDAR_ENV_FILE
+Environment=G1_NAV_GATEWAY_TOKEN=$NAV_TOKEN
+ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && source $SLAM_WS/install/setup.bash && exec python3 $PROJECT_DIR/backend/ros/navigation_gateway.py'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable uni-edu-navigation-gateway.service
+      if ! systemctl --user restart uni-edu-navigation-gateway.service; then
+        echo "WARNING: The navigation gateway could not start; sensor setup remains available but navigation routes are unavailable." >&2
+        journalctl --user -u uni-edu-navigation-gateway.service -n 30 --no-pager >&2 || true
+      fi
+    else
+      echo "WARNING: The bundled G1 SLAM workspace build failed; navigation gateway setup was skipped." >&2
+    fi
+  else
+    echo "The navigation gateway is deferred for this ROS runtime. Run it only on a host ROS 2 Humble installation after the workspace is available."
+  fi
+fi
+
+if [[ -f "$LIDAR_ENV_FILE" ]]; then
+  ROS_RUNTIME="$(awk -F= '$1 == "G1_LIDAR_ROS_RUNTIME" {sub(/^[^=]*=/, ""); print; exit}' "$LIDAR_ENV_FILE")"
+  if [[ "$ROS_RUNTIME" == "host" && -f /opt/ros/humble/setup.bash ]]; then
+    D435I_AUTO_START="$(awk -F= '$1 == "G1_D435I_AUTO_START" {sub(/^[^=]*=/, ""); print; exit}' "$LIDAR_ENV_FILE")"
+    SLAM_AUTO_START="$(awk -F= '$1 == "G1_SLAM_AUTO_START" {sub(/^[^=]*=/, ""); print; exit}' "$LIDAR_ENV_FILE")"
+    D435I_AUTO_START="${D435I_AUTO_START:-1}"
+    SLAM_AUTO_START="${SLAM_AUTO_START:-1}"
+    if [[ "$D435I_AUTO_START" == "1" ]] &&
+       command -v ros2 >/dev/null 2>&1 &&
+       bash -c 'source /opt/ros/humble/setup.bash && ros2 pkg prefix realsense2_camera' >/dev/null 2>&1; then
+      cat > "$UNIT_DIR/uni-edu-d435i.service" <<EOF
+[Unit]
+Description=Uni EDU D435i RealSense ROS 2 camera
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && exec ros2 launch realsense2_camera rs_launch.py camera_name:=camera enable_color:=true enable_depth:=true enable_gyro:=true enable_accel:=true unite_imu_method:=2'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable --now uni-edu-d435i.service
+    elif [[ "$D435I_AUTO_START" == "1" ]]; then
+      echo "WARNING: D435i auto-start was requested, but the ROS 2 RealSense wrapper is not installed or detectable." >&2
+    fi
+
+    if [[ "$SLAM_AUTO_START" == "1" ]]; then
+      SLAM_POINTCLOUD_TOPIC="$(awk -F= '$1 == "G1_LIDAR_TOPIC" {sub(/^[^=]*=/, ""); print; exit}' "$LIDAR_ENV_FILE")"
+      SLAM_POINTCLOUD_TOPIC="${SLAM_POINTCLOUD_TOPIC:-/mid360/livox/lidar}"
+      SLAM_ODOM_TOPIC="/dog_odom"
+      cat > "$UNIT_DIR/uni-edu-slam.service" <<EOF
+[Unit]
+Description=Uni EDU G1 SLAM Toolbox runtime
+After=network-online.target uni-edu-lidar-provider.service uni-edu-d435i.service
+Wants=network-online.target uni-edu-lidar-provider.service
+
+[Service]
+Type=simple
+EnvironmentFile=$LIDAR_ENV_FILE
+ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && exec ros2 launch $PROJECT_DIR/backend/ros/g1_slam_runtime.launch.py pointcloud_topic:=${SLAM_POINTCLOUD_TOPIC} odom_topic:=${SLAM_ODOM_TOPIC}'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable --now uni-edu-slam.service
+
+      SAVED_NAV2_MAP_YAML="${G1_NAV2_MAP_YAML:-}"
+      if [[ -n "$SAVED_NAV2_MAP_YAML" && -r "$SAVED_NAV2_MAP_YAML" ]]; then
+        cat > "$UNIT_DIR/uni-edu-nav2.service" <<EOF
+[Unit]
+Description=Uni EDU G1 Nav2 runtime
+After=network-online.target uni-edu-slam.service
+Wants=network-online.target uni-edu-slam.service
+
+[Service]
+Type=simple
+ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && exec ros2 launch nav2_bringup bringup_launch.py use_sim_time:=false map:=${SAVED_NAV2_MAP_YAML} params_file:=${PROJECT_DIR}/vendor/unitree-g1-slam-nav/src/g1_slam_bringup/config/nav2_params.yaml'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+        systemctl --user daemon-reload
+        systemctl --user enable --now uni-edu-nav2.service
+      else
+        echo "Nav2 navigation was not started because G1_NAV2_MAP_YAML is unset or the map file is unavailable."
+      fi
+    fi
+  fi
+fi
+
 systemctl --user enable uni-edu-studio.service
 if ! systemctl --user restart uni-edu-studio.service; then
   echo "WARNING: Uni EDU Studio service restart failed; checking readiness and collecting service logs." >&2

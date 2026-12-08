@@ -1,6 +1,6 @@
 # G1 sensors, previews, and calibration
 
-This guide covers the MID-360 LiDAR, the D435i and other ROS camera topics, sensor previews, and the mapping source used by Uni-EDU-Studio. The installer configures ROS communication and the application relay; it cannot physically calibrate or validate a robot without measurements from that robot.
+This guide covers the MID-360 LiDAR, the D435i and other ROS camera topics, sensor previews, and the mapping source used by Uni-EDU-Studio. The primary installer configures ROS communication, the application relay, stable sensor-candidate caching, and the local Nav2 gateway. It cannot physically calibrate or validate a robot without measurements from that robot.
 
 ## 1. Install the application sensor services
 
@@ -10,7 +10,9 @@ Run this on the G1's onboard computer, from the Uni-EDU-Studio checkout:
 G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" INSTALL_G1_LIDAR=1 bash backend/install_g1_service.sh
 ```
 
-For a complete onboard software setup, use the all-in-one setup command instead:
+The primary setup command above already includes the complete onboard software setup.
+The older wrapper remains available for compatibility, but it now delegates to the
+same primary installer:
 
 ```bash
 G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" bash backend/setup_g1_complete.sh
@@ -43,6 +45,14 @@ The managed ROS 2 driver publishes PointCloud2 at `/mid360/livox/lidar` and IMU 
 The provider subscribes to camera image topics visible during installation. It relays ROS `sensor_msgs/msg/Image` topics, including `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`, `16UC1`, `mono16`, and `32FC1`. It does not record frames.
 
 If the D435i ROS image topics are not already running when the installer discovers sensors, install the RealSense SDK and ROS 2 wrapper on the computer that can access the USB camera. Follow the vendor instructions in [vendor/realsense-ros/README.md](../vendor/realsense-ros/README.md#installation-on-ubuntu); for Jetson, use the linked Jetson installation guide and install the matching `librealsense2-dev` SDK components. Choose one SDK installation method only. Install the Humble wrapper from ROS packages where available, or build the bundled `vendor/realsense-ros` source against the installed SDK.
+
+The primary installer enables automatic D435i startup on a ROS 2 Humble host:
+
+```bash
+G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" INSTALL_G1_LIDAR=1 bash backend/install_g1_service.sh
+```
+
+It creates `uni-edu-d435i.service` and starts color, depth, gyro, and accel streams from the `realsense2_camera` package. Set `G1_D435I_AUTO_START=0` only if a separate externally managed RealSense launch owns the camera. The service does not claim camera calibration; intrinsics and camera-LiDAR extrinsics remain unverified until physically validated.
 
 Start the D435i with depth, color, and IMU enabled:
 
@@ -101,6 +111,17 @@ These are operator assertions, not automatic calibration. Reset them to `0` and 
 ## 4. Mapping source and conflict prevention
 
 `G1_MAPPING_MODE` defaults to `robot_localization`, which uses localization/odometry topics published by the robot. Keep this mode for normal G1 operation. The application provider does not start a second mapper.
+
+The primary installer also enables `uni-edu-slam.service` on a host ROS 2 Humble installation. It starts the managed MID-360 scan conversion, ROS clock restamping, `/dog_odom` to TF relay, and `slam_toolbox` mapping without starting a locomotion controller. Set `G1_SLAM_AUTO_START=0` only when an external mapper owns localization. Nav2 is additionally started automatically when a commissioned saved occupancy map is supplied:
+
+```bash
+G1_NAV2_MAP_YAML=/absolute/path/to/atrium_2d.yaml \
+G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" \
+INSTALL_G1_LIDAR=1 \
+bash backend/install_g1_service.sh
+```
+
+Starting SLAM/Nav2 packages or services does not enable route execution. `G1_NAV_EXECUTION_ENABLED`, controller ownership, and the `/cmd_vel` bridge remain off until onsite commissioning verifies the map, TF, odometry, health topics, e-stop, stop behavior, and motion limits.
 
 FAST-LIVO2 is experimental and is not launched by the installer. Its config now points at the managed MID-360 topics, but LiDAR-to-IMU and camera extrinsics still require physical calibration. The helper script refuses normal launch unless `G1_MAPPING_MODE=fast_livo2`, explicit LiDAR/IMU calibration confirmation is supplied, the image-fusion configuration no longer contains TODO placeholders, and no known robot-localization topics are active. It also does not launch a second Livox driver by default.
 
