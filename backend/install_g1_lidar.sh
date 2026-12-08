@@ -723,8 +723,19 @@ Wants=network-online.target
 Requires=docker.service"
   fi
   CAMERA_USB_ARGS=""
+  CAMERA_DEVICE_ARGS=""
   if [[ "$G1_D435I_AUTO_START" == "1" && -d /dev/bus/usb ]]; then
-    CAMERA_USB_ARGS="--device-cgroup-rule='c 189:* rmw' -v /dev/bus/usb:/dev/bus/usb"
+    CAMERA_USB_ARGS="--device-cgroup-rule='c 189:* rmw' --device-cgroup-rule='c 81:* rmw' -v /dev/bus/usb:/dev/bus/usb"
+    for camera_device in /dev/video* /dev/hidraw*; do
+      if [[ -c "$camera_device" ]]; then
+        CAMERA_DEVICE_ARGS+=" --device=$camera_device:$camera_device:rw"
+      fi
+    done
+    if [[ -z "$CAMERA_DEVICE_ARGS" ]]; then
+      echo "WARNING: No /dev/video* or /dev/hidraw* camera nodes are present; the container may not be able to use the D435i." >&2
+    else
+      echo "Passing host camera device nodes to the ROS container:$CAMERA_DEVICE_ARGS"
+    fi
   elif [[ "$G1_D435I_AUTO_START" == "1" ]]; then
     echo "WARNING: /dev/bus/usb is unavailable; the container cannot access USB RealSense cameras." >&2
   fi
@@ -735,7 +746,7 @@ $PROVIDER_DEPENDENCIES
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/docker run --rm --name uni-edu-lidar-provider --network host $CAMERA_USB_ARGS --env-file $ENV_FILE -v $FASTDDS_PROFILE_FILE:/config/fastdds_profile.xml:ro --env G1_SENSOR_URDF_PATH=/opt/uni-edu/g1_23dof.urdf.txt --env G1_SENSOR_GEOMETRY_PATH=/opt/uni-edu/g1_23dof.xml uni-edu-lidar-humble:local ros2 launch /opt/uni-edu/ros/g1_sensor_runtime.launch.py
+ExecStart=/usr/bin/docker run --rm --name uni-edu-lidar-provider --network host $CAMERA_USB_ARGS$CAMERA_DEVICE_ARGS --env-file $ENV_FILE -v $FASTDDS_PROFILE_FILE:/config/fastdds_profile.xml:ro --env G1_SENSOR_URDF_PATH=/opt/uni-edu/g1_23dof.urdf.txt --env G1_SENSOR_GEOMETRY_PATH=/opt/uni-edu/g1_23dof.xml uni-edu-lidar-humble:local ros2 launch /opt/uni-edu/ros/g1_sensor_runtime.launch.py
 ExecStop=/usr/bin/docker stop --time 10 uni-edu-lidar-provider
 Restart=on-failure
 RestartSec=3

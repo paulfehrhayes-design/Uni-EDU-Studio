@@ -58,22 +58,42 @@ G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" INSTALL_G1_LIDAR=1 bash backend/install_g1_s
 
 On an Ubuntu 22.04 ROS 2 Humble host it creates `uni-edu-d435i.service`; on Ubuntu 20.04 it installs the Humble wrapper in the sensor container and maps `/dev/bus/usb` into that container. Both paths start color, depth, gyro, and accel streams. Set `G1_D435I_AUTO_START=0` only if a separate externally managed RealSense launch owns the camera. If the camera is absent during installation, the expected image topics remain allowlisted and start reporting live frames once the D435i is connected. The setup does not claim camera calibration; intrinsics and camera-LiDAR extrinsics remain unverified until physically validated.
 
-Start the D435i with depth, color, and IMU enabled:
+On Ubuntu 20.04, the installer starts the D435i inside the Humble provider container; do not source `/opt/ros/humble/setup.bash` or launch `realsense2_camera` from the host, which may have ROS Foxy instead. The container receives `/dev/bus/usb`, the host `/dev/video*` V4L2 nodes, and `/dev/hidraw*` nodes present when the installer runs. Check that the host has camera nodes and inspect the container service:
 
 ```bash
-source /opt/ros/humble/setup.bash
-ros2 launch realsense2_camera rs_launch.py \
-  enable_color:=true enable_depth:=true \
-  enable_gyro:=true enable_accel:=true unite_imu_method:=2
+ls -l /dev/video* /dev/hidraw*
+sudo systemctl status uni-edu-lidar-provider
+sudo journalctl -u uni-edu-lidar-provider -n 80 --no-pager
 ```
 
-The common wrapper topics are `/camera/camera/color/image_raw` and `/camera/camera/depth/image_rect_raw`; use the live topic names and frame IDs reported by the running driver rather than assuming these defaults. Confirm the streams and headers:
+The installer reports which camera device nodes it passes through. If the camera is plugged in after installation or its device-node numbers change, rerun the installer to regenerate the container device list. If the host has no `/dev/video*` nodes, investigate host USB/V4L2 enumeration before debugging Docker; `lsusb -t` should show the RealSense video interfaces. The upstream [librealsense Ubuntu installation guide](https://github.com/realsenseai/librealsense/blob/50d06ec64d2c9b3d857ba0a1cb9cd04a38ef2160/doc/installation.md) recommends its udev permissions script and notes that patched kernel modules are optional for newly released cameras not recognized by the stock driver. Do not patch the robot's kernel unless host-side evidence shows the stock driver lacks required support.
+
+On Ubuntu 22.04, the D435i service runs on the Humble host. Check it with:
 
 ```bash
-ros2 topic list | grep -E 'image_raw|image_rect_raw|camera_info|/imu'
-ros2 topic echo --once --field header.frame_id /camera/camera/color/image_raw
-ros2 topic echo --once --field header.frame_id /camera/camera/depth/image_rect_raw
+systemctl --user status uni-edu-d435i
+journalctl --user -u uni-edu-d435i -n 80 --no-pager
 ```
+
+The common wrapper topics are `/camera/camera/color/image_raw` and `/camera/camera/depth/image_rect_raw`; use the live topic names and frame IDs reported by the running driver rather than assuming these defaults. On Ubuntu 20.04, inspect the Humble container directly:
+
+```bash
+sudo docker exec uni-edu-lidar-provider bash -lc \
+  'source /opt/ros/humble/setup.bash && ros2 topic list | grep -E "image_raw|image_rect_raw|camera_info|/imu"'
+sudo docker exec -it uni-edu-lidar-provider bash -lc \
+  'source /opt/ros/humble/setup.bash && timeout 10s ros2 topic echo --once --field header.frame_id /camera/camera/color/image_raw'
+sudo docker exec -it uni-edu-lidar-provider bash -lc \
+  'source /opt/ros/humble/setup.bash && timeout 10s ros2 topic echo --once --field header.frame_id /camera/camera/depth/image_rect_raw'
+```
+
+These commands are bounded so they do not wait indefinitely. If either prints no frame ID before timing out, the topic is visible in the ROS graph but no matching image message arrived. Check that images are actually arriving with `ros2 topic hz` from the same ROS environment. On Ubuntu 20.04, run:
+
+```bash
+sudo docker exec -it uni-edu-lidar-provider bash -lc \
+  'source /opt/ros/humble/setup.bash && timeout 10s ros2 topic hz /camera/camera/color/image_raw'
+```
+
+On Ubuntu 22.04, source Humble on the host first, then run `ros2 topic hz` for each image topic. ROS Foxy on the Ubuntu 20.04 host does not support the Humble `--once --field` syntax; its topic list alone does not confirm fresh messages.
 
 After starting a camera driver that was absent during the initial installation, rerun the installer command in section 1 so its fresh image topics and exact frame IDs are added to the provider allowlist. Preserve any already-discovered Unitree image topics when overriding `G1_CAMERA_TOPICS_JSON`.
 
