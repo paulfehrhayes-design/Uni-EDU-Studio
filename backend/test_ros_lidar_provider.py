@@ -27,6 +27,7 @@ try:
         transform_point_to_base,
         transform_points_to_base_array,
         validate_pointcloud_timestamp,
+        model_mount_alias_enabled,
     )
 except ImportError:
     import ros_lidar_provider
@@ -48,6 +49,7 @@ except ImportError:
         transform_point_to_base,
         transform_points_to_base_array,
         validate_pointcloud_timestamp,
+        model_mount_alias_enabled,
     )
 
 try:
@@ -57,6 +59,28 @@ except ImportError:
 
 
 class RosLidarProviderTests(unittest.TestCase):
+    def test_model_mount_alias_requires_an_explicit_alias_setting(self):
+        self.assertTrue(
+            ros_lidar_provider.model_mount_alias_enabled(
+                "livox_frame", "mid360_link", "1"
+            )
+        )
+        self.assertFalse(
+            ros_lidar_provider.model_mount_alias_enabled(
+                "livox_frame", "mid360_link", "0"
+            )
+        )
+        self.assertFalse(
+            ros_lidar_provider.model_mount_alias_enabled(
+                "mid360_link", "mid360_link", "1"
+            )
+        )
+
+    def test_model_mount_alias_is_explicit_and_requires_a_distinct_frame(self):
+        self.assertTrue(model_mount_alias_enabled("livox_frame", "mid360_link", "1"))
+        self.assertFalse(model_mount_alias_enabled("mid360_link", "mid360_link", "1"))
+        self.assertFalse(model_mount_alias_enabled("livox_frame", "mid360_link", "0"))
+
     @staticmethod
     def low_state_payload():
         return {

@@ -19,6 +19,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-humble-pcl-conversions \
     ros-humble-pointcloud-to-laserscan \
     ros-humble-robot-state-publisher \
+    ros-humble-realsense2-camera \
+    ros-humble-realsense2-camera-msgs \
+    ros-humble-realsense2-description \
     ros-humble-rosidl-default-generators \
     ros-humble-rosidl-generator-dds-idl \
     ros-humble-sensor-msgs-py \

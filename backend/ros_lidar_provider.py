@@ -150,6 +150,19 @@ def parse_camera_source_specs(camera_sources_json: str | None = None) -> list[di
     return result
 
 
+def model_mount_alias_enabled(
+    source_frame_id: str,
+    model_sensor_frame_id: str,
+    alias_enabled: str | None,
+) -> bool:
+    return (
+        alias_enabled == "1"
+        and bool(source_frame_id)
+        and bool(model_sensor_frame_id)
+        and source_frame_id != model_sensor_frame_id
+    )
+
+
 def calibration_failure_status(
     reason: str,
     model_fingerprint: str | None,
@@ -1889,6 +1902,11 @@ def main() -> None:
         sensor_mount = calibration_model["mount"]
         primary_source["model_mount"] = (
             sensor_frame_id == sensor_mount["sensor_frame"]
+            or model_mount_alias_enabled(
+                sensor_frame_id,
+                sensor_mount["sensor_frame"],
+                os.environ.get("G1_LIDAR_MODEL_MOUNT_ALIAS"),
+            )
         )
         if base_frame_id != calibration_model["root_frame"]:
             calibration_error = (

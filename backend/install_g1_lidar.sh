@@ -139,6 +139,13 @@ G1_LIDAR_PUBLISH_FREQ="${G1_LIDAR_PUBLISH_FREQ:-${SAVED_PUBLISH_FREQ:-20.0}}"
 G1_MAPPING_MODE="${G1_MAPPING_MODE:-robot_localization}"
 G1_D435I_AUTO_START="${G1_D435I_AUTO_START:-1}"
 G1_SLAM_AUTO_START="${G1_SLAM_AUTO_START:-1}"
+if [[ ( -z "$G1_CAMERA_TOPICS_JSON" || "$G1_CAMERA_TOPICS_JSON" == "[]" ) &&
+      "$G1_D435I_AUTO_START" == "1" ]]; then
+  G1_CAMERA_TOPICS_JSON='[
+    {"topic":"/camera/camera/color/image_raw","frame_id":"camera_color_optical_frame"},
+    {"topic":"/camera/camera/depth/image_rect_raw","frame_id":"camera_depth_optical_frame"}
+  ]'
+fi
 if [[ "$G1_MAPPING_MODE" != "robot_localization" && "$G1_MAPPING_MODE" != "fast_livo2" ]]; then
   echo "G1_MAPPING_MODE must be robot_localization or fast_livo2." >&2
   exit 1
@@ -180,6 +187,14 @@ if [[ "$CONNECTION_METHOD" == "direct_livox" ]]; then
   G1_DISTANCE_FRAME_ID="${G1_DISTANCE_FRAME_ID:-$MODEL_SENSOR_FRAME}"
 else
   G1_DISTANCE_FRAME_ID="${G1_DISTANCE_FRAME_ID:-${DISCOVERED_FRAME:-${SAVED_SENSOR_FRAME:-$MODEL_SENSOR_FRAME}}}"
+fi
+if [[ -z "${G1_LIDAR_MODEL_MOUNT_ALIAS:-}" ]]; then
+  G1_LIDAR_MODEL_MOUNT_ALIAS=0
+  if [[ "$G1_LIDAR_TOPIC" == "/utlidar/cloud_livox_mid360" &&
+        "$G1_DISTANCE_FRAME_ID" == "livox_frame" &&
+        "$CONNECTION_METHOD" != "direct_livox" ]]; then
+    G1_LIDAR_MODEL_MOUNT_ALIAS=1
+  fi
 fi
 AXIS_CONFIRMED="${G1_LIDAR_AXIS_CONFIRMED:-0}"
 CALIBRATION_CONFIRMED="${G1_DISTANCE_CALIBRATION_CONFIRMED:-0}"
@@ -539,8 +554,10 @@ PY
 fi
 
 TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-SENSOR_URDF_PATH="$PROJECT_DIR/g1_23dof.urdf.txt"
-SENSOR_GEOMETRY_PATH="$PROJECT_DIR/backend/static/g1/g1_23dof.xml"
+SENSOR_URDF_PATH="$CONFIG_DIR/g1_23dof.urdf.txt"
+SENSOR_GEOMETRY_PATH="$CONFIG_DIR/g1_23dof.xml"
+install -m 600 "$PROJECT_DIR/g1_23dof.urdf.txt" "$SENSOR_URDF_PATH"
+install -m 600 "$PROJECT_DIR/backend/static/g1/g1_23dof.xml" "$SENSOR_GEOMETRY_PATH"
 umask 077
 cat > "$ENV_FILE" <<EOF
 G1_DISTANCE_PROVIDER_URL=http://127.0.0.1:8181/distance/front
@@ -550,6 +567,7 @@ G1_DISTANCE_CALIBRATION_CONFIRMED=$CALIBRATION_CONFIRMED
 G1_DISTANCE_PROVIDER_TOKEN=$TOKEN
 G1_DISTANCE_SENSOR_ID=$G1_DISTANCE_SENSOR_ID
 G1_DISTANCE_FRAME_ID=$G1_DISTANCE_FRAME_ID
+G1_LIDAR_MODEL_MOUNT_ALIAS=$G1_LIDAR_MODEL_MOUNT_ALIAS
 G1_DISTANCE_EXTRA_POINTCLOUD_SOURCES_JSON=$G1_DISTANCE_EXTRA_POINTCLOUD_SOURCES_JSON
 G1_CAMERA_TOPICS_JSON=$G1_CAMERA_TOPICS_JSON
 G1_DISTANCE_BASE_FRAME=$G1_DISTANCE_BASE_FRAME
@@ -646,6 +664,12 @@ Requires=docker.service uni-edu-lidar-driver.service"
 Wants=network-online.target
 Requires=docker.service"
   fi
+  CAMERA_USB_ARGS=""
+  if [[ "$G1_D435I_AUTO_START" == "1" && -d /dev/bus/usb ]]; then
+    CAMERA_USB_ARGS="--device-cgroup-rule='c 189:* rmw' -v /dev/bus/usb:/dev/bus/usb"
+  elif [[ "$G1_D435I_AUTO_START" == "1" ]]; then
+    echo "WARNING: /dev/bus/usb is unavailable; the container cannot access USB RealSense cameras." >&2
+  fi
   sudo tee /etc/systemd/system/uni-edu-lidar-provider.service >/dev/null <<EOF
 [Unit]
 Description=Uni EDU read-only MID-360 distance provider container
@@ -653,7 +677,7 @@ $PROVIDER_DEPENDENCIES
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/docker run --rm --name uni-edu-lidar-provider --network host --env-file $ENV_FILE -v $FASTDDS_PROFILE_FILE:/config/fastdds_profile.xml:ro --env G1_SENSOR_URDF_PATH=/opt/uni-edu/g1_23dof.urdf.txt --env G1_SENSOR_GEOMETRY_PATH=/opt/uni-edu/g1_23dof.xml uni-edu-lidar-humble:local ros2 launch /opt/uni-edu/ros/g1_sensor_runtime.launch.py
+ExecStart=/usr/bin/docker run --rm --name uni-edu-lidar-provider --network host $CAMERA_USB_ARGS --env-file $ENV_FILE -v $FASTDDS_PROFILE_FILE:/config/fastdds_profile.xml:ro --env G1_SENSOR_URDF_PATH=/opt/uni-edu/g1_23dof.urdf.txt --env G1_SENSOR_GEOMETRY_PATH=/opt/uni-edu/g1_23dof.xml uni-edu-lidar-humble:local ros2 launch /opt/uni-edu/ros/g1_sensor_runtime.launch.py
 ExecStop=/usr/bin/docker stop --time 10 uni-edu-lidar-provider
 Restart=on-failure
 RestartSec=3

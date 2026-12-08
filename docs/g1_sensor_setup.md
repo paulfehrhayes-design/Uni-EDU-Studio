@@ -38,21 +38,21 @@ G1_LIDAR_HOST_IP=192.168.123.123 G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" INSTALL_G1_
 
 Replace `192.168.123.123` with the address reported on the target computer; do not copy the example blindly. The installer writes the Livox ports from the Unitree guide (LiDAR ports 56100–56500 and host ports 56101–56501), uses `pcl_data_type: 1`, and sets driver-side extrinsics to zero. The application applies one TF/model transform; a second 180-degree driver transform would risk rotating the cloud twice. The vendor config's `roll: 180` is not treated as verified physical calibration. Confirm the actual mount orientation before enabling physical distance conditions.
 
+For the Unitree-published `/utlidar/cloud_livox_mid360` stream, which uses `livox_frame`, the installer now publishes the URDF-derived `torso_link → livox_frame` frame alias so the cloud can be resolved through the robot's joint-state TF tree. This is explicitly a nominal model transform, not independent mount calibration. The installer stores the URDF and collision model under `~/.config/uni-edu-studio/` so the backend does not depend on a model file being present in a generated frontend asset directory.
+
 The managed ROS 2 driver publishes PointCloud2 at `/mid360/livox/lidar` and IMU at `/mid360/livox/imu`. Do not launch a second Livox driver on the same device/ports.
 
 ## 2. Connect camera sources
 
 The provider subscribes to camera image topics visible during installation. It relays ROS `sensor_msgs/msg/Image` topics, including `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`, `16UC1`, `mono16`, and `32FC1`. It does not record frames.
 
-If the D435i ROS image topics are not already running when the installer discovers sensors, install the RealSense SDK and ROS 2 wrapper on the computer that can access the USB camera. Follow the vendor instructions in [vendor/realsense-ros/README.md](../vendor/realsense-ros/README.md#installation-on-ubuntu); for Jetson, use the linked Jetson installation guide and install the matching `librealsense2-dev` SDK components. Choose one SDK installation method only. Install the Humble wrapper from ROS packages where available, or build the bundled `vendor/realsense-ros` source against the installed SDK.
-
-The primary installer enables automatic D435i startup on a ROS 2 Humble host:
+The primary installer enables automatic D435i startup:
 
 ```bash
 G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" INSTALL_G1_LIDAR=1 bash backend/install_g1_service.sh
 ```
 
-It creates `uni-edu-d435i.service` and starts color, depth, gyro, and accel streams from the `realsense2_camera` package. Set `G1_D435I_AUTO_START=0` only if a separate externally managed RealSense launch owns the camera. The service does not claim camera calibration; intrinsics and camera-LiDAR extrinsics remain unverified until physically validated.
+On an Ubuntu 22.04 ROS 2 Humble host it creates `uni-edu-d435i.service`; on Ubuntu 20.04 it installs the Humble wrapper in the sensor container and maps `/dev/bus/usb` into that container. Both paths start color, depth, gyro, and accel streams. Set `G1_D435I_AUTO_START=0` only if a separate externally managed RealSense launch owns the camera. If the camera is absent during installation, the expected image topics remain allowlisted and start reporting live frames once the D435i is connected. The setup does not claim camera calibration; intrinsics and camera-LiDAR extrinsics remain unverified until physically validated.
 
 Start the D435i with depth, color, and IMU enabled:
 
