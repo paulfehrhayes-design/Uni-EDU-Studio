@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 FROM ros:humble-ros-base-jammy
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -5,13 +6,13 @@ ENV CMAKE_BUILD_PARALLEL_LEVEL=2
 ENV LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib/aarch64-linux-gnu
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    cmake \
-    git \
-    libapr1-dev \
-    libpcl-dev \
-    python3-colcon-common-extensions \
+ARG INSTALL_LIVOX_DRIVER=0
+ARG ROS_PACKAGE_REFRESH=0
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo "Refreshing ROS packages: ${ROS_PACKAGE_REFRESH}" \
+    && apt-get update && apt-get install -y --no-install-recommends \
     ros-humble-launch-ros \
     ros-humble-navigation2 \
     ros-humble-nav2-bringup \
@@ -28,14 +29,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-humble-slam-toolbox \
     ros-humble-std-msgs \
     ros-humble-tf2-ros \
-    && rm -rf /var/lib/apt/lists/*
+    python3-colcon-common-extensions \
+    build-essential \
+    cmake \
+    && if [[ "$INSTALL_LIVOX_DRIVER" == "1" ]]; then \
+      apt-get install -y --no-install-recommends git libapr1-dev libpcl-dev; \
+    fi
 
 COPY backend/ros/unitree_hg /opt/g1_state_ws/src/unitree_hg
 RUN source /opt/ros/humble/setup.bash \
     && cd /opt/g1_state_ws \
     && colcon build --packages-select unitree_hg
 
-ARG INSTALL_LIVOX_DRIVER=0
 RUN if [[ "$INSTALL_LIVOX_DRIVER" == "1" ]]; then \
       mkdir -p /opt/livox_ws/src \
       && git clone --depth 1 https://github.com/Livox-SDK/Livox-SDK2.git /tmp/Livox-SDK2 \

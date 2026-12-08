@@ -22,6 +22,10 @@ This command installs the app and sensors, enables stable model-derived LiDAR ca
 
 The installer supports Ubuntu 22.04 with ROS 2 Humble on the host, or Ubuntu 20.04 with its Humble sensor runtime in the supplied container. It installs/enables the ROS services, starts the read-only sensor provider even when distance calibration is pending, and configures the app to use robot-published localization by default.
 
+The first ROS container build must download the Humble/Jammy runtime and sensor packages. Each installer run checks for newer ROS/Jammy packages and pulls the current base image; on host installs it refreshes apt metadata and installs/upgrades the configured packages. BuildKit retains apt indexes and downloaded package archives, so unchanged packages should not need to be downloaded again. The container omits PCL/Livox development packages when reusing an existing LiDAR driver. Docker also excludes vendored sources and frontend files that are not needed as build context. Source pulls and package updates are independent: run the installer after either to apply available changes.
+
+The ROS image needs `backend/static/g1/g1_23dof.xml` for its bundled geometry fallback; `.dockerignore` excludes the rest of `backend/static` while explicitly retaining that model. If an install reports that this file is missing from the build context, update the application checkout before rerunning the installer.
+
 The LiDAR network interface must be connected to the G1 network. The MID-360 factory address is `192.168.123.120`; the host address must be on the same subnet. Check the actual interface and route before installing:
 
 ```bash

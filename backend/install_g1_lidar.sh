@@ -425,7 +425,9 @@ if [[ "$ROS_RUNTIME" == "container" ]]; then
   else
     echo "Building the lightweight ROS 2 Humble sensor runtime; reusing the detected ROS point-cloud source without building a Livox driver."
   fi
-  sudo docker build --pull=false --build-arg "INSTALL_LIVOX_DRIVER=$DRIVER_REQUIRED" \
+  sudo env DOCKER_BUILDKIT=1 docker build --pull \
+    --build-arg "INSTALL_LIVOX_DRIVER=$DRIVER_REQUIRED" \
+    --build-arg "ROS_PACKAGE_REFRESH=$(date -u +%s)" \
     -t uni-edu-lidar-humble:local \
     -f "$PROJECT_DIR/backend/ros/docker/Dockerfile" "$PROJECT_DIR"
 else
@@ -440,55 +442,90 @@ else
       | sudo tee /etc/apt/sources.list.d/ros2.list >/dev/null
     sudo apt-get update
   fi
-  sudo apt-get update
-  sudo apt-get install -y "ros-${ROS_DISTRO_REQUIRED}-ros-base" \
-    "ros-${ROS_DISTRO_REQUIRED}-rmw-cyclonedds-cpp" \
-    "ros-${ROS_DISTRO_REQUIRED}-navigation2" \
-    "ros-${ROS_DISTRO_REQUIRED}-nav2-bringup" \
-    "ros-${ROS_DISTRO_REQUIRED}-nav2-map-server" \
-    "ros-${ROS_DISTRO_REQUIRED}-slam-toolbox" \
-    "ros-${ROS_DISTRO_REQUIRED}-realsense2-camera" \
-    "ros-${ROS_DISTRO_REQUIRED}-realsense2-camera-msgs" \
-    "ros-${ROS_DISTRO_REQUIRED}-realsense2-description" \
-    "ros-${ROS_DISTRO_REQUIRED}-pointcloud-to-laserscan" \
-    "ros-${ROS_DISTRO_REQUIRED}-sensor-msgs-py" \
-    "ros-${ROS_DISTRO_REQUIRED}-robot-state-publisher" \
-    "ros-${ROS_DISTRO_REQUIRED}-rosidl-default-generators" \
-    "ros-${ROS_DISTRO_REQUIRED}-rosidl-generator-dds-idl" \
-    "ros-${ROS_DISTRO_REQUIRED}-std-msgs" \
-    "ros-${ROS_DISTRO_REQUIRED}-tf2-ros" \
+  HOST_ROS_PACKAGES=(
+    "ros-${ROS_DISTRO_REQUIRED}-ros-base"
+    "ros-${ROS_DISTRO_REQUIRED}-rmw-cyclonedds-cpp"
+    "ros-${ROS_DISTRO_REQUIRED}-navigation2"
+    "ros-${ROS_DISTRO_REQUIRED}-nav2-bringup"
+    "ros-${ROS_DISTRO_REQUIRED}-nav2-map-server"
+    "ros-${ROS_DISTRO_REQUIRED}-slam-toolbox"
+    "ros-${ROS_DISTRO_REQUIRED}-realsense2-camera"
+    "ros-${ROS_DISTRO_REQUIRED}-realsense2-camera-msgs"
+    "ros-${ROS_DISTRO_REQUIRED}-realsense2-description"
+    "ros-${ROS_DISTRO_REQUIRED}-pointcloud-to-laserscan"
+    "ros-${ROS_DISTRO_REQUIRED}-sensor-msgs-py"
+    "ros-${ROS_DISTRO_REQUIRED}-robot-state-publisher"
+    "ros-${ROS_DISTRO_REQUIRED}-rosidl-default-generators"
+    "ros-${ROS_DISTRO_REQUIRED}-rosidl-generator-dds-idl"
+    "ros-${ROS_DISTRO_REQUIRED}-std-msgs"
+    "ros-${ROS_DISTRO_REQUIRED}-tf2-ros"
     python3-colcon-common-extensions git cmake build-essential
+  )
+  sudo apt-get update
+  sudo apt-get install -y "${HOST_ROS_PACKAGES[@]}"
 
   mkdir -p "$STATE_WS"
-  (
-    set +u
-    source "/opt/ros/$ROS_DISTRO_REQUIRED/setup.bash"
-    set -u
-    cd "$STATE_WS"
-    colcon build --base-paths "$PROJECT_DIR/backend/ros/unitree_hg" \
-      --packages-select unitree_hg
-  )
+  STATE_SOURCE_SIGNATURE="$(
+    find "$PROJECT_DIR/backend/ros/unitree_hg" -type f -print0 \
+      | sort -z | xargs -0 -r sha256sum | sha256sum | awk '{print $1}'
+  )"
+  STATE_BUILD_MARKER="$STATE_WS/.uni-edu-unitree-hg.sha256"
+  if [[ ! -f "$STATE_WS/install/setup.bash" ||
+        ! -f "$STATE_BUILD_MARKER" ||
+        "$(cat "$STATE_BUILD_MARKER")" != "$STATE_SOURCE_SIGNATURE" ]]; then
+    (
+      set +u
+      source "/opt/ros/$ROS_DISTRO_REQUIRED/setup.bash"
+      set -u
+      cd "$STATE_WS"
+      colcon build --base-paths "$PROJECT_DIR/backend/ros/unitree_hg" \
+        --packages-select unitree_hg
+    )
+    printf '%s\n' "$STATE_SOURCE_SIGNATURE" > "$STATE_BUILD_MARKER"
+  else
+    echo "Unitree ROS message package is unchanged; skipping colcon rebuild."
+  fi
 
   if [[ "$DRIVER_REQUIRED" == "1" ]]; then
     if [[ ! -d "$HOME/Livox-SDK2/.git" ]]; then
       git clone --depth 1 https://github.com/Livox-SDK/Livox-SDK2.git "$HOME/Livox-SDK2"
     fi
-    cmake -S "$HOME/Livox-SDK2" -B "$HOME/Livox-SDK2/build"
-    cmake --build "$HOME/Livox-SDK2/build" --parallel
-    sudo cmake --install "$HOME/Livox-SDK2/build"
-    sudo ldconfig
+    LIVOX_SDK_REVISION="$(git -C "$HOME/Livox-SDK2" rev-parse HEAD)"
+    LIVOX_SDK_MARKER="$CONFIG_DIR/livox-sdk2-${LIVOX_SDK_REVISION}.installed"
+    if [[ ! -f "$LIVOX_SDK_MARKER" ]] ||
+       ! ldconfig -p | grep -q 'liblivox_lidar_sdk_shared' ||
+       ! git -C "$HOME/Livox-SDK2" diff --quiet ||
+       [[ -n "$(git -C "$HOME/Livox-SDK2" status --porcelain --untracked-files=no)" ]]; then
+      cmake -S "$HOME/Livox-SDK2" -B "$HOME/Livox-SDK2/build"
+      cmake --build "$HOME/Livox-SDK2/build" --parallel
+      sudo cmake --install "$HOME/Livox-SDK2/build"
+      sudo ldconfig
+      touch "$LIVOX_SDK_MARKER"
+    else
+      echo "Livox SDK2 revision $LIVOX_SDK_REVISION is already installed; skipping rebuild."
+    fi
 
     if [[ ! -d "$ROS_WS/src/livox_ros_driver2/.git" ]]; then
       git clone --depth 1 https://github.com/Livox-SDK/livox_ros_driver2.git \
         "$ROS_WS/src/livox_ros_driver2"
     fi
-    (
-      set +u
-      source "/opt/ros/$ROS_DISTRO_REQUIRED/setup.bash"
-      set -u
-      cd "$ROS_WS/src/livox_ros_driver2"
-      ./build.sh humble
-    )
+    LIVOX_DRIVER_REVISION="$(git -C "$ROS_WS/src/livox_ros_driver2" rev-parse HEAD)"
+    LIVOX_DRIVER_MARKER="$ROS_WS/.uni-edu-livox-driver-${LIVOX_DRIVER_REVISION}.built"
+    if [[ ! -f "$ROS_WS/install/setup.bash" ||
+          ! -f "$LIVOX_DRIVER_MARKER" ]] ||
+       ! git -C "$ROS_WS/src/livox_ros_driver2" diff --quiet ||
+       [[ -n "$(git -C "$ROS_WS/src/livox_ros_driver2" status --porcelain --untracked-files=no)" ]]; then
+      (
+        set +u
+        source "/opt/ros/$ROS_DISTRO_REQUIRED/setup.bash"
+        set -u
+        cd "$ROS_WS/src/livox_ros_driver2"
+        ./build.sh humble
+      )
+      touch "$LIVOX_DRIVER_MARKER"
+    else
+      echo "Livox ROS driver revision $LIVOX_DRIVER_REVISION is already built; skipping rebuild."
+    fi
   fi
 fi
 

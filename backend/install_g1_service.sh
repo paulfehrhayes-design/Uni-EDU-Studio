@@ -178,13 +178,35 @@ if [[ -f "$LIDAR_ENV_FILE" ]]; then
     mkdir -p "$SLAM_WS/src"
     ln -sfn "$PROJECT_DIR/vendor/unitree-g1-slam-nav/src/g1_slam_bringup" \
       "$SLAM_WS/src/g1_slam_bringup"
-    if bash -c '
-      set -e
-      source /opt/ros/humble/setup.bash
-      cd "$1"
-      rosdep install --from-paths src --ignore-src -r -y 2>/dev/null || true
-      colcon build --packages-select g1_slam_bringup
-    ' bash "$SLAM_WS"; then
+    SLAM_SOURCE_SIGNATURE="$(
+      find "$PROJECT_DIR/vendor/unitree-g1-slam-nav/src/g1_slam_bringup" -type f -print0 \
+        | sort -z | xargs -0 -r sha256sum
+      find "$PROJECT_DIR/backend/ros" -maxdepth 1 \
+        \( -name 'g1_slam_runtime.launch.py' -o -name 'scan_restamper.py' -o -name 'odom_tf_broadcaster.py' \) \
+        -type f -print0 | sort -z | xargs -0 -r sha256sum
+    )"
+    SLAM_SOURCE_SIGNATURE="$(printf '%s' "$SLAM_SOURCE_SIGNATURE" | sha256sum | awk '{print $1}')"
+    SLAM_BUILD_MARKER="$SLAM_WS/.uni-edu-g1-slam.sha256"
+    SLAM_BUILD_FAILED=0
+    if [[ ! -f "$SLAM_WS/install/setup.bash" ||
+          ! -f "$SLAM_BUILD_MARKER" ||
+          "$(cat "$SLAM_BUILD_MARKER")" != "$SLAM_SOURCE_SIGNATURE" ]]; then
+      if bash -c '
+        set -e
+        source /opt/ros/humble/setup.bash
+        cd "$1"
+        rosdep install --from-paths src --ignore-src -r -y 2>/dev/null || true
+        colcon build --packages-select g1_slam_bringup
+      ' bash "$SLAM_WS"; then
+        printf '%s\n' "$SLAM_SOURCE_SIGNATURE" > "$SLAM_BUILD_MARKER"
+      else
+        echo "WARNING: The bundled G1 SLAM workspace build failed; navigation gateway setup was skipped." >&2
+        SLAM_BUILD_FAILED=1
+      fi
+    else
+      echo "G1 SLAM bringup source is unchanged; skipping colcon rebuild."
+    fi
+    if [[ "$SLAM_BUILD_FAILED" == "0" ]]; then
       NAV_TOKEN="$(awk -F= '$1 == "G1_NAV_BRIDGE_TOKEN" {sub(/^[^=]*=/, ""); print; exit}' "$LIDAR_ENV_FILE")"
       cat > "$UNIT_DIR/uni-edu-navigation-gateway.service" <<EOF
 [Unit]
@@ -209,8 +231,6 @@ EOF
         echo "WARNING: The navigation gateway could not start; sensor setup remains available but navigation routes are unavailable." >&2
         journalctl --user -u uni-edu-navigation-gateway.service -n 30 --no-pager >&2 || true
       fi
-    else
-      echo "WARNING: The bundled G1 SLAM workspace build failed; navigation gateway setup was skipped." >&2
     fi
   else
     echo "The navigation gateway is deferred for this ROS runtime. Run it only on a host ROS 2 Humble installation after the workspace is available."

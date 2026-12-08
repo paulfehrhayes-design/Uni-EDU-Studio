@@ -2,7 +2,17 @@
 .github
 .vscode
 node_modules
+vendor
+src
+docs
+test
+tests
 backend/static
+!backend/static/
+backend/static/*
+!backend/static/g1/
+backend/static/g1/*
+!backend/static/g1/g1_23dof.xml
 backend/classroom.db
 backend/*.log
 backend/__pycache__
