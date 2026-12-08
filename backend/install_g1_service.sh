@@ -107,14 +107,11 @@ environment = Path(environment_file).read_text(encoding="utf-8").splitlines()
 settings = dict(line.split("=", 1) for line in environment if "=" in line)
 runtime = settings.get("G1_LIDAR_ROS_RUNTIME", "")
 driver_required = settings.get("G1_LIDAR_DRIVER_REQUIRED", "1") == "1"
-axis_confirmed = settings.get("G1_LIDAR_AXIS_CONFIRMED") == "1"
-calibration_confirmed = settings.get("G1_DISTANCE_CALIBRATION_CONFIRMED") == "1"
 if lidar_setup_succeeded and runtime == "host":
     dependencies = []
     if driver_required:
         dependencies.append("uni-edu-lidar-driver.service")
-    if axis_confirmed and calibration_confirmed:
-        dependencies.append("uni-edu-lidar-provider.service")
+    dependencies.append("uni-edu-lidar-provider.service")
     if dependencies:
         dependency_list = " ".join(dependencies)
         unit = unit.replace(
@@ -132,10 +129,6 @@ fi
 
 systemctl --user daemon-reload
 if [[ "$LIDAR_CONFIGURED" == "1" ]]; then
-  AXIS_SETTING="$(grep '^G1_LIDAR_AXIS_CONFIRMED=' "$LIDAR_ENV_FILE" || printf 'G1_LIDAR_AXIS_CONFIRMED=1')"
-  AXIS_CONFIRMED="${AXIS_SETTING#*=}"
-  CALIBRATION_SETTING="$(grep '^G1_DISTANCE_CALIBRATION_CONFIRMED=' "$LIDAR_ENV_FILE" || printf 'G1_DISTANCE_CALIBRATION_CONFIRMED=0')"
-  CALIBRATION_CONFIRMED="${CALIBRATION_SETTING#*=}"
   DRIVER_SETTING="$(grep '^G1_LIDAR_DRIVER_REQUIRED=' "$LIDAR_ENV_FILE" || printf 'G1_LIDAR_DRIVER_REQUIRED=1')"
   DRIVER_REQUIRED="${DRIVER_SETTING#*=}"
   if grep -q '^G1_LIDAR_ROS_RUNTIME=host$' "$LIDAR_ENV_FILE"; then
@@ -144,13 +137,10 @@ if [[ "$LIDAR_CONFIGURED" == "1" ]]; then
     else
       echo "Reusing the discovered ROS point-cloud stream; no Livox driver service will be started."
     fi
-    if [[ "$AXIS_CONFIRMED" == "1" && "$CALIBRATION_CONFIRMED" == "1" ]]; then
-      systemctl --user enable --now uni-edu-lidar-provider.service
-    else
-      systemctl --user disable --now uni-edu-lidar-provider.service >/dev/null 2>&1 || true
-    fi
+    systemctl --user enable --now uni-edu-lidar-provider.service
   fi
-  if [[ "$AXIS_CONFIRMED" != "1" || "$CALIBRATION_CONFIRMED" != "1" ]]; then
+  if ! grep -q '^G1_LIDAR_AXIS_CONFIRMED=1$' "$LIDAR_ENV_FILE" ||
+     ! grep -q '^G1_DISTANCE_CALIBRATION_CONFIRMED=1$' "$LIDAR_ENV_FILE"; then
     if [[ "$DRIVER_REQUIRED" == "1" ]]; then
       echo "MID-360 driver installed for diagnostics; distance provider/conditions remain disabled pending axis and metric calibration verification."
     else

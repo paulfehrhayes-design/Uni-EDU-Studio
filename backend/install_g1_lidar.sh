@@ -59,8 +59,6 @@ SAVED_SENSOR_ID=""
 SAVED_EXTRA_POINTCLOUD_SOURCES_JSON=""
 SAVED_CAMERA_TOPICS_JSON=""
 SAVED_PUBLISH_FREQ=""
-SAVED_AXIS_CONFIRMED=""
-SAVED_CALIBRATION_CONFIRMED=""
 if [[ -f "$ENV_FILE" ]]; then
   SAVED_HOST_IP="$(awk -F= '$1 == "G1_LIDAR_HOST_IP" {sub(/^[^=]*=/, ""); print; exit}' "$ENV_FILE")"
   SAVED_DEVICE_IP="$(awk -F= '$1 == "G1_LIDAR_DEVICE_IP" {sub(/^[^=]*=/, ""); print; exit}' "$ENV_FILE")"
@@ -75,8 +73,6 @@ if [[ -f "$ENV_FILE" ]]; then
   SAVED_EXTRA_POINTCLOUD_SOURCES_JSON="$(awk -F= '$1 == "G1_DISTANCE_EXTRA_POINTCLOUD_SOURCES_JSON" {sub(/^[^=]*=/, ""); print; exit}' "$ENV_FILE")"
   SAVED_CAMERA_TOPICS_JSON="$(awk -F= '$1 == "G1_CAMERA_TOPICS_JSON" {sub(/^[^=]*=/, ""); print; exit}' "$ENV_FILE")"
   SAVED_PUBLISH_FREQ="$(awk -F= '$1 == "G1_LIDAR_PUBLISH_FREQ" {sub(/^[^=]*=/, ""); print; exit}' "$ENV_FILE")"
-  SAVED_AXIS_CONFIRMED="$(awk -F= '$1 == "G1_LIDAR_AXIS_CONFIRMED" {sub(/^[^=]*=/, ""); print; exit}' "$ENV_FILE")"
-  SAVED_CALIBRATION_CONFIRMED="$(awk -F= '$1 == "G1_DISTANCE_CALIBRATION_CONFIRMED" {sub(/^[^=]*=/, ""); print; exit}' "$ENV_FILE")"
 fi
 DISCOVERY_STATUS=0
 if DISCOVERY_JSON="$(python3 "$PROJECT_DIR/backend/sensor_discovery.py")"; then
@@ -140,6 +136,11 @@ print(json.dumps(topics[:8], separators=(",", ":")))
 ')"
 G1_CAMERA_TOPICS_JSON="${G1_CAMERA_TOPICS_JSON:-${SAVED_CAMERA_TOPICS_JSON:-$DISCOVERED_CAMERA_TOPICS_JSON}}"
 G1_LIDAR_PUBLISH_FREQ="${G1_LIDAR_PUBLISH_FREQ:-${SAVED_PUBLISH_FREQ:-20.0}}"
+G1_MAPPING_MODE="${G1_MAPPING_MODE:-robot_localization}"
+if [[ "$G1_MAPPING_MODE" != "robot_localization" && "$G1_MAPPING_MODE" != "fast_livo2" ]]; then
+  echo "G1_MAPPING_MODE must be robot_localization or fast_livo2." >&2
+  exit 1
+fi
 CALIBRATION_MODEL_JSON="$(
   PYTHONPATH="$PROJECT_DIR/backend" python3 -c \
     'import json; from sensor_calibration import automatic_calibration_model; print(json.dumps(automatic_calibration_model()))'
@@ -178,8 +179,8 @@ if [[ "$CONNECTION_METHOD" == "direct_livox" ]]; then
 else
   G1_DISTANCE_FRAME_ID="${G1_DISTANCE_FRAME_ID:-${DISCOVERED_FRAME:-${SAVED_SENSOR_FRAME:-$MODEL_SENSOR_FRAME}}}"
 fi
-AXIS_CONFIRMED=1
-CALIBRATION_CONFIRMED=1
+AXIS_CONFIRMED="${G1_LIDAR_AXIS_CONFIRMED:-0}"
+CALIBRATION_CONFIRMED="${G1_DISTANCE_CALIBRATION_CONFIRMED:-0}"
 FRONT_EXTENT_M="$(model_value footprint.front)"
 REAR_EXTENT_M="$(model_value footprint.rear)"
 HALF_WIDTH_M="$(model_value footprint.half_width)"
@@ -497,10 +498,36 @@ path = Path(os.environ["CONFIG_FILE"])
 config = json.loads(path.read_text(encoding="utf-8"))
 host = os.environ["G1_LIDAR_HOST_IP"]
 device = os.environ["G1_LIDAR_DEVICE_IP"]
+lidar = config["MID360"]
+lidar["lidar_net_info"] = {
+    "cmd_data_port": 56100,
+    "push_msg_port": 56200,
+    "point_data_port": 56300,
+    "imu_data_port": 56400,
+    "log_data_port": 56500,
+}
 host_info = config["MID360"]["host_net_info"]
 for field in ("cmd_data_ip", "push_msg_ip", "point_data_ip", "imu_data_ip"):
     host_info[field] = host
+host_info.update({
+    "cmd_data_port": 56101,
+    "push_msg_port": 56201,
+    "point_data_port": 56301,
+    "imu_data_port": 56401,
+    "log_data_ip": "",
+    "log_data_port": 56501,
+})
 config["lidar_configs"][0]["ip"] = device
+config["lidar_configs"][0]["pcl_data_type"] = 1
+config["lidar_configs"][0]["pattern_mode"] = 0
+config["lidar_configs"][0]["extrinsic_parameter"] = {
+    "roll": 0.0,
+    "pitch": 0.0,
+    "yaw": 0.0,
+    "x": 0.0,
+    "y": 0.0,
+    "z": 0.0,
+}
 path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 PY
   chmod 600 "$CONFIG_FILE"
@@ -529,6 +556,8 @@ G1_DISTANCE_FOOTPRINT_REAR_M=$REAR_EXTENT_M
 G1_DISTANCE_FOOTPRINT_HALF_WIDTH_M=$HALF_WIDTH_M
 G1_SENSOR_URDF_PATH=$SENSOR_URDF_PATH
 G1_SENSOR_GEOMETRY_PATH=$SENSOR_GEOMETRY_PATH
+G1_SENSOR_AUTO_CALIBRATION_PERSIST=1
+G1_SENSOR_CALIBRATION_CACHE_PATH=$CONFIG_DIR/sensor-calibration.json
 G1_LIDAR_TOPIC=$G1_LIDAR_TOPIC
 G1_LIDAR_CONFIG_PATH=$CONFIG_FILE
 G1_LIDAR_ROS_WS=$ROS_WS
@@ -540,6 +569,7 @@ G1_LIDAR_CONNECTION_METHOD=$CONNECTION_METHOD
 G1_LIDAR_HOST_IP=$G1_LIDAR_HOST_IP
 G1_LIDAR_DEVICE_IP=$G1_LIDAR_DEVICE_IP
 G1_LIDAR_PUBLISH_FREQ=$G1_LIDAR_PUBLISH_FREQ
+G1_MAPPING_MODE=$G1_MAPPING_MODE
 G1_DISTANCE_PROVIDER_PORT=8181
 G1_LIDAR_FORWARD_HALF_ANGLE_DEGREES=15
 G1_LIDAR_MINIMUM_HEIGHT_M=-0.5
@@ -625,13 +655,8 @@ EOF
   else
     echo "Reusing the detected ROS point-cloud source; no Livox driver service will be started."
   fi
-  if [[ "$AXIS_CONFIRMED" == "1" && "$CALIBRATION_CONFIRMED" == "1" ]]; then
-    sudo systemctl enable uni-edu-lidar-provider.service
-    sudo systemctl restart uni-edu-lidar-provider.service
-  else
-    sudo systemctl disable uni-edu-lidar-provider.service >/dev/null 2>&1 || true
-    sudo systemctl stop uni-edu-lidar-provider.service >/dev/null 2>&1 || true
-  fi
+  sudo systemctl enable uni-edu-lidar-provider.service
+  sudo systemctl restart uni-edu-lidar-provider.service
 else
   if [[ "$DRIVER_REQUIRED" == "1" ]]; then
     for service in uni-edu-lidar-driver.service uni-edu-lidar-provider.service; do
@@ -690,12 +715,8 @@ EOF
     systemctl --user enable uni-edu-lidar-driver.service
     systemctl --user restart uni-edu-lidar-driver.service
   fi
-  if [[ "$AXIS_CONFIRMED" == "1" && "$CALIBRATION_CONFIRMED" == "1" ]]; then
-    systemctl --user enable uni-edu-lidar-provider.service
-    systemctl --user restart uni-edu-lidar-provider.service
-  else
-    systemctl --user disable --now uni-edu-lidar-provider.service
-  fi
+  systemctl --user enable uni-edu-lidar-provider.service
+  systemctl --user restart uni-edu-lidar-provider.service
 fi
 
 touch "$INSTALL_MARKER"
@@ -706,9 +727,9 @@ else
   echo "Using the detected existing ROS point-cloud source; no Livox driver was installed or started."
 fi
 if [[ "$AXIS_CONFIRMED" == "1" && "$CALIBRATION_CONFIRMED" == "1" ]]; then
-  echo "The read-only G1 state bridge and distance provider are configured for the $G1_DISTANCE_BASE_FRAME model root."
+  echo "The read-only G1 sensor provider is running; physical distance conditions are enabled only with verified calibration evidence."
 else
-  echo "Physical distance conditions remain disabled until axis alignment, base transform, and metric footprint calibration are explicitly verified."
+  echo "The read-only G1 sensor provider is running for diagnostics and camera/telemetry relay; physical distance conditions remain disabled until axis alignment, base transform, and metric footprint calibration are explicitly verified."
 fi
 if [[ "$G1_LIDAR_MOUNT_CONFIRMED" != "1" ]]; then
   echo "MID-360 mount is not physically confirmed; distance readings use the nominal G1 model mount and are labeled model-derived until checked on hardware."

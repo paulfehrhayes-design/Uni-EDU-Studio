@@ -30,6 +30,7 @@ SENSOR_LINKS = {
 }
 TRANSFORM_TRANSLATION_TOLERANCE_M = 0.03
 TRANSFORM_ROTATION_TOLERANCE_RAD = math.radians(3)
+MIN_CALIBRATION_STABILITY_SAMPLES = 20
 G1_MODEL_FOOTPRINT_ENVELOPE_M = {
     "front": 0.175,
     "rear": 0.175,
@@ -381,19 +382,44 @@ def _calibration_cache_path(environment=None):
     return os.path.abspath(os.path.expanduser(configured))
 
 
-def _read_persisted_calibration(environment=None):
+def _read_persisted_calibration(
+    environment=None,
+    model_fingerprint=None,
+    sensor_id=None,
+    sensor_frame_id=None,
+):
     cache_path = _calibration_cache_path(environment)
     if not cache_path:
         return None
     try:
         with open(cache_path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         return None
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Persisted sensor calibration at {cache_path} is not valid JSON.") from error
     if not isinstance(payload, dict):
         return None
     if not payload.get("ready"):
         return None
+    stability = payload.get("stability")
+    sample_count = stability.get("sample_count") if isinstance(stability, dict) else None
+    if (
+        payload.get("stable") is not True
+        or isinstance(sample_count, bool)
+        or not isinstance(sample_count, int)
+        or sample_count < MIN_CALIBRATION_STABILITY_SAMPLES
+    ):
+        raise ValueError(
+            "Persisted sensor calibration does not contain enough consecutive stable samples."
+        )
+    for field, expected in (
+        ("model_fingerprint", model_fingerprint),
+        ("sensor_id", sensor_id),
+        ("sensor_frame_id", sensor_frame_id),
+    ):
+        if expected is not None and payload.get(field) != expected:
+            raise ValueError(f"Persisted sensor calibration {field} does not match the active sensor.")
     return payload
 
 
@@ -401,15 +427,34 @@ def _write_persisted_calibration(status, environment=None):
     cache_path = _calibration_cache_path(environment)
     if not cache_path or not isinstance(status, dict):
         return
+    stability = status.get("stability")
+    sample_count = stability.get("sample_count") if isinstance(stability, dict) else None
+    if (
+        status.get("ready") is not True
+        or status.get("stable") is not True
+        or isinstance(sample_count, bool)
+        or not isinstance(sample_count, int)
+        or sample_count < MIN_CALIBRATION_STABILITY_SAMPLES
+        or not all(status.get(field) for field in ("model_fingerprint", "sensor_id", "sensor_frame_id"))
+    ):
+        raise ValueError(
+            "Only ready calibrations with matching sensor identity and at least "
+            f"{MIN_CALIBRATION_STABILITY_SAMPLES} stable samples can be persisted."
+        )
+    directory = os.path.dirname(cache_path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    temporary_path = f"{cache_path}.{os.getpid()}.tmp"
     try:
-        directory = os.path.dirname(cache_path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with open(cache_path, "w", encoding="utf-8") as handle:
+        with open(temporary_path, "w", encoding="utf-8") as handle:
             json.dump(status, handle, indent=2, sort_keys=True)
             handle.write("\n")
-    except OSError:
-        return
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, cache_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
 
 
 def _live_provider_calibration_report(environment, timeout=0.5):
@@ -595,6 +640,23 @@ def _live_report_matches_model(model, report):
     return False
 
 
+def _report_uses_model_mount(model, report):
+    mount = model["mount"]
+    transform = report.get("transform")
+    if (
+        isinstance(transform, dict)
+        and transform.get("parent_frame") == mount["parent_frame"]
+        and isinstance(transform.get("sensor_frame"), str)
+        and transform["sensor_frame"].strip()
+    ):
+        return True
+    sources = report.get("sources")
+    return isinstance(sources, list) and any(
+        isinstance(source, dict) and source.get("model_mount") is True
+        for source in sources
+    )
+
+
 def calibration_status(
     env=None,
     urdf_path=None,
@@ -614,10 +676,25 @@ def calibration_status(
         model_error = str(error)
     report_matches_model = False
     mount_confirmed = environment.get("G1_LIDAR_MOUNT_CONFIRMED") == "1"
+    axis_confirmed = environment.get("G1_LIDAR_AXIS_CONFIRMED") == "1"
+    distance_calibration_confirmed = (
+        environment.get("G1_DISTANCE_CALIBRATION_CONFIRMED") == "1"
+    )
+    persisted_error = None
     persisted_status = None
+    mount_confirmation_required = False
     if model_error:
         reason = model_error
     else:
+        try:
+            persisted_status = _read_persisted_calibration(
+                environment,
+                model_fingerprint=model["model_fingerprint"],
+                sensor_id=environment.get("G1_DISTANCE_SENSOR_ID"),
+                sensor_frame_id=environment.get("G1_DISTANCE_FRAME_ID"),
+            )
+        except (OSError, ValueError) as error:
+            persisted_error = str(error)
         path_warnings = model["path_warnings"]
         configured_base_frame = environment.get("G1_DISTANCE_BASE_FRAME", model["root_frame"]).strip()
         if configured_base_frame != model["root_frame"]:
@@ -636,6 +713,7 @@ def calibration_status(
                 reason = "Live calibration evidence was produced by a different G1 model."
             elif live_report.get("ready") is True and _live_report_matches_model(model, live_report):
                 report_matches_model = True
+                mount_confirmation_required = _report_uses_model_mount(model, live_report)
                 reason = (
                     live_report.get("reason")
                     or "Live ROS transform matches the nominal G1 model mount; distances use model-derived geometry."
@@ -652,13 +730,37 @@ def calibration_status(
                 )
         if path_warnings:
             reason = "{} {}".format(reason, " ".join(path_warnings))
-    ready = bool(model and report_matches_model)
+    physically_confirmed = (
+        axis_confirmed
+        and distance_calibration_confirmed
+        and (not mount_confirmation_required or mount_confirmed)
+    )
+    ready = bool(model and report_matches_model and physically_confirmed)
+    if model and report_matches_model and not physically_confirmed:
+        missing_confirmations = [
+            label
+            for label, confirmed in (
+                ("LiDAR axis alignment", axis_confirmed),
+                ("metric distance/footprint calibration", distance_calibration_confirmed),
+                ("physical LiDAR mount", mount_confirmed or not mount_confirmation_required),
+            )
+            if not confirmed
+        ]
+        reason = (
+            "Live ROS transform matches the nominal G1 model, but physical distance conditions "
+            "remain disabled until explicitly confirmed: "
+            + ", ".join(missing_confirmations)
+            + "."
+        )
+    if persisted_error:
+        reason = f"{reason} Stored calibration could not be read: {persisted_error}"
     mounts = {} if not model else {"mid360": model["mount"]}
     missing_footprint = [] if model else ["automatic G1 footprint geometry"]
     return {
         "status": (
             "unavailable" if model_error
             else "model_derived" if ready
+            else "awaiting_operator_confirmation" if report_matches_model
             else "awaiting_live_validation"
         ),
         "ready": ready,
@@ -670,23 +772,16 @@ def calibration_status(
         ),
         "root_frame": None if not model else model["root_frame"],
         "candidate_mounts": mounts,
-        "physical_mount_confirmed": bool(
-            environment.get("G1_LIDAR_MOUNT_CONFIRMED") == "1"
-            or (
-                isinstance(persisted_status, dict)
-                and persisted_status.get("ready") is True
-                and persisted_status.get("model_fingerprint") == (model["model_fingerprint"] if model else None)
-            )
-        ),
+        "physical_mount_confirmed": mount_confirmed,
         "footprint": None if not model else model["footprint"],
         "model_path_warnings": [] if not model else model["path_warnings"],
         "model_fingerprint": None if not model else model["model_fingerprint"],
-        "axis_confirmed": ready,
-        "calibration_confirmed": ready,
+        "axis_confirmed": axis_confirmed,
+        "calibration_confirmed": distance_calibration_confirmed,
         "missing_footprint": missing_footprint,
         "reason": reason,
         "calibration_method": "model_derived_footprint_and_live_ros_transform_check",
-        "calibration_source": "model_derived" if ready else None,
+        "calibration_source": "model_derived" if report_matches_model else None,
         "verification_note": (
             "Footprint dimensions are derived from the G1 EDU 23-DOF model. "
             "Sensor distances and mounts are model-derived/provisional until compared "
@@ -702,6 +797,7 @@ def calibration_status(
             else []
         ),
         "persisted_calibration": persisted_status,
+        "persisted_calibration_error": persisted_error,
     }
 
 

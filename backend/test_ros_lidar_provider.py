@@ -152,6 +152,30 @@ class RosLidarProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(LookupError, "stale"):
             cache.current_frame(topic)
 
+    def test_camera_frame_cache_supports_raw_depth_and_preserves_byte_order(self):
+        topic = "/camera/depth/image_rect_raw"
+        cache = ros_lidar_provider.CameraFrameCache(
+            [{"topic": topic, "frame_id": "camera_depth_optical_frame"}]
+        )
+        depth_data = b"\x01\x00\x02\x00"
+        cache.update_image(
+            topic,
+            "camera_depth_optical_frame",
+            datetime.now(timezone.utc),
+            "16uc1",
+            2,
+            1,
+            4,
+            depth_data,
+            True,
+        )
+
+        frame = cache.current_frame(topic)
+
+        self.assertEqual(frame["encoding"], "16uc1")
+        self.assertTrue(frame["big_endian"])
+        self.assertEqual(base64.b64decode(frame["data_base64"]), depth_data)
+
     def test_camera_frame_cache_rejects_mismatched_frames_unsupported_data_and_large_images(self):
         topic = "/camera/color/image_raw"
         cache = ros_lidar_provider.CameraFrameCache(
@@ -271,6 +295,55 @@ class RosLidarProviderTests(unittest.TestCase):
         stale = cache.current_sample()
         self.assertEqual(stale["status"], "unavailable")
         self.assertIn("stale", stale["reason"])
+
+    def test_imu_and_odometry_history_are_transient_bounded_telemetry(self):
+        low_state = LowStateCache()
+        low_state.update(self.low_state_payload())
+        imu_history = low_state.telemetry_history()
+        self.assertEqual(imu_history["status"], "available")
+        self.assertEqual(len(imu_history["samples"]), 1)
+        self.assertIn("gyroscope", imu_history["samples"][0]["imu_state"])
+
+        odometry = PoseCaptureCache(["odom"], "pelvis")
+        odometry.update("odom", 1.0, 2.0, 0.0, 0.5, datetime.now(timezone.utc), 10.0)
+        history = odometry.telemetry_history()
+        self.assertEqual(history["status"], "available")
+        self.assertEqual(history["frames"][0]["samples"][0]["x"], 1.0)
+
+    def test_pointcloud_preview_cache_limits_points_and_rejects_stale_frames(self):
+        cache = ros_lidar_provider.PointCloudPreviewCache([
+            {"id": "mid360-front", "topic": "/mid360/livox/lidar", "frame_id": "pelvis"},
+        ])
+        points = [
+            (float(index % 40), 0.0, 0.0)
+            for index in range(ros_lidar_provider.MAX_LIDAR_PREVIEW_POINTS + 20)
+        ]
+        cache.update("mid360-front", "pelvis", datetime.now(timezone.utc), points)
+
+        frame = cache.current_frame("mid360-front")
+        self.assertEqual(len(frame["points"]), ros_lidar_provider.MAX_LIDAR_PREVIEW_POINTS)
+        with cache._lock:
+            cache._frames["mid360-front"]["received_monotonic"] -= 1
+        with self.assertRaisesRegex(LookupError, "stale"):
+            cache.current_frame("mid360-front")
+
+    def test_livox_tag_filter_keeps_only_points_with_clean_low_tag_nibble(self):
+        class Point:
+            def __init__(self, x, tag):
+                self.x = x
+                self.tag = tag
+
+            def __getitem__(self, key):
+                return getattr(self, key)
+
+        class TaggedCloud(list):
+            dtype = type("DType", (), {"names": ("x", "y", "z", "tag")})()
+
+        points = TaggedCloud([Point(1.0, 0), Point(2.0, 1), Point(3.0, 16), Point(4.0, 17)])
+
+        filtered = ros_lidar_provider.filter_livox_noise_tags(points)
+
+        self.assertEqual([point.x for point in filtered], [1.0, 3.0])
 
     def test_joint_state_http_endpoint_requires_token_and_disables_caching(self):
         from threading import Thread

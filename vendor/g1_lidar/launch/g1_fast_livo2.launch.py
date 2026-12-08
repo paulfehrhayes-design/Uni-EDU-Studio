@@ -36,9 +36,13 @@ def generate_launch_description():
         'rviz', default_value='true',
         description='Launch RViz2 for visualization'
     )
+    lidar_driver_arg = DeclareLaunchArgument(
+        'lidar_driver', default_value='false',
+        description='Start a separate Livox driver only when no managed driver is running'
+    )
     camera_arg = DeclareLaunchArgument(
-        'camera', default_value='true',
-        description='Launch RealSense D435i camera node'
+        'camera', default_value='false',
+        description='Start a separate RealSense node only when no camera driver is running'
     )
 
     # livox_ros_driver2: PointCloud2 for Fast-LIVO2 compatibility
@@ -47,6 +51,7 @@ def generate_launch_description():
         executable='livox_ros_driver2_node',
         name='livox_lidar_publisher_livo2',
         output='screen',
+        condition=IfCondition(LaunchConfiguration('lidar_driver')),
         parameters=[
             {'xfer_format': 0},
             {'multi_topic': 0},
@@ -88,6 +93,7 @@ def generate_launch_description():
     return LaunchDescription([
         config_arg,
         rviz_arg,
+        lidar_driver_arg,
         camera_arg,
         livox_driver,
         realsense_node,

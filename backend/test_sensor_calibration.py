@@ -262,6 +262,8 @@ class SensorCalibrationTests(unittest.TestCase):
             env={
                 "G1_DISTANCE_BASE_FRAME": model["root_frame"],
                 "G1_LIDAR_MOUNT_CONFIRMED": "1",
+                "G1_LIDAR_AXIS_CONFIRMED": "1",
+                "G1_DISTANCE_CALIBRATION_CONFIRMED": "1",
             },
             live_report={
                 "ready": True,
@@ -292,6 +294,8 @@ class SensorCalibrationTests(unittest.TestCase):
             env={
                 "G1_DISTANCE_BASE_FRAME": model["root_frame"],
                 "G1_LIDAR_MOUNT_CONFIRMED": "1",
+                "G1_LIDAR_AXIS_CONFIRMED": "1",
+                "G1_DISTANCE_CALIBRATION_CONFIRMED": "1",
             },
             live_report={
                 "ready": True,
@@ -312,7 +316,11 @@ class SensorCalibrationTests(unittest.TestCase):
     def test_supplemental_live_tf_source_can_use_the_supported_model_footprint(self):
         model = automatic_calibration_model()
         status = calibration_status(
-            env={"G1_DISTANCE_BASE_FRAME": model["root_frame"]},
+            env={
+                "G1_DISTANCE_BASE_FRAME": model["root_frame"],
+                "G1_LIDAR_AXIS_CONFIRMED": "1",
+                "G1_DISTANCE_CALIBRATION_CONFIRMED": "1",
+            },
             live_report={
                 "ready": True,
                 "model_fingerprint": model["model_fingerprint"],
@@ -405,7 +413,7 @@ class SensorCalibrationTests(unittest.TestCase):
         self.assertFalse(status["ready"])
         self.assertIn("without a matching live transform", status["reason"])
 
-    def test_model_derived_calibration_is_available_without_physical_mount_confirmation(self):
+    def test_model_derived_calibration_stays_provisional_without_operator_confirmation(self):
         model = automatic_calibration_model()
         with tempfile.TemporaryDirectory() as temp_dir:
             cache_path = os.path.join(temp_dir, "sensor-calibration.json")
@@ -430,10 +438,12 @@ class SensorCalibrationTests(unittest.TestCase):
             )
             self.assertFalse(os.path.exists(cache_path))
 
-        self.assertTrue(status["ready"])
-        self.assertEqual(status["status"], "model_derived")
-        self.assertEqual(status["calibration_source"], "model_derived")
-        self.assertFalse(status["physical_mount_confirmed"])
+            self.assertFalse(status["ready"])
+            self.assertEqual(status["status"], "awaiting_operator_confirmation")
+            self.assertEqual(status["calibration_source"], "model_derived")
+            self.assertFalse(status["physical_mount_confirmed"])
+            self.assertIn("LiDAR axis alignment", status["reason"])
+            self.assertIn("physical LiDAR mount", status["reason"])
 
     def test_calibration_rejects_non_model_distance_base_frame(self):
         model = automatic_calibration_model()
@@ -458,6 +468,8 @@ class SensorCalibrationTests(unittest.TestCase):
             env = {
                 "G1_DISTANCE_BASE_FRAME": model["root_frame"],
                 "G1_LIDAR_MOUNT_CONFIRMED": "1",
+                "G1_LIDAR_AXIS_CONFIRMED": "1",
+                "G1_DISTANCE_CALIBRATION_CONFIRMED": "1",
                 "G1_SENSOR_AUTO_CALIBRATION_PERSIST": "1",
                 "G1_SENSOR_CALIBRATION_CACHE_PATH": cache_path,
             }
@@ -500,6 +512,46 @@ class SensorCalibrationTests(unittest.TestCase):
             self.assertFalse(restored["ready"])
             self.assertEqual(restored["status"], "awaiting_live_validation")
             self.assertEqual(restored["model_fingerprint"], model["model_fingerprint"])
+
+    def test_persistence_requires_stable_samples_and_matching_sensor_identity(self):
+        model = automatic_calibration_model()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_path = os.path.join(temp_dir, "sensor-calibration.json")
+            env = {
+                "G1_SENSOR_AUTO_CALIBRATION_PERSIST": "1",
+                "G1_SENSOR_CALIBRATION_CACHE_PATH": cache_path,
+            }
+            calibration = {
+                "ready": True,
+                "stable": True,
+                "model_fingerprint": model["model_fingerprint"],
+                "sensor_id": "mid360-front",
+                "sensor_frame_id": "mid360_link",
+                "stability": {"sample_count": calibration_module.MIN_CALIBRATION_STABILITY_SAMPLES},
+            }
+            calibration_module._write_persisted_calibration(calibration, env)
+            restored = calibration_module._read_persisted_calibration(
+                env,
+                model_fingerprint=model["model_fingerprint"],
+                sensor_id="mid360-front",
+                sensor_frame_id="mid360_link",
+            )
+            self.assertEqual(
+                restored["stability"]["sample_count"],
+                calibration_module.MIN_CALIBRATION_STABILITY_SAMPLES,
+            )
+            with self.assertRaisesRegex(ValueError, "sensor_id does not match"):
+                calibration_module._read_persisted_calibration(
+                    env,
+                    model_fingerprint=model["model_fingerprint"],
+                    sensor_id="different-sensor",
+                    sensor_frame_id="mid360_link",
+                )
+            with self.assertRaisesRegex(ValueError, "Only ready calibrations"):
+                calibration_module._write_persisted_calibration(
+                    {**calibration, "stability": {"sample_count": 1}},
+                    env,
+                )
 
 
 if __name__ == "__main__":

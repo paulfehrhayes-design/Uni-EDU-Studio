@@ -42,6 +42,7 @@ import TeacherCalibrationLoadTest from './components/TeacherCalibrationLoadTest.
 import LegacyArmTargetTester from './components/LegacyArmTargetTester.jsx';
 import ArmMotionPlanner from './components/ArmMotionPlanner.jsx';
 import TeacherRobotControls from './components/TeacherRobotControls.jsx';
+import SensorStreamPreview from './components/SensorStreamPreview.jsx';
 
 const blocklyRuntime = Object.assign({}, Blockly, { Python: pythonGenerator });
 window.Blockly = blocklyRuntime;
@@ -1134,6 +1135,7 @@ export default function App() {
   const [isSensorDiscovering, setIsSensorDiscovering] = useState(false);
   const [sensorOperationStatus, setSensorOperationStatus] = useState('');
   const [sensorOperationBusy, setSensorOperationBusy] = useState('');
+  const [sensorPreviewTarget, setSensorPreviewTarget] = useState(null);
   const [safetyNotice, setSafetyNotice] = useState('');
   const [blockSyncError, setBlockSyncError] = useState('');
 
@@ -6051,20 +6053,34 @@ export default function App() {
                       <p className="text-[10px] uppercase tracking-wide text-cyan-800 font-semibold">Sensors and diagnostics</p>
                       <p className="mt-1 text-[10px] text-slate-600">Teacher-only controls; no network, topic, frame, or route editing.</p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleDiscoverSensors}
-                      disabled={isSensorDiscovering}
-                      className="rounded-lg bg-cyan-700 px-2.5 py-1.5 text-xs font-semibold text-white disabled:opacity-60"
-                    >
-                      {isSensorDiscovering ? 'Discovering…' : 'Discover sensors'}
-                    </button>
+                    <div className="flex flex-wrap justify-end gap-1.5">
+                      {currentUser.role === 'teacher' && (
+                        <button
+                          type="button"
+                          onClick={() => setSensorPreviewTarget({ kind: 'telemetry', title: 'Live IMU and odometry' })}
+                          className="rounded-lg border border-cyan-500 bg-white px-2.5 py-1.5 text-xs font-semibold text-cyan-900"
+                        >
+                          Live telemetry
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleDiscoverSensors}
+                        disabled={isSensorDiscovering}
+                        className="rounded-lg bg-cyan-700 px-2.5 py-1.5 text-xs font-semibold text-white disabled:opacity-60"
+                      >
+                        {isSensorDiscovering ? 'Discovering…' : 'Discover sensors'}
+                      </button>
+                    </div>
                   </div>
                   <p role="status" aria-live="polite" className="mt-2 text-[10px] text-slate-700">
                     {sensorOperationStatus || 'Run discovery to check each source independently.'}
                   </p>
                   {sensorDiagnostics && (
                     <div className="mt-2 space-y-2">
+                      <p className="rounded border border-cyan-100 bg-white px-2 py-1 text-[10px] text-slate-600">
+                        SLAM source: {sensorDiagnostics.mapping?.mode || 'robot_localization'} · {sensorDiagnostics.mapping?.description || 'Check mode configuration before starting another mapper.'}
+                      </p>
                       <div className="rounded-lg border border-cyan-100 bg-white p-2">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-semibold text-slate-800">MID-360</span>
@@ -6107,6 +6123,21 @@ export default function App() {
                           {' · '}
                           Rear distance: {sensorDiagnostics.lidar?.distance?.rear?.ready ? 'ready' : sensorDiagnostics.lidar?.distance?.rear?.error || 'unavailable'}
                         </p>
+                        {currentUser.role === 'teacher' && (
+                          <button
+                            type="button"
+                            onClick={() => setSensorPreviewTarget({
+                              kind: 'lidar',
+                              title: 'MID-360 point cloud',
+                              sourceId: sensorDiagnostics.lidar?.distance?.sources?.[0]?.id
+                                || sensorDiagnostics.lidar?.calibration?.source_status?.[0]?.id
+                                || 'mid360-front',
+                            })}
+                            className="mt-2 rounded-md border border-cyan-300 bg-white px-2 py-1 text-[10px] font-semibold text-cyan-900"
+                          >
+                            Preview point cloud
+                          </button>
+                        )}
                         {(
                           sensorDiagnostics.lidar?.distance?.sources?.length
                             ? sensorDiagnostics.lidar.distance.sources.map((source) => ({ sector: 'forward', source }))
@@ -6150,11 +6181,28 @@ export default function App() {
                             </div>
                             <p className="mt-1 text-[10px] text-slate-600">{source.reason}</p>
                             {[...(source.image_topics || []), ...(source.camera_info_topics || [])].map((topic) => (
-                              <p key={`${topic.name}:${topic.type}`} className="mt-1 break-all text-[10px] text-slate-500">
-                                {topic.name} · {topic.type}
-                                {topic.frame_id ? ` · frame ${topic.frame_id}` : ''}
-                                {topic.age_ms != null ? ` · ${Math.round(topic.age_ms)} ms old` : ''}
-                              </p>
+                              <div key={`${topic.name}:${topic.type}`} className="mt-1 flex flex-wrap items-center justify-between gap-1">
+                                <p className="break-all text-[10px] text-slate-500">
+                                  {topic.name} · {topic.type}
+                                  {topic.frame_id ? ` · frame ${topic.frame_id}` : ''}
+                                  {topic.age_ms != null ? ` · ${Math.round(topic.age_ms)} ms old` : ''}
+                                </p>
+                                {currentUser.role === 'teacher' && topic.type === 'sensor_msgs/msg/Image' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSensorPreviewTarget({
+                                      kind: 'camera',
+                                      topic: topic.name,
+                                      title: topic.name.toLowerCase().includes('depth')
+                                        ? `${sourceId === 'realsense' ? 'D435i' : 'Camera'} depth preview`
+                                        : `${sourceId === 'realsense' ? 'D435i' : 'Camera'} image preview`,
+                                    })}
+                                    className="shrink-0 rounded border border-cyan-200 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-900"
+                                  >
+                                    Preview
+                                  </button>
+                                )}
+                              </div>
                             ))}
                             {source.intrinsics && (
                               <p className="mt-1 text-[10px] text-slate-500">
@@ -6178,6 +6226,13 @@ export default function App() {
                   <p className="mt-2 text-[9px] text-slate-500">
                     Camera frames are transient only. No video is recorded or saved. Registered LiDAR-camera fusion requires verified transforms and time alignment.
                   </p>
+                  {currentUser.role === 'teacher' && (
+                    <SensorStreamPreview
+                      target={sensorPreviewTarget}
+                      token={session?.token || ''}
+                      onClose={() => setSensorPreviewTarget(null)}
+                    />
+                  )}
                 </div>
 
                   </>,

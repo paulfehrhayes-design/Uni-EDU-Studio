@@ -28,7 +28,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Header, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictFloat, ValidationError
 try:
@@ -162,6 +162,9 @@ MAX_NAVIGATION_HOME_REFERENCE_JSON_BYTES = 262_144
 CAMERA_FRAME_MIN_INTERVAL_SECONDS = 0.25
 CAMERA_FRAME_MAX_AGE_MS = 500
 CAMERA_FRAME_MAX_FUTURE_MS = 100
+LIDAR_PREVIEW_MAX_POINTS = 3000
+LIDAR_PREVIEW_MAX_RANGE_M = 40.0
+LIDAR_PREVIEW_MAX_HEIGHT_M = 5.0
 _CAMERA_FRAME_REQUEST_LOCK = threading.Lock()
 _CAMERA_FRAME_LAST_REQUEST: dict[tuple[str, str], float] = {}
 
@@ -5766,6 +5769,14 @@ def _validate_navigation_home_target(snapshot: dict, pose: dict[str, float]) -> 
 
 def _sensor_diagnostics():
     return {
+        "mapping": {
+            "mode": os.getenv("G1_MAPPING_MODE", "robot_localization"),
+            "description": (
+                "Robot-published localization is the active source."
+                if os.getenv("G1_MAPPING_MODE", "robot_localization") == "robot_localization"
+                else "FAST-LIVO2 is selected; do not run the robot-published mapper at the same time."
+            ),
+        },
         "lidar": {
             "discovery": discover_sensors(),
             "distance": distance_sensor_status(),
@@ -5773,6 +5784,39 @@ def _sensor_diagnostics():
         },
         "cameras": discover_camera_sources(),
     }
+
+
+def _sensor_provider_endpoint(path: str) -> tuple[str, str]:
+    provider_url = os.getenv("G1_DISTANCE_PROVIDER_URL", "").strip()
+    provider_token = os.getenv("G1_DISTANCE_PROVIDER_TOKEN", "").strip()
+    parsed_provider = urlsplit(provider_url)
+    if not provider_url or not provider_token or parsed_provider.scheme not in {"http", "https"} or not parsed_provider.netloc:
+        raise HTTPException(status_code=503, detail="Authenticated sensor provider is not configured.")
+    if parsed_provider.scheme == "http" and parsed_provider.hostname not in {"127.0.0.1", "::1", "localhost"}:
+        raise HTTPException(status_code=503, detail="Remote sensor relays require HTTPS.")
+    provider_path = parsed_provider.path.rstrip("/")
+    for suffix in ("/distance/front", "/distance/rear"):
+        if provider_path.endswith(suffix):
+            provider_path = provider_path[:-len(suffix)]
+            break
+    else:
+        raise HTTPException(status_code=503, detail="Sensor provider URL has an unsupported path.")
+    return (
+        urlunsplit((parsed_provider.scheme, parsed_provider.netloc, f"{provider_path}{path}", "", "")),
+        provider_token,
+    )
+
+
+def _rate_limit_sensor_preview(request_key: tuple[str, str]) -> None:
+    now_monotonic = time.monotonic()
+    with _CAMERA_FRAME_REQUEST_LOCK:
+        last_request = _CAMERA_FRAME_LAST_REQUEST.get(request_key)
+        if last_request is not None and now_monotonic - last_request < CAMERA_FRAME_MIN_INTERVAL_SECONDS:
+            raise HTTPException(status_code=429, detail="Sensor preview request rate limit exceeded.")
+        _CAMERA_FRAME_LAST_REQUEST[request_key] = now_monotonic
+        if len(_CAMERA_FRAME_LAST_REQUEST) > 128:
+            oldest_key = min(_CAMERA_FRAME_LAST_REQUEST, key=_CAMERA_FRAME_LAST_REQUEST.get)
+            _CAMERA_FRAME_LAST_REQUEST.pop(oldest_key, None)
 
 
 @app.get("/api/sensors/camera/frame")
@@ -5791,35 +5835,14 @@ def get_robot_camera_frame(
         raise HTTPException(status_code=503, detail="Camera relay configuration is invalid.") from error
     if topic not in {source["topic"] for source in configured_sources}:
         raise HTTPException(status_code=404, detail="Camera topic is not configured for streaming.")
-    now_monotonic = time.monotonic()
     request_key = (user["username"], topic)
-    with _CAMERA_FRAME_REQUEST_LOCK:
-        last_request = _CAMERA_FRAME_LAST_REQUEST.get(request_key)
-        if last_request is not None and now_monotonic - last_request < CAMERA_FRAME_MIN_INTERVAL_SECONDS:
-            raise HTTPException(status_code=429, detail="Camera frame request rate limit exceeded.")
-        _CAMERA_FRAME_LAST_REQUEST[request_key] = now_monotonic
-        if len(_CAMERA_FRAME_LAST_REQUEST) > 128:
-            oldest_key = min(_CAMERA_FRAME_LAST_REQUEST, key=_CAMERA_FRAME_LAST_REQUEST.get)
-            _CAMERA_FRAME_LAST_REQUEST.pop(oldest_key, None)
-    provider_url = os.getenv("G1_DISTANCE_PROVIDER_URL", "").strip()
-    provider_token = os.getenv("G1_DISTANCE_PROVIDER_TOKEN", "").strip()
-    parsed_provider = urlsplit(provider_url)
-    if not provider_url or not provider_token or parsed_provider.scheme not in {"http", "https"} or not parsed_provider.netloc:
-        raise HTTPException(status_code=503, detail="Authenticated sensor provider is not configured.")
-    if parsed_provider.scheme == "http" and parsed_provider.hostname not in {"127.0.0.1", "::1", "localhost"}:
-        raise HTTPException(status_code=503, detail="Remote camera relays require HTTPS.")
-    provider_path = parsed_provider.path.rstrip("/")
-    for suffix in ("/distance/front", "/distance/rear"):
-        if provider_path.endswith(suffix):
-            provider_path = provider_path[:-len(suffix)]
-            break
-    else:
-        raise HTTPException(status_code=503, detail="Sensor provider URL has an unsupported path.")
+    _rate_limit_sensor_preview(request_key)
+    frame_url, provider_token = _sensor_provider_endpoint("/camera/frame")
     frame_url = urlunsplit(
         (
-            parsed_provider.scheme,
-            parsed_provider.netloc,
-            f"{provider_path}/camera/frame",
+            urlsplit(frame_url).scheme,
+            urlsplit(frame_url).netloc,
+            urlsplit(frame_url).path,
             f"topic={quote(topic, safe='')}",
             "",
         )
@@ -5846,14 +5869,25 @@ def get_robot_camera_frame(
     if not isinstance(payload, dict) or payload.get("topic") != topic:
         raise HTTPException(status_code=502, detail="Camera provider returned an invalid source frame.")
     encoding = payload.get("encoding")
-    channel_count = {"rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4, "mono8": 1}.get(encoding)
+    bytes_per_pixel = {
+        "rgb8": 3,
+        "bgr8": 3,
+        "rgba8": 4,
+        "bgra8": 4,
+        "mono8": 1,
+        "16uc1": 2,
+        "mono16": 2,
+        "32fc1": 4,
+    }
+    bytes_per_pixel_value = bytes_per_pixel.get(encoding)
     width = payload.get("width")
     height = payload.get("height")
     step = payload.get("step")
     frame_id = payload.get("frame_id")
     frame_data = payload.get("data_base64")
+    big_endian = payload.get("big_endian", False)
     if (
-        encoding not in {"rgb8", "bgr8", "rgba8", "bgra8", "mono8"}
+        encoding not in bytes_per_pixel
         or isinstance(width, bool)
         or not isinstance(width, int)
         or not 1 <= width <= MAX_CAMERA_WIDTH
@@ -5862,8 +5896,9 @@ def get_robot_camera_frame(
         or not 1 <= height <= MAX_CAMERA_HEIGHT
         or isinstance(step, bool)
         or not isinstance(step, int)
-        or channel_count is None
-        or step < width * channel_count
+        or bytes_per_pixel_value is None
+        or step < width * bytes_per_pixel_value
+        or not isinstance(big_endian, bool)
         or not isinstance(frame_id, str)
         or not isinstance(frame_data, str)
         or len(frame_data) > (MAX_CAMERA_FRAME_BYTES * 4 // 3) + 8
@@ -5909,12 +5944,114 @@ def get_robot_camera_frame(
             "X-Camera-Width": str(width),
             "X-Camera-Height": str(height),
             "X-Camera-Step": str(step),
+            "X-Camera-Big-Endian": "1" if big_endian else "0",
             "X-Camera-Timestamp": str(payload.get("timestamp", "")),
             "X-Camera-Receive-Age-Ms": str(payload.get("receive_age_ms", "")),
             "X-Camera-Stamp-Age-Ms": str(payload.get("stamp_age_ms", "")),
         }
     )
     return Response(content=raw_data, media_type="application/octet-stream", headers=response.headers)
+
+
+@app.get("/api/sensors/lidar/preview")
+def get_robot_lidar_preview(
+    source_id: str = Query(..., min_length=1, max_length=80),
+    user: dict = Depends(auth_required),
+):
+    _require_teacher(user)
+    request_key = (user["username"], f"lidar:{source_id}")
+    _rate_limit_sensor_preview(request_key)
+    preview_url, provider_token = _sensor_provider_endpoint("/lidar/preview")
+    try:
+        provider_response = httpx.get(
+            preview_url,
+            params={"source_id": source_id},
+            headers={"Authorization": f"Bearer {provider_token}", "Accept": "application/json"},
+            timeout=1.0,
+            follow_redirects=False,
+        )
+    except httpx.HTTPError as error:
+        raise HTTPException(status_code=503, detail="LiDAR preview provider could not be reached.") from error
+    try:
+        payload = provider_response.json()
+    except ValueError as error:
+        raise HTTPException(status_code=502, detail="LiDAR preview provider returned invalid JSON.") from error
+    if provider_response.status_code != 200:
+        detail = payload.get("error") if isinstance(payload, dict) else None
+        raise HTTPException(status_code=503, detail=detail if isinstance(detail, str) else "LiDAR preview is unavailable.")
+    points = payload.get("points") if isinstance(payload, dict) else None
+    receive_age_ms = payload.get("receive_age_ms") if isinstance(payload, dict) else None
+    stamp_age_ms = payload.get("stamp_age_ms") if isinstance(payload, dict) else None
+    timestamp = payload.get("timestamp") if isinstance(payload, dict) else None
+    try:
+        captured_at = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+    except ValueError as error:
+        raise HTTPException(status_code=502, detail="LiDAR preview timestamp is invalid.") from error
+    if (
+        not isinstance(payload, dict)
+        or payload.get("source_id") != source_id
+        or not isinstance(payload.get("frame_id"), str)
+        or not isinstance(points, list)
+        or len(points) > LIDAR_PREVIEW_MAX_POINTS
+        or any(
+            not isinstance(point, list)
+            or len(point) != 3
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                for value in point
+            )
+            or abs(float(point[0])) > LIDAR_PREVIEW_MAX_RANGE_M
+            or abs(float(point[1])) > LIDAR_PREVIEW_MAX_RANGE_M
+            or abs(float(point[2])) > LIDAR_PREVIEW_MAX_HEIGHT_M
+            for point in points
+        )
+        or captured_at.tzinfo is None
+        or isinstance(receive_age_ms, bool)
+        or not isinstance(receive_age_ms, (int, float))
+        or not 0 <= float(receive_age_ms) <= CAMERA_FRAME_MAX_AGE_MS
+        or isinstance(stamp_age_ms, bool)
+        or not isinstance(stamp_age_ms, (int, float))
+        or not -CAMERA_FRAME_MAX_FUTURE_MS <= float(stamp_age_ms) <= CAMERA_FRAME_MAX_AGE_MS
+    ):
+        raise HTTPException(status_code=502, detail="LiDAR preview provider returned invalid point data.")
+    captured_age_ms = (
+        datetime.now(timezone.utc) - captured_at.astimezone(timezone.utc)
+    ).total_seconds() * 1000
+    if not -CAMERA_FRAME_MAX_FUTURE_MS <= captured_age_ms <= CAMERA_FRAME_MAX_AGE_MS:
+        raise HTTPException(status_code=503, detail="LiDAR preview timestamp is stale or future-dated.")
+    return JSONResponse(
+        payload,
+        headers={"Cache-Control": "no-store, no-cache, max-age=0"},
+    )
+
+
+@app.get("/api/sensors/telemetry")
+def get_robot_sensor_telemetry(user: dict = Depends(auth_required)):
+    _require_teacher(user)
+    request_key = (user["username"], "telemetry")
+    _rate_limit_sensor_preview(request_key)
+    telemetry_url, provider_token = _sensor_provider_endpoint("/telemetry")
+    try:
+        provider_response = httpx.get(
+            telemetry_url,
+            headers={"Authorization": f"Bearer {provider_token}", "Accept": "application/json"},
+            timeout=1.0,
+            follow_redirects=False,
+        )
+    except httpx.HTTPError as error:
+        raise HTTPException(status_code=503, detail="Sensor telemetry provider could not be reached.") from error
+    try:
+        payload = provider_response.json()
+    except ValueError as error:
+        raise HTTPException(status_code=502, detail="Sensor telemetry provider returned invalid JSON.") from error
+    if provider_response.status_code != 200:
+        detail = payload.get("error") if isinstance(payload, dict) else None
+        raise HTTPException(status_code=503, detail=detail if isinstance(detail, str) else "Sensor telemetry is unavailable.")
+    if not isinstance(payload, dict) or not isinstance(payload.get("imu"), dict) or not isinstance(payload.get("odometry"), list):
+        raise HTTPException(status_code=502, detail="Sensor telemetry provider returned an invalid payload.")
+    return JSONResponse(payload, headers={"Cache-Control": "no-store, no-cache, max-age=0"})
 
 
 @app.get("/api/sensors/status")

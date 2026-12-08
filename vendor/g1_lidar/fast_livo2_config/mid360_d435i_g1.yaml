@@ -1,13 +1,13 @@
 /**:
   ros__parameters:
     common:
-      img_topic: "/camera/color/image_raw"
-      lid_topic: "/livox/lidar"
-      imu_topic: "/livox/imu"
-      img_en: 1
+      img_topic: "/camera/camera/color/image_raw"
+      lid_topic: "/mid360/livox/lidar"
+      imu_topic: "/mid360/livox/imu"
+      img_en: 0
       lidar_en: 1
       ros_driver_bug_fix: false
-      enable_image_processing: true
+      enable_image_processing: false
 
     extrin_calib:
       # LiDAR-IMU extrinsic (MID-360 internal IMU, near identity)

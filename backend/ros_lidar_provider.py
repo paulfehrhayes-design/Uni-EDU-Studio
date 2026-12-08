@@ -40,6 +40,10 @@ MAX_CAMERA_HEIGHT = 720
 MAX_CAMERA_FRAME_BYTES = 4 * 1024 * 1024
 MAX_CAMERA_FRAME_AGE_SECONDS = 0.5
 MIN_CAMERA_CAPTURE_INTERVAL_SECONDS = 0.5
+TELEMETRY_HISTORY_INTERVAL_SECONDS = 0.1
+TELEMETRY_HISTORY_LENGTH = 100
+TELEMETRY_HISTORY_MAX_AGE_SECONDS = TELEMETRY_HISTORY_INTERVAL_SECONDS * TELEMETRY_HISTORY_LENGTH
+MAX_LIDAR_PREVIEW_POINTS = 3000
 SOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]+$")
 ROS_TOPIC_PATTERN = re.compile(r"^/[A-Za-z0-9_/-]+$")
 ROS_FRAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_/]*$")
@@ -212,6 +216,7 @@ class CameraFrameCache:
         height: int,
         step: int,
         data: bytes,
+        big_endian: bool = False,
     ) -> None:
         spec = self._specs.get(topic)
         if spec is None:
@@ -220,9 +225,20 @@ class CameraFrameCache:
             raise ValueError(
                 f"Camera topic {topic} frame {frame_id!r} does not match expected {spec['frame_id']!r}."
             )
-        channels = {"rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4, "mono8": 1}
-        if encoding not in channels:
+        bytes_per_pixel = {
+            "rgb8": 3,
+            "bgr8": 3,
+            "rgba8": 4,
+            "bgra8": 4,
+            "mono8": 1,
+            "16uc1": 2,
+            "mono16": 2,
+            "32fc1": 4,
+        }
+        if encoding not in bytes_per_pixel:
             raise ValueError(f"Camera image encoding {encoding!r} is not supported for preview.")
+        if not isinstance(big_endian, bool):
+            raise ValueError("Camera image byte order must be a boolean.")
         if (
             isinstance(width, bool)
             or not isinstance(width, int)
@@ -234,7 +250,7 @@ class CameraFrameCache:
             or height > MAX_CAMERA_HEIGHT
             or isinstance(step, bool)
             or not isinstance(step, int)
-            or step < width * channels[encoding]
+            or step < width * bytes_per_pixel[encoding]
             or len(data) != step * height
             or len(data) > MAX_CAMERA_FRAME_BYTES
         ):
@@ -253,6 +269,7 @@ class CameraFrameCache:
                 "width": width,
                 "height": height,
                 "step": step,
+                "big_endian": big_endian,
                 "data": bytes(data),
             }
             self._errors.pop(topic, None)
@@ -284,7 +301,75 @@ class CameraFrameCache:
             "width": frame["width"],
             "height": frame["height"],
             "step": frame["step"],
+            "big_endian": frame["big_endian"],
             "data_base64": base64.b64encode(frame["data"]).decode("ascii"),
+        }
+
+
+class PointCloudPreviewCache:
+    def __init__(self, source_specs: list[dict[str, object]]):
+        self._source_ids = {str(source["id"]) for source in source_specs}
+        self._frames: dict[str, dict[str, object]] = {}
+        self._lock = threading.Lock()
+
+    def update(
+        self,
+        source_id: str,
+        frame_id: str,
+        captured_at: datetime,
+        points: Iterable[object],
+    ) -> None:
+        if source_id not in self._source_ids:
+            raise ValueError("Point-cloud source is not configured for preview.")
+        if captured_at.tzinfo is None:
+            raise ValueError("Point-cloud preview timestamp must include a timezone.")
+        bounded_points = []
+        for point in points:
+            try:
+                x, y, z = _point_values(point)
+            except (TypeError, ValueError, IndexError, KeyError):
+                continue
+            if (
+                not all(math.isfinite(value) for value in (x, y, z))
+                or abs(x) > MAX_DISTANCE_METERS
+                or abs(y) > MAX_DISTANCE_METERS
+                or not -5 <= z <= 5
+            ):
+                continue
+            bounded_points.append([round(x, 3), round(y, 3), round(z, 3)])
+            if len(bounded_points) >= MAX_LIDAR_PREVIEW_POINTS:
+                break
+        frame = {
+            "source_id": source_id,
+            "frame_id": frame_id,
+            "timestamp": captured_at.astimezone(timezone.utc).isoformat(),
+            "received_at": datetime.now(timezone.utc).isoformat(),
+            "received_monotonic": time.monotonic(),
+            "points": bounded_points,
+        }
+        with self._lock:
+            self._frames[source_id] = frame
+
+    def current_frame(self, source_id: str) -> dict[str, object]:
+        if source_id not in self._source_ids:
+            raise KeyError("Point-cloud source is not configured for preview.")
+        with self._lock:
+            frame = self._frames.get(source_id)
+        if frame is None:
+            raise LookupError("Waiting for the first point-cloud preview frame.")
+        receive_age = time.monotonic() - float(frame["received_monotonic"])
+        stamp_age = (
+            datetime.now(timezone.utc)
+            - datetime.fromisoformat(str(frame["timestamp"]))
+        ).total_seconds()
+        if receive_age < 0 or stamp_age < -MAX_FUTURE_SKEW_SECONDS:
+            raise ValueError("Point-cloud preview timestamp is invalid or in the future.")
+        if receive_age > MAX_SAMPLE_AGE_SECONDS or stamp_age > MAX_SAMPLE_AGE_SECONDS:
+            raise LookupError("Point-cloud preview is stale.")
+        return {
+            **{key: value for key, value in frame.items() if key != "received_monotonic"},
+            "receive_age_ms": round(receive_age * 1000, 1),
+            "stamp_age_ms": round(stamp_age * 1000, 1),
         }
 
 
@@ -349,6 +434,8 @@ class LowStateCache:
         self._sample: dict[str, object] | None = None
         self._received_monotonic: float | None = None
         self._error: str | None = None
+        self._history: deque[dict[str, object]] = deque(maxlen=TELEMETRY_HISTORY_LENGTH)
+        self._history_recorded_at = 0.0
         self._lock = threading.Lock()
 
     @staticmethod
@@ -421,6 +508,14 @@ class LowStateCache:
             self._sample = sample
             self._received_monotonic = time.monotonic()
             self._error = None
+            now = self._received_monotonic
+            if now - self._history_recorded_at >= TELEMETRY_HISTORY_INTERVAL_SECONDS:
+                self._history.append({
+                    "timestamp": sample["timestamp"],
+                    "imu_state": sample["imu_state"],
+                    "received_monotonic": now,
+                })
+                self._history_recorded_at = now
 
     def mark_unavailable(self, reason: str) -> None:
         with self._lock:
@@ -462,6 +557,24 @@ class LowStateCache:
             **sample,
         }
 
+    def telemetry_history(self) -> dict[str, object]:
+        with self._lock:
+            history = [dict(sample) for sample in self._history]
+            received_monotonic = self._received_monotonic
+        if not history or received_monotonic is None:
+            return {"status": "unavailable", "reason": "Waiting for ROS LowState IMU samples.", "samples": []}
+        age_seconds = time.monotonic() - received_monotonic
+        if age_seconds < 0 or age_seconds > self._maximum_age_seconds:
+            return {"status": "unavailable", "reason": "Latest ROS LowState IMU sample is stale.", "samples": []}
+        for sample in history:
+            sample.pop("received_monotonic", None)
+        return {
+            "status": "available",
+            "source": LOW_STATE_RELAY_SOURCE,
+            "age_ms": round(age_seconds * 1000, 1),
+            "samples": history,
+        }
+
 
 class PoseCaptureCache:
     def __init__(self, frame_ids: list[str], base_frame_id: str):
@@ -477,6 +590,11 @@ class PoseCaptureCache:
         self._base_frame_id = base_frame_id
         self._samples: dict[str, dict[str, object]] = {}
         self._errors: dict[str, str] = {}
+        self._history: dict[str, deque[dict[str, object]]] = {
+            frame_id: deque(maxlen=TELEMETRY_HISTORY_LENGTH)
+            for frame_id in frame_ids
+        }
+        self._history_recorded_at: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def update(
@@ -505,7 +623,7 @@ class PoseCaptureCache:
         if not all(math.isfinite(value) for value in values) or not 0 <= age_ms <= MAX_POSE_AGE_SECONDS * 1000:
             raise ValueError("Pose capture values must be finite and fresh.")
         with self._lock:
-            self._samples[frame_id] = {
+            sample = {
                 "frame_id": frame_id,
                 "base_frame": selected_base_frame,
                 "x": x,
@@ -517,6 +635,11 @@ class PoseCaptureCache:
                 "source": source,
                 "received_monotonic": time.monotonic(),
             }
+            self._samples[frame_id] = sample
+            now = float(sample["received_monotonic"])
+            if now - self._history_recorded_at.get(frame_id, 0.0) >= TELEMETRY_HISTORY_INTERVAL_SECONDS:
+                self._history[frame_id].append(dict(sample))
+                self._history_recorded_at[frame_id] = now
             self._errors.pop(frame_id, None)
 
     def mark_unavailable(self, frame_id: str, reason: str) -> None:
@@ -562,6 +685,30 @@ class PoseCaptureCache:
             "preferred_frame": preferred_frame,
             "poses": poses,
             "error": None if ready_poses else "No fresh odometry or localization TF is available.",
+        }
+
+    def telemetry_history(self) -> dict[str, object]:
+        with self._lock:
+            histories = {
+                frame_id: [dict(sample) for sample in samples]
+                for frame_id, samples in self._history.items()
+            }
+        frames = []
+        for frame_id, samples in histories.items():
+            recent = []
+            for sample in samples:
+                received_at = float(sample.pop("received_monotonic"))
+                if 0 <= time.monotonic() - received_at <= TELEMETRY_HISTORY_MAX_AGE_SECONDS:
+                    sample["age_ms"] = round(
+                        float(sample["age_ms"]) + max(0.0, time.monotonic() - received_at) * 1000,
+                        1,
+                    )
+                    recent.append(sample)
+            frames.append({"frame_id": frame_id, "samples": recent})
+        return {
+            "status": "available" if any(frame["samples"] for frame in frames) else "unavailable",
+            "frames": frames,
+            "reason": None if any(frame["samples"] for frame in frames) else "Waiting for fresh odometry samples.",
         }
 
 
@@ -857,6 +1004,13 @@ def pointcloud_ranges_array(points: object):
     if values.ndim == 2 and values.shape[1] >= 3:
         return np.hypot(values[:, 0], values[:, 1])
     raise ValueError("Point cloud XYZ data must contain x, y, and z fields.")
+
+
+def filter_livox_noise_tags(points: object):
+    fields = getattr(getattr(points, "dtype", None), "names", None)
+    if not fields or "tag" not in fields:
+        return points
+    return [point for point in points if (int(point["tag"]) & 0x0F) == 0]
 
 
 def validate_pointcloud_timestamp(
@@ -1456,6 +1610,7 @@ def serve_http(
     pose_capture_cache: PoseCaptureCache | None = None,
     odometry_pose_caches: list[PoseCaptureCache] | None = None,
     low_state_cache: LowStateCache | None = None,
+    pointcloud_preview_cache: PointCloudPreviewCache | None = None,
 ) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -1466,6 +1621,8 @@ def serve_http(
                 "/healthz",
                 "/calibration",
                 "/camera/frame",
+                "/lidar/preview",
+                "/telemetry",
                 "/joint_state",
                 "/pose",
             }:
@@ -1495,6 +1652,56 @@ def serve_http(
                 else:
                     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
                     self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store, max-age=0")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed_path.path == "/lidar/preview":
+                if pointcloud_preview_cache is None:
+                    self.send_error(503, "LiDAR preview is unavailable")
+                    return
+                try:
+                    query = _parse_nonempty_query_fields(parsed_path.query)
+                    source_ids = query.get("source_id", [])
+                    if len(source_ids) != 1 or any(key != "source_id" for key in query):
+                        raise ValueError("Exactly one configured point-cloud source ID is required.")
+                    payload = pointcloud_preview_cache.current_frame(source_ids[0])
+                except (KeyError, ValueError) as error:
+                    body = json.dumps({"error": str(error)}, separators=(",", ":")).encode("utf-8")
+                    self.send_response(400)
+                except LookupError as error:
+                    body = json.dumps({"error": str(error)}, separators=(",", ":")).encode("utf-8")
+                    self.send_response(503, "LiDAR preview unavailable")
+                else:
+                    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store, max-age=0")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed_path.path == "/telemetry":
+                payload = {
+                    "imu": (
+                        low_state_cache.telemetry_history()
+                        if low_state_cache is not None
+                        else {
+                            "status": "unavailable",
+                            "reason": "ROS LowState relay is unavailable.",
+                            "samples": [],
+                        }
+                    ),
+                    "odometry": [
+                        cache.telemetry_history()
+                        for cache in [pose_capture_cache, *(odometry_pose_caches or [])]
+                        if cache is not None
+                    ],
+                }
+                body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store, max-age=0")
@@ -1628,8 +1835,10 @@ def main() -> None:
     from sensor_calibration import (
         DEFAULT_GEOMETRY_PATH,
         DEFAULT_URDF_PATH,
+        MIN_CALIBRATION_STABILITY_SAMPLES,
         automatic_calibration_model,
         compare_transforms,
+        _write_persisted_calibration,
     )
 
     topic = os.environ.get("G1_LIDAR_TOPIC", "/mid360/livox/lidar")
@@ -1722,6 +1931,7 @@ def main() -> None:
             self.camera_cache = CameraFrameCache(camera_source_specs)
             self.joint_state_cache = JointStateCache()
             self.low_state_cache = LowStateCache()
+            self.pointcloud_preview_cache = PointCloudPreviewCache(source_specs)
             self.pose_capture_cache = PoseCaptureCache(
                 pose_frame_ids,
                 base_frame_id or "unconfigured_base_frame",
@@ -1733,6 +1943,9 @@ def main() -> None:
                 )
                 for odometry_topic in odometry_topics
             }
+            self.calibration_stability_count = 0
+            self.calibration_stability_signature = None
+            self.persisted_calibration_marker = False
             self.cache.update_calibration_status(
                 {
                     "ready": False,
@@ -2123,11 +2336,14 @@ def main() -> None:
                         float(quaternion.z),
                         float(quaternion.w),
                     )
+                point_fields = {field.name for field in message.fields}
+                requested_fields = ("x", "y", "z", "tag") if "tag" in point_fields else ("x", "y", "z")
                 points = point_cloud2.read_points(
                     message,
-                    field_names=("x", "y", "z"),
+                    field_names=requested_fields,
                     skip_nans=False,
                 )
+                points = filter_livox_noise_tags(points)
                 sensor_ranges = pointcloud_ranges_array(points)
                 base_points = transform_points_to_base_array(points, translation, rotation)
                 front_distance, rear_distance, valid_points = select_footprint_distances_array(
@@ -2186,31 +2402,74 @@ def main() -> None:
                     self.get_logger().warning(reason)
                     self.last_tf_warning_at = warning_at
                 return
-            self.cache.update_calibration_status(
-                {
-                    "ready": True,
-                    "status": "model_derived",
-                    "reason": (
-                        "Using the nominal URDF mount and model-derived footprint; "
-                        "physical sensor mounting has not been independently verified."
-                        if model_derived
-                        else "Point cloud transformed to the G1 model root using timestamp-valid "
-                        "TF; the model-derived footprint remains provisional until hardware validation."
-                    ),
-                    "model_fingerprint": calibration_model["model_fingerprint"],
-                    "footprint": footprint,
-                    "calibration_source": "model_derived",
-                    "base_frame_id": base_frame_id,
-                    "transform": None if observed_mount is None else {
-                        "parent_frame": observed_mount["parent_frame"],
-                        "sensor_frame": observed_mount["sensor_frame"],
-                        "translation_m": observed_mount["translation_m"],
-                        "rotation_xyzw": observed_mount["rotation_xyzw"],
-                        "translation_error_m": mount_comparison.get("translation_error_m"),
-                        "rotation_error_rad": mount_comparison.get("rotation_error_rad"),
-                    },
-                }
+            stability_transform = observed_mount or {
+                "parent_frame": base_frame_id,
+                "sensor_frame": source_frame,
+                "translation_m": list(translation),
+                "rotation_xyzw": list(rotation),
+            }
+            stability_signature = (
+                calibration_model["model_fingerprint"],
+                sensor_id,
+                source_frame,
+                tuple(round(float(value), 4) for value in stability_transform["translation_m"]),
+                tuple(round(float(value), 4) for value in stability_transform["rotation_xyzw"]),
             )
+            if stability_signature == self.calibration_stability_signature:
+                self.calibration_stability_count += 1
+            else:
+                self.calibration_stability_signature = stability_signature
+                self.calibration_stability_count = 1
+                self.persisted_calibration_marker = False
+            stable = self.calibration_stability_count >= MIN_CALIBRATION_STABILITY_SAMPLES
+            successful_status = {
+                "ready": True,
+                "status": "model_derived",
+                "reason": (
+                    "Using the nominal URDF mount and model-derived footprint; "
+                    "physical sensor mounting has not been independently verified."
+                    if model_derived
+                    else "Point cloud transformed to the G1 model root using timestamp-valid "
+                    "TF; the model-derived footprint remains provisional until hardware validation."
+                ),
+                "model_fingerprint": calibration_model["model_fingerprint"],
+                "sensor_id": sensor_id,
+                "sensor_frame_id": source_frame,
+                "footprint": footprint,
+                "calibration_source": "model_derived",
+                "base_frame_id": base_frame_id,
+                "stable": stable,
+                "stability": {
+                    "sample_count": self.calibration_stability_count,
+                    "required_samples": MIN_CALIBRATION_STABILITY_SAMPLES,
+                    "matching_transform": True,
+                },
+                "transform": None if observed_mount is None else {
+                    "parent_frame": observed_mount["parent_frame"],
+                    "sensor_frame": observed_mount["sensor_frame"],
+                    "translation_m": observed_mount["translation_m"],
+                    "rotation_xyzw": observed_mount["rotation_xyzw"],
+                    "translation_error_m": mount_comparison.get("translation_error_m"),
+                    "rotation_error_rad": mount_comparison.get("rotation_error_rad"),
+                },
+            }
+            self.cache.update_calibration_status(successful_status)
+            if (
+                stable
+                and os.environ.get("G1_SENSOR_AUTO_CALIBRATION_PERSIST", "0") == "1"
+                and not self.persisted_calibration_marker
+            ):
+                try:
+                    _write_persisted_calibration(successful_status)
+                    self.persisted_calibration_marker = True
+                    self.get_logger().info(
+                        "Persisted stable model-derived MID-360 calibration after "
+                        f"{self.calibration_stability_count} matching samples."
+                    )
+                except (OSError, ValueError) as error:
+                    self.get_logger().warning(
+                        f"Could not persist stable model-derived calibration: {error}"
+                    )
             self.cache.update_source_distances(
                 source_id,
                 front_distance,
@@ -2246,6 +2505,14 @@ def main() -> None:
                 },
                 valid_points=valid_points,
             )
+            point_count = len(base_points)
+            preview_stride = max(1, point_count // MAX_LIDAR_PREVIEW_POINTS)
+            self.pointcloud_preview_cache.update(
+                source_id,
+                base_frame_id,
+                captured_at,
+                base_points[::preview_stride],
+            )
             self.processed_clouds += 1
             now = time.monotonic()
             diagnostic_elapsed = now - self.last_diagnostic_at
@@ -2280,6 +2547,7 @@ def main() -> None:
                     int(message.height),
                     int(message.step),
                     message.data,
+                    bool(message.is_bigendian),
                 )
             except (TypeError, ValueError, IndexError) as error:
                 self.camera_cache.mark_unavailable(
@@ -2302,6 +2570,7 @@ def main() -> None:
             for odometry_topic in odometry_topics
         ],
         node.low_state_cache,
+        node.pointcloud_preview_cache,
     )
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()

@@ -1,0 +1,129 @@
+# G1 sensors, previews, and calibration
+
+This guide covers the MID-360 LiDAR, the D435i and other ROS camera topics, sensor previews, and the mapping source used by Uni-EDU-Studio. The installer configures ROS communication and the application relay; it cannot physically calibrate or validate a robot without measurements from that robot.
+
+## 1. Install the application sensor services
+
+Run this on the G1's onboard computer, from the Uni-EDU-Studio checkout:
+
+```bash
+G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" INSTALL_G1_LIDAR=1 bash backend/install_g1_service.sh
+```
+
+For a complete onboard software setup, use the all-in-one setup command instead:
+
+```bash
+G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" bash backend/setup_g1_complete.sh
+```
+
+This command installs the app and sensors, enables stable model-derived LiDAR calibration caching, builds the bundled G1 SLAM bringup workspace, and starts a read-only Nav2 gateway on loopback. It does not enable physical movement. Mapping remains in `robot_localization` mode and both the app backend and gateway keep execution switches off until commissioned with fresh map, TF, e-stop, and robot-health evidence.
+
+The installer supports Ubuntu 22.04 with ROS 2 Humble on the host, or Ubuntu 20.04 with its Humble sensor runtime in the supplied container. It installs/enables the ROS services, starts the read-only sensor provider even when distance calibration is pending, and configures the app to use robot-published localization by default.
+
+The LiDAR network interface must be connected to the G1 network. The MID-360 factory address is `192.168.123.120`; the host address must be on the same subnet. Check the actual interface and route before installing:
+
+```bash
+ip -br address
+ip route get 192.168.123.120
+ping -c 3 192.168.123.120
+```
+
+If automatic discovery cannot identify the host address, rerun with the actual address on the interface connected to the robot:
+
+```bash
+G1_LIDAR_HOST_IP=192.168.123.123 G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" INSTALL_G1_LIDAR=1 bash backend/install_g1_service.sh
+```
+
+Replace `192.168.123.123` with the address reported on the target computer; do not copy the example blindly. The installer writes the Livox ports from the Unitree guide (LiDAR ports 56100–56500 and host ports 56101–56501), uses `pcl_data_type: 1`, and sets driver-side extrinsics to zero. The application applies one TF/model transform; a second 180-degree driver transform would risk rotating the cloud twice. The vendor config's `roll: 180` is not treated as verified physical calibration. Confirm the actual mount orientation before enabling physical distance conditions.
+
+The managed ROS 2 driver publishes PointCloud2 at `/mid360/livox/lidar` and IMU at `/mid360/livox/imu`. Do not launch a second Livox driver on the same device/ports.
+
+## 2. Connect camera sources
+
+The provider subscribes to camera image topics visible during installation. It relays ROS `sensor_msgs/msg/Image` topics, including `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`, `16UC1`, `mono16`, and `32FC1`. It does not record frames.
+
+If the D435i ROS image topics are not already running when the installer discovers sensors, install the RealSense SDK and ROS 2 wrapper on the computer that can access the USB camera. Follow the vendor instructions in [vendor/realsense-ros/README.md](../vendor/realsense-ros/README.md#installation-on-ubuntu); for Jetson, use the linked Jetson installation guide and install the matching `librealsense2-dev` SDK components. Choose one SDK installation method only. Install the Humble wrapper from ROS packages where available, or build the bundled `vendor/realsense-ros` source against the installed SDK.
+
+Start the D435i with depth, color, and IMU enabled:
+
+```bash
+source /opt/ros/humble/setup.bash
+ros2 launch realsense2_camera rs_launch.py \
+  enable_color:=true enable_depth:=true \
+  enable_gyro:=true enable_accel:=true unite_imu_method:=2
+```
+
+The common wrapper topics are `/camera/camera/color/image_raw` and `/camera/camera/depth/image_rect_raw`; use the live topic names and frame IDs reported by the running driver rather than assuming these defaults. Confirm the streams and headers:
+
+```bash
+ros2 topic list | grep -E 'image_raw|image_rect_raw|camera_info|/imu'
+ros2 topic echo --once --field header.frame_id /camera/camera/color/image_raw
+ros2 topic echo --once --field header.frame_id /camera/camera/depth/image_rect_raw
+```
+
+After starting a camera driver that was absent during the initial installation, rerun the installer command in section 1 so its fresh image topics and exact frame IDs are added to the provider allowlist. Preserve any already-discovered Unitree image topics when overriding `G1_CAMERA_TOPICS_JSON`.
+
+The teacher-only **Sensors and diagnostics** panel provides:
+
+- **Preview point cloud** — a transient, base-frame top view of the latest bounded MID-360 point sample.
+- **Preview** beside each discovered image topic — displays RGB or depth data.
+- **Live telemetry** — short in-memory histories of LowState IMU and available odometry/localization poses.
+
+Preview routes require teacher authentication, enforce request/frame size and freshness limits, disable caching, and do not write images or telemetry to disk.
+
+## 3. Calibration and safe operating state
+
+The G1 URDF and collision geometry provide nominal starting values only. In particular, the model-derived sensor mount and footprint are not measurements of the physical robot. Livox tag filtering discards returns whose low tag nibble is nonzero when the driver includes a `tag` field.
+
+On a new installation, axis alignment and metric calibration confirmations default to **off**. A live TF that agrees with the URDF is not independent physical evidence. While confirmations are off:
+
+- Sensor diagnostics, previews, camera relay, IMU, and pose samples remain available.
+- LiDAR distance conditions stay fail-closed and report that calibration is pending.
+- Do not set confirmation flags based only on the nominal model or a successful ROS connection.
+
+The provider now automatically collects 20 consecutive matching live model/TF samples and persists the model-derived candidate to
+`~/.config/uni-edu-studio/sensor-calibration.json`. This is automatic candidate stabilization, not physical calibration:
+it does not prove the mount, footprint, camera intrinsics, camera-LiDAR extrinsic, or locomotion scale. The cache is invalidated
+when the G1 model fingerprint or sensor identity/frame changes.
+
+Only after separately verifying the physical LiDAR axis/mount and the robot footprint/distance response against known references should an operator re-run installation with explicit confirmations:
+
+```bash
+G1_LIDAR_AXIS_CONFIRMED=1 \
+G1_DISTANCE_CALIBRATION_CONFIRMED=1 \
+G1_LIDAR_MOUNT_CONFIRMED=1 \
+G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" \
+INSTALL_G1_LIDAR=1 bash backend/install_g1_service.sh
+```
+
+These are operator assertions, not automatic calibration. Reset them to `0` and rerun the same installer to disable distance conditions. The application does not currently have independent on-robot measurements that can certify the mount, footprint, or camera-to-LiDAR transform. Do not enable camera/LiDAR fusion using the sample values in `vendor/g1_lidar/fast_livo2_config`; their camera extrinsic and intrinsics are explicitly placeholders.
+
+## 4. Mapping source and conflict prevention
+
+`G1_MAPPING_MODE` defaults to `robot_localization`, which uses localization/odometry topics published by the robot. Keep this mode for normal G1 operation. The application provider does not start a second mapper.
+
+FAST-LIVO2 is experimental and is not launched by the installer. Its config now points at the managed MID-360 topics, but LiDAR-to-IMU and camera extrinsics still require physical calibration. The helper script refuses normal launch unless `G1_MAPPING_MODE=fast_livo2`, explicit LiDAR/IMU calibration confirmation is supplied, the image-fusion configuration no longer contains TODO placeholders, and no known robot-localization topics are active. It also does not launch a second Livox driver by default.
+
+For an explicitly selected, manual FAST-LIVO2 trial, first ensure the robot's mapper is stopped and then configure/reinstall with:
+
+```bash
+G1_MAPPING_MODE=fast_livo2 G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" INSTALL_G1_LIDAR=1 bash backend/install_g1_service.sh
+```
+
+Do not set the calibration-confirmation variables until verified. The helper's topic check is a guard, not proof that all competing publishers have stopped. If any robot localization topics remain active, use the default robot mode instead.
+
+## 5. Verify and troubleshoot
+
+1. In the app, sign in as a teacher, open **Sensors and diagnostics**, and select **Discover sensors**.
+2. Confirm that MID-360 has fresh `/mid360/livox/lidar` point clouds in its expected frame and that camera image topics show fresh timestamps.
+3. Use the preview controls to inspect orientation, frame IDs, depth values, and data age. The preview is diagnostic; visual alignment alone does not calibrate an extrinsic.
+4. On the robot, inspect managed services:
+
+   ```bash
+   systemctl --user status uni-edu-studio uni-edu-lidar-provider uni-edu-lidar-driver
+   journalctl --user -u uni-edu-lidar-provider -n 100 --no-pager
+   ```
+
+5. If the driver or camera starts after the app, rerun discovery. To add a previously absent camera topic to the provider's startup allowlist, rerun the installer after the topic has fresh messages and a valid `header.frame_id`.
+
+If diagnostics show a ROS connection but no fresh data, check the NIC route, topic type, QoS, frame IDs, and whether a second driver is competing for the sensor. No command in this document has been tested against a live robot in this workspace; verify the exact hardware, interface names, camera package availability, and calibration on the G1 before enabling physical distance conditions.

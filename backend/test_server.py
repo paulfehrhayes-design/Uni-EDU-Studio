@@ -1811,6 +1811,10 @@ class ServerClassroomTests(unittest.TestCase):
         self.assertEqual(
             result,
             {
+                'mapping': {
+                    'mode': 'robot_localization',
+                    'description': 'Robot-published localization is the active source.',
+                },
                 'lidar': {
                     'discovery': discovery,
                     'distance': distance,
@@ -3453,6 +3457,13 @@ class NavigationHomeTests(unittest.TestCase):
                 headers=self.teacher_headers,
                 params={'topic': topic},
             )
+            server._CAMERA_FRAME_LAST_REQUEST.clear()
+            payload.update(encoding='16uc1', step=2, data_base64='AQI=', big_endian=True)
+            depth_response = self.client.get(
+                '/api/sensors/camera/frame',
+                headers=self.teacher_headers,
+                params={'topic': topic},
+            )
 
         self.assertEqual(teacher_response.status_code, 200)
         self.assertEqual(teacher_response.content, b'abc')
@@ -3463,8 +3474,78 @@ class NavigationHomeTests(unittest.TestCase):
         self.assertEqual(limited_response.status_code, 429)
         self.assertEqual(stale_response.status_code, 503)
         self.assertEqual(invalid_stride_response.status_code, 502)
-        self.assertEqual(provider_request.call_count, 3)
+        self.assertEqual(depth_response.status_code, 200)
+        self.assertEqual(depth_response.content, b'\x01\x02')
+        self.assertEqual(depth_response.headers['X-Camera-Big-Endian'], '1')
+        self.assertEqual(provider_request.call_count, 4)
         self.assertEqual(provider_request.call_args.kwargs['headers']['Authorization'], 'Bearer provider-token')
+
+    def test_sensor_preview_routes_are_teacher_only_and_bound_pointcloud_data(self):
+        point_payload = {
+            'source_id': 'mid360-front',
+            'frame_id': 'pelvis',
+            'timestamp': server.datetime.now(server.timezone.utc).isoformat(),
+            'receive_age_ms': 5,
+            'stamp_age_ms': 8,
+            'points': [[1.0, 0.1, 0.0]],
+        }
+        telemetry_payload = {
+            'imu': {'status': 'available', 'samples': []},
+            'odometry': [],
+        }
+        provider_payload = point_payload
+        provider_response = type('ProviderResponse', (), {
+            'status_code': 200,
+            'json': lambda self: provider_payload,
+        })()
+        server._CAMERA_FRAME_LAST_REQUEST.clear()
+        with patch.dict(
+            os.environ,
+            {
+                'G1_DISTANCE_PROVIDER_URL': 'http://127.0.0.1:8181/distance/front',
+                'G1_DISTANCE_PROVIDER_TOKEN': 'provider-token',
+            },
+        ), patch.object(server.httpx, 'get', return_value=provider_response) as provider_request:
+            point_response = self.client.get(
+                '/api/sensors/lidar/preview',
+                headers=self.teacher_headers,
+                params={'source_id': 'mid360-front'},
+            )
+            point_limited = self.client.get(
+                '/api/sensors/lidar/preview',
+                headers=self.teacher_headers,
+                params={'source_id': 'mid360-front'},
+            )
+            point_student = self.client.get(
+                '/api/sensors/lidar/preview',
+                headers=self.student_headers,
+                params={'source_id': 'mid360-front'},
+            )
+            self.assertEqual(point_response.status_code, 200)
+            self.assertEqual(point_response.json()['points'], point_payload['points'])
+            self.assertEqual(point_response.headers['Cache-Control'], 'no-store, no-cache, max-age=0')
+            self.assertEqual(point_limited.status_code, 429)
+            self.assertEqual(point_student.status_code, 403)
+            self.assertTrue(provider_request.call_args.args[0].endswith('/lidar/preview'))
+
+            server._CAMERA_FRAME_LAST_REQUEST.clear()
+            provider_payload = {**point_payload, 'points': [[float('nan'), 0.0, 0.0]]}
+            invalid_point = self.client.get(
+                '/api/sensors/lidar/preview',
+                headers=self.teacher_headers,
+                params={'source_id': 'mid360-front'},
+            )
+            self.assertEqual(invalid_point.status_code, 502)
+
+            server._CAMERA_FRAME_LAST_REQUEST.clear()
+            provider_payload = telemetry_payload
+            telemetry_response = self.client.get(
+                '/api/sensors/telemetry',
+                headers=self.teacher_headers,
+            )
+            self.assertEqual(telemetry_response.status_code, 200)
+            self.assertEqual(telemetry_response.json(), telemetry_payload)
+            self.assertTrue(provider_request.call_args.args[0].endswith('/telemetry'))
 
 
 class LegacyArmWorkspaceTests(unittest.TestCase):
