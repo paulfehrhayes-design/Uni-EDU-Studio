@@ -414,6 +414,27 @@ if [[ "$ROS_RUNTIME" == "container" ]]; then
     echo "Docker is installed but its daemon is unavailable." >&2
     exit 1
   fi
+  if ! sudo docker buildx version >/dev/null 2>&1; then
+    echo "Docker Buildx is required for the cached ROS image build; checking configured apt sources."
+    sudo apt-get update
+    BUILDX_PACKAGE=""
+    for candidate in docker-buildx-plugin docker-buildx; do
+      if apt-cache show "$candidate" 2>/dev/null | grep -q '^Package:'; then
+        BUILDX_PACKAGE="$candidate"
+        break
+      fi
+    done
+    if [[ -z "$BUILDX_PACKAGE" ]]; then
+      echo "Docker Buildx is missing and no Buildx package is available from the configured apt sources." >&2
+      echo "Install the Docker Buildx CLI plugin from a trusted package source, then rerun this installer." >&2
+      exit 1
+    fi
+    sudo apt-get install -y "$BUILDX_PACKAGE"
+    if ! sudo docker buildx version >/dev/null 2>&1; then
+      echo "Installed $BUILDX_PACKAGE, but Docker Buildx is still unavailable." >&2
+      exit 1
+    fi
+  fi
   DOCKER_ROOT="$(sudo docker info --format '{{.DockerRootDir}}')"
   AVAILABLE_BYTES="$(df -PB1 "$DOCKER_ROOT" | awk 'NR == 2 {print $4}')"
   if [[ ! "$AVAILABLE_BYTES" =~ ^[0-9]+$ ]] || (( AVAILABLE_BYTES < 8589934592 )); then
