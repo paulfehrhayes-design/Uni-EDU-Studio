@@ -1483,6 +1483,7 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     }
   };
 
+  addFrame(true);
   if (programNodes) executeNodes(programNodes);
   else commandMatches.forEach(executeCommand);
 

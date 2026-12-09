@@ -45,6 +45,22 @@ if [[ "$ARCH" != "amd64" && "$ARCH" != "arm64" ]]; then
   echo "Unsupported Ubuntu architecture for this installer: $ARCH" >&2
   exit 1
 fi
+G1_D435I_AUTO_START="${G1_D435I_AUTO_START:-1}"
+if [[ "$G1_D435I_AUTO_START" == "1" ]]; then
+  REALSENSE_UDEV_RULE="/etc/udev/rules.d/99-uni-edu-realsense.rules"
+  if ! sudo cmp -s "$PROJECT_DIR/backend/ros/udev/99-uni-edu-realsense.rules" "$REALSENSE_UDEV_RULE"; then
+    echo "Installing host udev permissions for the Intel RealSense D435i (8086:0b3a)."
+    sudo install -D -m 644 \
+      "$PROJECT_DIR/backend/ros/udev/99-uni-edu-realsense.rules" \
+      "$REALSENSE_UDEV_RULE"
+    sudo udevadm control --reload-rules
+    sudo udevadm trigger --subsystem-match=usb \
+      --attr-match=idVendor=8086 --attr-match=idProduct=0b3a
+    sudo udevadm settle
+  else
+    echo "RealSense D435i udev permissions are already configured."
+  fi
+fi
 
 SAVED_HOST_IP=""
 SAVED_DEVICE_IP=""
@@ -137,7 +153,6 @@ print(json.dumps(topics[:8], separators=(",", ":")))
 G1_CAMERA_TOPICS_JSON="${G1_CAMERA_TOPICS_JSON:-${SAVED_CAMERA_TOPICS_JSON:-$DISCOVERED_CAMERA_TOPICS_JSON}}"
 G1_LIDAR_PUBLISH_FREQ="${G1_LIDAR_PUBLISH_FREQ:-${SAVED_PUBLISH_FREQ:-20.0}}"
 G1_MAPPING_MODE="${G1_MAPPING_MODE:-robot_localization}"
-G1_D435I_AUTO_START="${G1_D435I_AUTO_START:-1}"
 G1_SLAM_AUTO_START="${G1_SLAM_AUTO_START:-1}"
 if [[ ( -z "$G1_CAMERA_TOPICS_JSON" || "$G1_CAMERA_TOPICS_JSON" == "[]" ) &&
       "$G1_D435I_AUTO_START" == "1" ]]; then
@@ -446,14 +461,23 @@ if [[ "$ROS_RUNTIME" == "container" ]]; then
   else
     echo "Building the lightweight ROS 2 Humble sensor runtime; reusing the detected ROS point-cloud source without building a Livox driver."
   fi
+  ROS_PACKAGE_REFRESH=0
+  if [[ "${G1_REFRESH_ROS_PACKAGES:-0}" == "1" ]]; then
+    ROS_PACKAGE_REFRESH="$(date -u +%s)"
+    echo "Refreshing ROS package versions as requested by G1_REFRESH_ROS_PACKAGES=1."
+  else
+    echo "Reusing cached ROS package layer; changed source files or a newer base image will still rebuild their affected layers."
+  fi
   sudo env DOCKER_BUILDKIT=1 docker build --pull \
     --build-arg "INSTALL_LIVOX_DRIVER=$DRIVER_REQUIRED" \
-    --build-arg "ROS_PACKAGE_REFRESH=$(date -u +%s)" \
+    --build-arg "ROS_PACKAGE_REFRESH=$ROS_PACKAGE_REFRESH" \
     -t uni-edu-lidar-humble:local \
     -f "$PROJECT_DIR/backend/ros/docker/Dockerfile" "$PROJECT_DIR"
 else
+  HOST_ROS_BOOTSTRAP=0
   if [[ ! -f "/opt/ros/$ROS_DISTRO_REQUIRED/setup.bash" ]]; then
     echo "Installing ROS 2 ${ROS_DISTRO_REQUIRED^} on Ubuntu ${VERSION_ID}. This uses apt and requires sudo."
+    HOST_ROS_BOOTSTRAP=1
     sudo apt-get update
     sudo apt-get install -y software-properties-common curl
     sudo add-apt-repository -y universe
@@ -482,8 +506,22 @@ else
     "ros-${ROS_DISTRO_REQUIRED}-tf2-ros"
     python3-colcon-common-extensions git cmake build-essential
   )
-  sudo apt-get update
-  sudo apt-get install -y "${HOST_ROS_PACKAGES[@]}"
+  MISSING_HOST_PACKAGES=()
+  for package in "${HOST_ROS_PACKAGES[@]}"; do
+    if ! dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null | grep -qx installed; then
+      MISSING_HOST_PACKAGES+=("$package")
+    fi
+  done
+  if [[ "$HOST_ROS_BOOTSTRAP" == "1" ||
+        "${#MISSING_HOST_PACKAGES[@]}" -gt 0 ||
+        "${G1_REFRESH_ROS_PACKAGES:-0}" == "1" ]]; then
+    if [[ "$HOST_ROS_BOOTSTRAP" != "1" ]]; then
+      sudo apt-get update
+    fi
+    sudo apt-get install -y "${HOST_ROS_PACKAGES[@]}"
+  else
+    echo "ROS packages are unchanged and installed; skipping apt update/install. Set G1_REFRESH_ROS_PACKAGES=1 to check for package updates."
+  fi
 
   mkdir -p "$STATE_WS"
   STATE_SOURCE_SIGNATURE="$(
@@ -746,7 +784,7 @@ $PROVIDER_DEPENDENCIES
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/docker run --rm --name uni-edu-lidar-provider --network host $CAMERA_USB_ARGS$CAMERA_DEVICE_ARGS --env-file $ENV_FILE -v $FASTDDS_PROFILE_FILE:/config/fastdds_profile.xml:ro --env G1_SENSOR_URDF_PATH=/opt/uni-edu/g1_23dof.urdf.txt --env G1_SENSOR_GEOMETRY_PATH=/opt/uni-edu/g1_23dof.xml uni-edu-lidar-humble:local ros2 launch /opt/uni-edu/ros/g1_sensor_runtime.launch.py
+ExecStart=/usr/bin/docker run --rm --name uni-edu-lidar-provider --network host --env-file $ENV_FILE --env G1_D435I_AUTO_START=0 -v $FASTDDS_PROFILE_FILE:/config/fastdds_profile.xml:ro --env G1_SENSOR_URDF_PATH=/opt/uni-edu/g1_23dof.urdf.txt --env G1_SENSOR_GEOMETRY_PATH=/opt/uni-edu/g1_23dof.xml uni-edu-lidar-humble:local ros2 launch /opt/uni-edu/ros/g1_sensor_runtime.launch.py
 ExecStop=/usr/bin/docker stop --time 10 uni-edu-lidar-provider
 Restart=on-failure
 RestartSec=3
@@ -754,6 +792,33 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
+  if [[ "$G1_D435I_AUTO_START" == "1" ]]; then
+    sudo tee /etc/systemd/system/uni-edu-d435i.service >/dev/null <<EOF
+[Unit]
+Description=Uni EDU D435i RealSense ROS 2 container
+After=network-online.target docker.service uni-edu-lidar-provider.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/docker run --rm --name uni-edu-d435i --network host $CAMERA_USB_ARGS$CAMERA_DEVICE_ARGS --env-file $ENV_FILE -v $FASTDDS_PROFILE_FILE:/config/fastdds_profile.xml:ro uni-edu-lidar-humble:local ros2 launch realsense2_camera rs_launch.py camera_name:=camera enable_color:=true enable_depth:=true enable_gyro:=true enable_accel:=true unite_imu_method:=2
+ExecStop=/usr/bin/docker stop --time 10 uni-edu-d435i
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  elif [[ -f /etc/systemd/system/uni-edu-d435i.service ]]; then
+    if sudo systemctl is-active --quiet uni-edu-d435i.service; then
+      sudo systemctl stop uni-edu-d435i.service
+    fi
+    if sudo systemctl is-enabled --quiet uni-edu-d435i.service; then
+      sudo systemctl disable uni-edu-d435i.service
+    fi
+    sudo rm -f /etc/systemd/system/uni-edu-d435i.service
+  fi
   sudo systemctl daemon-reload
   if [[ "$DRIVER_REQUIRED" == "1" ]]; then
     sudo systemctl enable uni-edu-lidar-driver.service
@@ -763,6 +828,10 @@ EOF
   fi
   sudo systemctl enable uni-edu-lidar-provider.service
   sudo systemctl restart uni-edu-lidar-provider.service
+  if [[ "$G1_D435I_AUTO_START" == "1" ]]; then
+    sudo systemctl enable uni-edu-d435i.service
+    sudo systemctl restart uni-edu-d435i.service
+  fi
 else
   if [[ "$DRIVER_REQUIRED" == "1" ]]; then
     for service in uni-edu-lidar-driver.service uni-edu-lidar-provider.service; do

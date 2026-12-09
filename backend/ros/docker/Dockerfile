@@ -11,7 +11,7 @@ ARG ROS_PACKAGE_REFRESH=0
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
-    && echo "Refreshing ROS packages: ${ROS_PACKAGE_REFRESH}" \
+    && echo "ROS package refresh token: ${ROS_PACKAGE_REFRESH}" \
     && apt-get update && apt-get install -y --no-install-recommends \
     ros-humble-launch-ros \
     ros-humble-navigation2 \

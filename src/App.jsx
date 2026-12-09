@@ -6420,7 +6420,6 @@ export default function App() {
                 onPlaybackToggle={(playing) => playing ? startSimulationPreview() : pauseSimulationPreview()}
                 onPlaybackReset={resetSimulationPreview}
                 onPlaybackSpeedChange={handlePlaybackSpeedChange}
-                workspacePanelRef={workspacePanelRef}
               />
             </div>
           </>

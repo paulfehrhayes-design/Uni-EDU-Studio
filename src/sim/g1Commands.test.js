@@ -312,6 +312,16 @@ test('wait command is bounded, included in the IDE catalog, and previews its ful
   assert.equal(frames.at(-1).actions[0].label, 'Wait');
 });
 
+test('simulation playback begins at the origin before applying the first command', () => {
+  const frames = buildG1SimulationFrames('robot.walktime(1)');
+
+  assert.deepEqual(
+    { x: frames[0].x, y: frames[0].y, time: frames[0].time },
+    { x: 0, y: 0, time: 0 },
+  );
+  assert.ok(frames.at(-1).x > 0);
+});
+
 test('all step-count Blocks use a whole-number range of 1 through 20', () => {
   for (const method of ['walk', 'backward', 'slowwalk', 'fastwalk']) {
     const [block] = getG1BlocklyCommandBlocks([G1_COMMANDS.find((entry) => entry.method === method)]);
@@ -526,7 +536,10 @@ test('simulator selects else for out-of-sector or missing obstacles', () => {
   const noObstacle = buildG1SimulationFrames(program, { obstacles: [] });
   assert.equal(sideObstacle.at(-1).heading, 90);
   assert.equal(noObstacle.at(-1).heading, 90);
-  assert.match(noObstacle[1].timeline[0].summary, /40\.00 m < 1 m → else/);
+  const noObstacleCondition = noObstacle.find((frame) => (
+    frame.timeline.some(({ summary }) => /40\.00 m < 1 m → else/.test(summary))
+  ));
+  assert.ok(noObstacleCondition);
 });
 
 test('simulator evaluates rear obstacle distance behind the robot', () => {
@@ -539,7 +552,10 @@ test('simulator evaluates rear obstacle distance behind the robot', () => {
   );
   assert.ok(frames.at(-1).x > 0.3);
   assert.equal(frames.at(-1).heading, 0);
-  assert.match(frames[1].timeline[0].summary, /Nearest rear obstacle: 0\.70 m < 1 m → then/);
+  const rearCondition = frames.find((frame) => (
+    frame.timeline.some(({ summary }) => /Nearest rear obstacle: 0\.70 m < 1 m → then/.test(summary))
+  ));
+  assert.ok(rearCondition);
 });
 
 test('G1 parser reads Blockly Python formatting and semicolon-terminated commands', () => {

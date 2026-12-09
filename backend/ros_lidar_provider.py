@@ -26,6 +26,7 @@ MAX_LOW_STATE_AGE_SECONDS = 0.25
 LOW_STATE_RELAY_SOURCE = "ros2:/uni_edu/low_state"
 MAX_POSE_AGE_SECONDS = 1.0
 POSE_CAPTURE_UPDATE_INTERVAL_SECONDS = 0.01
+TF_CAPTURE_LOOKUP_TIMEOUT_SECONDS = 0.2
 MAX_FUTURE_SKEW_SECONDS = 0.1
 MAX_DISTANCE_METERS = 40.0
 TF_WARNING_INTERVAL_SECONDS = 5.0
@@ -331,6 +332,7 @@ class PointCloudPreviewCache:
         frame_id: str,
         captured_at: datetime,
         points: Iterable[object],
+        base_frame: bool = True,
     ) -> None:
         if source_id not in self._source_ids:
             raise ValueError("Point-cloud source is not configured for preview.")
@@ -355,6 +357,7 @@ class PointCloudPreviewCache:
         frame = {
             "source_id": source_id,
             "frame_id": frame_id,
+            "base_frame": base_frame,
             "timestamp": captured_at.astimezone(timezone.utc).isoformat(),
             "received_at": datetime.now(timezone.utc).isoformat(),
             "received_monotonic": time.monotonic(),
@@ -1978,7 +1981,12 @@ def main() -> None:
                 }
             )
             self.tf_buffer = Buffer()
-            self.tf_listener = TransformListener(self.tf_buffer, self)
+            self.tf_node = Node("uni_edu_lidar_tf_listener")
+            self.tf_listener = TransformListener(
+                self.tf_buffer,
+                self.tf_node,
+                spin_thread=True,
+            )
             self.create_timer(
                 POSE_CAPTURE_UPDATE_INTERVAL_SECONDS,
                 self.update_pose_samples,
@@ -2202,39 +2210,7 @@ def main() -> None:
                     f"points={message.width * message.height}."
                 )
                 self.received_first_cloud.add(source_id)
-            if calibration_error or footprint is None:
-                reason = calibration_error or "Automatic G1 footprint geometry is unavailable."
-                self.cache.mark_unavailable(reason)
-                self.cache.update_calibration_status(
-                    {
-                        "ready": False,
-                        "status": "unavailable",
-                        "reason": reason,
-                        "model_fingerprint": (
-                            calibration_model["model_fingerprint"] if calibration_model else None
-                        ),
-                        "footprint": footprint,
-                        "transform": None,
-                    }
-                )
-                return
             source_frame = str(message.header.frame_id).strip()
-            if source_frame != expected_source_frame:
-                reason = (
-                    f"Received point-cloud frame {source_frame!r} from {source_topic}; "
-                    f"expected {expected_source_frame!r}."
-                )
-                self.cache.mark_unavailable(reason, source_id)
-                if uses_model_mount:
-                    self.cache.update_calibration_status(
-                        calibration_failure_status(
-                            reason,
-                            calibration_model["model_fingerprint"],
-                            footprint,
-                            base_frame_id,
-                        )
-                    )
-                return
             try:
                 now_seconds = self.get_clock().now().nanoseconds / 1_000_000_000
                 clock_normalizer = self.clock_normalizers[source_id]
@@ -2258,6 +2234,54 @@ def main() -> None:
                 cloud_time = Time(
                     nanoseconds=round(captured_at.timestamp() * 1_000_000_000)
                 )
+                point_fields = {field.name for field in message.fields}
+                requested_fields = ("x", "y", "z", "tag") if "tag" in point_fields else ("x", "y", "z")
+                points = filter_livox_noise_tags(
+                    point_cloud2.read_points(
+                        message,
+                        field_names=requested_fields,
+                        skip_nans=False,
+                    )
+                )
+                self.pointcloud_preview_cache.update(
+                    source_id,
+                    source_frame,
+                    captured_at,
+                    points,
+                    base_frame=False,
+                )
+                if calibration_error or footprint is None:
+                    reason = calibration_error or "Automatic G1 footprint geometry is unavailable."
+                    self.cache.mark_unavailable(reason)
+                    self.cache.update_calibration_status(
+                        {
+                            "ready": False,
+                            "status": "unavailable",
+                            "reason": reason,
+                            "model_fingerprint": (
+                                calibration_model["model_fingerprint"] if calibration_model else None
+                            ),
+                            "footprint": footprint,
+                            "transform": None,
+                        }
+                    )
+                    return
+                if source_frame != expected_source_frame:
+                    reason = (
+                        f"Received point-cloud frame {source_frame!r} from {source_topic}; "
+                        f"expected {expected_source_frame!r}."
+                    )
+                    self.cache.mark_unavailable(reason, source_id)
+                    if uses_model_mount:
+                        self.cache.update_calibration_status(
+                            calibration_failure_status(
+                                reason,
+                                calibration_model["model_fingerprint"],
+                                footprint,
+                                base_frame_id,
+                            )
+                        )
+                    return
                 model_derived = False
                 observed_mount = None
                 mount_comparison = None
@@ -2271,7 +2295,7 @@ def main() -> None:
                             sensor_mount["parent_frame"],
                             source_frame,
                             cloud_time,
-                            timeout=Duration(seconds=0.05),
+                            timeout=Duration(seconds=TF_CAPTURE_LOOKUP_TIMEOUT_SECONDS),
                         )
                     except TransformException:
                         model_derived = True
@@ -2316,7 +2340,7 @@ def main() -> None:
                             base_frame_id,
                             sensor_mount["parent_frame"],
                             cloud_time,
-                            timeout=Duration(seconds=0.05),
+                            timeout=Duration(seconds=TF_CAPTURE_LOOKUP_TIMEOUT_SECONDS),
                         )
                         parent_translation = parent_transform.transform.translation
                         parent_rotation = parent_transform.transform.rotation
@@ -2343,7 +2367,7 @@ def main() -> None:
                         base_frame_id,
                         source_frame,
                         cloud_time,
-                        timeout=Duration(seconds=0.05),
+                        timeout=Duration(seconds=TF_CAPTURE_LOOKUP_TIMEOUT_SECONDS),
                     )
                     vector = transform.transform.translation
                     quaternion = transform.transform.rotation
@@ -2354,14 +2378,6 @@ def main() -> None:
                         float(quaternion.z),
                         float(quaternion.w),
                     )
-                point_fields = {field.name for field in message.fields}
-                requested_fields = ("x", "y", "z", "tag") if "tag" in point_fields else ("x", "y", "z")
-                points = point_cloud2.read_points(
-                    message,
-                    field_names=requested_fields,
-                    skip_nans=False,
-                )
-                points = filter_livox_noise_tags(points)
                 sensor_ranges = pointcloud_ranges_array(points)
                 base_points = transform_points_to_base_array(points, translation, rotation)
                 front_distance, rear_distance, valid_points = select_footprint_distances_array(
@@ -2530,6 +2546,7 @@ def main() -> None:
                 base_frame_id,
                 captured_at,
                 base_points[::preview_stride],
+                base_frame=True,
             )
             self.processed_clouds += 1
             now = time.monotonic()
@@ -2598,6 +2615,8 @@ def main() -> None:
     finally:
         server.shutdown()
         server.server_close()
+        node.tf_listener.unregister()
+        node.tf_node.destroy_node()
         node.destroy_node()
         rclpy.shutdown()
 

@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import sys
 import tempfile
@@ -1796,6 +1797,123 @@ class G1RobotProgramTests(unittest.TestCase):
                 command = parse_robot_program(code)[0]
                 self.assertAlmostEqual(g1_robot._STEP_METERS, 0.345)
                 self.assertAlmostEqual(g1_robot._estimated_duration(command), duration)
+
+    def test_standalone_one_step_commands_compensate_for_startup_distance_loss(self):
+        for code, speed in (
+            ("robot.walk(1)", 0.27),
+            ("robot.backward(1)", 0.29),
+        ):
+            with self.subTest(code=code):
+                command = parse_robot_program(code)[0]
+                expected = (
+                    g1_robot._STEP_METERS + g1_robot._STEP_STARTUP_DISTANCE_LOSS_METERS
+                ) / speed
+                self.assertAlmostEqual(
+                    g1_robot._estimated_duration(
+                        command,
+                        apply_startup_compensation=True,
+                    ),
+                    expected,
+                )
+
+        walk_three_steps = parse_robot_program("robot.walk(3)")[0]
+        self.assertAlmostEqual(
+            g1_robot._estimated_duration(
+                walk_three_steps,
+                apply_startup_compensation=True,
+            ),
+            3 * g1_robot._STEP_METERS / 0.27,
+        )
+
+    def test_short_turn_startup_compensation_uses_configured_yaw_acceleration(self):
+        turn_15 = parse_robot_program('robot.turn("left", 15)')[0]
+        turn_45 = parse_robot_program('robot.turn("left", 45)')[0]
+        ramp_duration = (
+            math.sqrt(
+                math.radians(15)
+                / g1_robot.configured_velocity_slew_limits().yaw_radps2
+            )
+        )
+        self.assertGreater(
+            ramp_duration,
+            g1_robot._estimated_duration(turn_15),
+        )
+        self.assertAlmostEqual(
+            g1_robot._estimated_duration(
+                turn_15,
+                apply_startup_compensation=True,
+            ),
+            ramp_duration,
+        )
+        self.assertAlmostEqual(
+            g1_robot._estimated_duration(
+                turn_45,
+                apply_startup_compensation=True,
+            ),
+            g1_robot._estimated_duration(turn_45),
+        )
+
+    def test_measured_backward_and_left_sidestep_yaw_drift_is_countered(self):
+        self.assertEqual(
+            g1_robot._command_locomotion_velocity(
+                parse_robot_program("robot.backwardtime(5)")[0]
+            ),
+            (-0.4, 0.0, g1_robot._BACKWARD_YAW_COMPENSATION_RADIANS_PER_SECOND),
+        )
+        self.assertEqual(
+            g1_robot._command_locomotion_velocity(
+                parse_robot_program('robot.sidestep("left", 5)')[0]
+            ),
+            (
+                0.0,
+                0.2,
+                g1_robot._LEFT_SIDESTEP_YAW_COMPENSATION_RADIANS_PER_SECOND,
+            ),
+        )
+        self.assertEqual(
+            g1_robot._command_locomotion_velocity(
+                parse_robot_program('robot.sidestep("right", 5)')[0]
+            ),
+            (0.0, -0.2, 0.0),
+        )
+
+    def test_locomotion_dispatch_applies_only_relevant_startup_and_heading_corrections(self):
+        moves = []
+
+        def fake_move(*args, **kwargs):
+            moves.append((args, kwargs))
+            return None, (0.0, 0.0, 0.0)
+
+        original_client = g1_robot._client
+        g1_robot._client = object()
+        try:
+            with patch.object(g1_robot, "_require_locomotion_ready"), \
+                    patch.object(g1_robot, "_move", side_effect=fake_move):
+                g1_robot.execute_robot_program("robot.backwardtime(5)")
+                g1_robot.execute_robot_program('robot.sidestep("left", 5)')
+                g1_robot.execute_robot_program('robot.turn("left", 15)')
+                g1_robot.execute_robot_program(
+                    'robot.turn("left", 15)\nrobot.turn("left", 45)'
+                )
+                g1_robot.execute_robot_program("robot.walk(1)")
+        finally:
+            g1_robot._client = original_client
+
+        self.assertEqual(moves[0][0][:3], (-0.4, 0.0, 0.05))
+        self.assertEqual(moves[1][0][:3], (0.0, 0.2, 0.04))
+        expected_ramp_duration = math.sqrt(
+            math.radians(15)
+            / g1_robot.configured_velocity_slew_limits().yaw_radps2
+        )
+        self.assertAlmostEqual(moves[2][0][3], expected_ramp_duration)
+        self.assertAlmostEqual(
+            moves[3][0][3],
+            g1_robot._estimated_duration(parse_robot_program('robot.turn("left", 15)')[0]),
+        )
+        self.assertAlmostEqual(
+            moves[5][0][3],
+            (g1_robot._STEP_METERS + g1_robot._STEP_STARTUP_DISTANCE_LOSS_METERS) / 0.27,
+        )
 
     def test_sidestep_accepts_bounded_step_count_and_dispatches_matching_duration(self):
         for direction in ("left", "right"):

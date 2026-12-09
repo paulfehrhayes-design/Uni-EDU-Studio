@@ -346,6 +346,17 @@ class RosLidarProviderTests(unittest.TestCase):
 
         frame = cache.current_frame("mid360-front")
         self.assertEqual(len(frame["points"]), ros_lidar_provider.MAX_LIDAR_PREVIEW_POINTS)
+        self.assertTrue(frame["base_frame"])
+        cache.update(
+            "mid360-front",
+            "livox_frame",
+            datetime.now(timezone.utc),
+            points[:5],
+            base_frame=False,
+        )
+        raw_frame = cache.current_frame("mid360-front")
+        self.assertEqual(raw_frame["frame_id"], "livox_frame")
+        self.assertFalse(raw_frame["base_frame"])
         with cache._lock:
             cache._frames["mid360-front"]["received_monotonic"] -= 1
         with self.assertRaisesRegex(LookupError, "stale"):

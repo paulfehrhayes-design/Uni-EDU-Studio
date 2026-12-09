@@ -15,7 +15,7 @@ import { buildG1RecordedArmMotionFrames } from '../sim/g1RecordedArmMotion.js';
 import { getSceneObjectScale } from '../sim/sceneObjects';
 import {
   DEFAULT_CAMERA_DISTANCE, DEFAULT_CAMERA_PITCH, DEFAULT_CAMERA_TARGET_HEIGHT,
-  DEFAULT_CAMERA_YAW, getCameraHorizontalFocusOffset, getCameraPanDirection, getCameraPanTargetOffset,
+  DEFAULT_CAMERA_YAW, getCameraPanDirection, getCameraPanTargetOffset, getCameraTargetFromBounds,
 } from '../sim/cameraNavigation';
 import { G1_ARM_JOINT_NAMES } from '../sim/g1ArmTrajectory.js';
 
@@ -258,20 +258,10 @@ function addHeadLed(parent, position, width, height, frontDirection) {
   parent.add(display);
 
   const cyan = new THREE.MeshBasicMaterial({ color: 0x20dfff, side: THREE.DoubleSide });
-  const glow = new THREE.MeshBasicMaterial({
-    color: 0x20dfff,
-    transparent: true,
-    opacity: 0.12,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-  });
-  const halo = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.08, 8, 48), glow);
-  halo.scale.set(width * 1.03, height * 1.02, 1);
-  display.add(halo);
 
-  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.045, 8, 48), cyan);
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.5, 48), cyan);
   ring.scale.set(width, height, 1);
-  ring.position.z = frontDirection * 0.002;
+  ring.position.z = frontDirection * 0.001;
   display.add(ring);
 
   const barY = height * 0.18;
@@ -316,7 +306,7 @@ function createRobot(upperBodyOnly = false) {
 
   const head = register('head', torso, [0, 0.95, 0]);
   addBox(head, [0.4, 0.42, 0.38], [0, 0, 0], dark, 0);
-  addHeadLed(head, [0, 0.02, -0.195], 0.22, 0.28, -1);
+  addHeadLed(head, [0, 0.02, -0.189], 0.22, 0.28, -1);
 
   const leg = (side, x) => {
     const hipRoll = register(`${side}_hip_roll_joint`, pelvis, [x, -0.02, 0]);
@@ -693,7 +683,7 @@ export async function loadG1MeshRig({
   return { robot, joints };
 }
 
-export default function G1Simulation3D({ code, simulatorState, recordedMotionPreview = null, armTrajectoryFrames = null, armEditorMode = false, onArmJointDrag, sharedMotions = EMPTY_SHARED_MOTIONS, obstacles = [], waypoints = [], onObstacleChange, onObstacleSelect, onWaypointChange, isWaypointPlacementEnabled = false, onWaypointPlace, isPlaying = false, playbackSpeed = 1, playbackProgress = 0, gridSize = 20, onPlaybackProgress, onPlaybackToggle, onPlaybackReset, onPlaybackSpeedChange, workspacePanelRef }) {
+export default function G1Simulation3D({ code, simulatorState, recordedMotionPreview = null, armTrajectoryFrames = null, armEditorMode = false, onArmJointDrag, sharedMotions = EMPTY_SHARED_MOTIONS, obstacles = [], waypoints = [], onObstacleChange, onObstacleSelect, onWaypointChange, isWaypointPlacementEnabled = false, onWaypointPlace, isPlaying = false, playbackSpeed = 1, playbackProgress = 0, gridSize = 20, onPlaybackProgress, onPlaybackToggle, onPlaybackReset, onPlaybackSpeedChange }) {
   const mountRef = useRef(null);
   const sceneRef = useRef(null);
   const rendererRef = useRef(null);
@@ -726,11 +716,11 @@ export default function G1Simulation3D({ code, simulatorState, recordedMotionPre
     pinchDistance: 0,
     pinchMidpoint: null,
   });
+  const defaultCameraTargetRef = useRef(new THREE.Vector3(0, DEFAULT_CAMERA_TARGET_HEIGHT, 0));
   const armEditorDefaultViewRef = useRef({
     target: new THREE.Vector3(0, 1.25, 0),
     distance: 2.2,
   });
-  const defaultHorizontalFocusRef = useRef(null);
   const isPlayingRef = useRef(isPlaying);
   const playbackSpeedRef = useRef(playbackSpeed);
   const playbackProgressRef = useRef(playbackProgress);
@@ -836,9 +826,8 @@ export default function G1Simulation3D({ code, simulatorState, recordedMotionPre
       view.yaw = DEFAULT_CAMERA_YAW;
       view.pitch = DEFAULT_CAMERA_PITCH;
       view.distance = DEFAULT_CAMERA_DISTANCE;
-      const horizontalFocus = defaultHorizontalFocusRef.current || 0;
-      view.focusOffset.set(horizontalFocus, 0, 0);
-      view.target.set(horizontalFocus, DEFAULT_CAMERA_TARGET_HEIGHT, 0);
+      view.focusOffset.set(0, 0, 0);
+      view.target.copy(defaultCameraTargetRef.current);
     }
     updateCameraPosition(cameraRef.current, view);
   };
@@ -903,9 +892,9 @@ export default function G1Simulation3D({ code, simulatorState, recordedMotionPre
     ) * 1.15;
 
     view.target.set(
-      view.focusOffset.x,
-      DEFAULT_CAMERA_TARGET_HEIGHT + view.focusOffset.y,
-      view.focusOffset.z,
+      defaultCameraTargetRef.current.x + view.focusOffset.x,
+      defaultCameraTargetRef.current.y + view.focusOffset.y,
+      defaultCameraTargetRef.current.z + view.focusOffset.z,
     );
     view.distance = Math.max(DEFAULT_CAMERA_DISTANCE, requiredDistance);
   }, [waypoints]);
@@ -1088,6 +1077,15 @@ export default function G1Simulation3D({ code, simulatorState, recordedMotionPre
         fitArmEditorCamera(loaded.robot, camera, viewRef.current);
         armEditorDefaultViewRef.current.target.copy(viewRef.current.target);
         armEditorDefaultViewRef.current.distance = viewRef.current.distance;
+      } else {
+        const bounds = getVisibleRobotBounds(loaded.robot);
+        if (!bounds.isEmpty()) {
+          const target = getCameraTargetFromBounds(bounds, loaded.robot.position);
+          defaultCameraTargetRef.current.set(target.x, target.y, target.z);
+          viewRef.current.focusOffset.set(0, 0, 0);
+          viewRef.current.target.copy(defaultCameraTargetRef.current);
+          updateCameraPosition(camera, viewRef.current);
+        }
       }
     }).catch((error) => {
       console.warn('G1 mesh rig unavailable; using procedural fallback.', error);
@@ -1098,33 +1096,14 @@ export default function G1Simulation3D({ code, simulatorState, recordedMotionPre
       const height = mount.clientHeight || 1;
       camera.aspect = width / height;
       camera.updateProjectionMatrix();
-      renderer.setSize(width, height, false);
+      renderer.setSize(width, height);
     };
     resize();
-    if (defaultHorizontalFocusRef.current === null) {
-      const mountBounds = mount.getBoundingClientRect();
-      const panelBounds = workspacePanelRef?.current?.getBoundingClientRect();
-      const panelOverlapsView = panelBounds
-        && panelBounds.left < mountBounds.right
-        && panelBounds.right > mountBounds.left
-        && panelBounds.top < mountBounds.bottom
-        && panelBounds.bottom > mountBounds.top;
-      const visibleWidth = panelOverlapsView
-        ? Math.max(0, Math.min(mount.clientWidth, panelBounds.left - mountBounds.left))
-        : mount.clientWidth;
-      defaultHorizontalFocusRef.current = getCameraHorizontalFocusOffset(
-        mount.clientWidth,
-        visibleWidth,
-        DEFAULT_CAMERA_DISTANCE,
-        camera.aspect,
-        camera.fov,
-      );
-      viewRef.current.focusOffset.set(defaultHorizontalFocusRef.current, 0, 0);
-      viewRef.current.yaw = armEditorMode ? 0 : DEFAULT_CAMERA_YAW;
-      viewRef.current.pitch = armEditorMode ? 0.08 : DEFAULT_CAMERA_PITCH;
-      viewRef.current.distance = armEditorMode ? 2.2 : DEFAULT_CAMERA_DISTANCE;
-      viewRef.current.target.set(defaultHorizontalFocusRef.current, armEditorMode ? 1.25 : DEFAULT_CAMERA_TARGET_HEIGHT, 0);
-    }
+    viewRef.current.focusOffset.set(0, 0, 0);
+    viewRef.current.yaw = armEditorMode ? 0 : DEFAULT_CAMERA_YAW;
+    viewRef.current.pitch = armEditorMode ? 0.08 : DEFAULT_CAMERA_PITCH;
+    viewRef.current.distance = armEditorMode ? 2.2 : DEFAULT_CAMERA_DISTANCE;
+    viewRef.current.target.set(0, armEditorMode ? 1.25 : DEFAULT_CAMERA_TARGET_HEIGHT, 0);
     if (armEditorMode) {
       fitArmEditorCamera(built.robot, camera, viewRef.current);
       armEditorDefaultViewRef.current.target.copy(viewRef.current.target);
@@ -1507,7 +1486,7 @@ export default function G1Simulation3D({ code, simulatorState, recordedMotionPre
       plannerLineRef.current = null;
       obstacleGroupRef.current = null;
     };
-  }, [armEditorMode, gridSize, obstacles, workspacePanelRef]);
+  }, [armEditorMode, gridSize, obstacles]);
 
   useEffect(() => {
     syncWaypointMarkers(waypointGroupRef.current, plannerLineRef.current, waypoints);

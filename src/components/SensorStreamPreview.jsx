@@ -235,7 +235,14 @@ export default function SensorStreamPreview({ target, token, onClose }) {
           <div>
             <h2 className="text-sm font-bold">{target.title}</h2>
             {target.topic && <p className="mt-1 break-all text-xs text-slate-400">{target.topic}</p>}
-            {target.sourceId && <p className="mt-1 text-xs text-slate-400">Source {target.sourceId} · base-frame top view</p>}
+            {target.sourceId && (
+              <p className="mt-1 text-xs text-slate-400">
+                Source {target.sourceId}
+                {payload?.base_frame === true
+                  ? ' · base-frame top view'
+                  : ' · sensor-frame preview only; not robot-aligned'}
+              </p>
+            )}
           </div>
           <button type="button" onClick={onClose} className="rounded-lg p-2 text-slate-300 hover:bg-slate-800" aria-label="Close sensor preview">
             <X size={18} />
@@ -248,7 +255,7 @@ export default function SensorStreamPreview({ target, token, onClose }) {
           <div className="mt-3 rounded-xl border border-slate-800 bg-slate-900 p-2">
             <canvas ref={canvasRef} width={640} height={480} className="h-[min(60vh,480px)] w-full" aria-label="MID-360 point cloud preview" />
             <p className="px-2 pb-1 text-[10px] text-slate-400">
-              {payload?.points?.length ?? 0} displayed points · {payload?.frame_id || 'waiting for frame'} · receive age {payload?.receive_age_ms ?? '—'} ms
+              {payload?.points?.length ?? 0} displayed points · {payload?.frame_id || 'waiting for frame'} · {payload?.base_frame === true ? 'base aligned' : 'sensor frame; distance unavailable until TF is valid'} · receive age {payload?.receive_age_ms ?? '—'} ms
             </p>
           </div>
         )}

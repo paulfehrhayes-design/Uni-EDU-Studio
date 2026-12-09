@@ -2124,6 +2124,42 @@ test('3D camera keypad is draggable and has no shrink control', async ({ page })
   await expect.poll(() => page.evaluate(() => window.cameraKeyWasHandled)).toBe(true);
 });
 
+test('3D simulator canvas stays within the viewport on high-DPI displays', async ({ browser }) => {
+  const context = await browser.newContext({
+    baseURL: 'http://localhost:4173',
+    viewport: { width: 1000, height: 600 },
+    deviceScaleFactor: 2,
+  });
+  const page = await context.newPage();
+  await page.addInitScript(() => {
+    localStorage.setItem('edu-classroom-session', JSON.stringify({
+      token: 'test-token',
+      user: { role: 'student', username: 'student-high-dpi-simulator-test' },
+    }));
+  });
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(path === '/api/classroom/simulation-visibility'
+        ? { show_simulation: true }
+        : {}),
+    });
+  });
+
+  await page.goto('/');
+  const canvas = page.locator('canvas[aria-label^="3D simulation."]');
+  await expect(canvas).toBeVisible();
+  await page.getByRole('button', { name: 'Collapse workspace panel' }).click();
+  const canvasBounds = await canvas.boundingBox();
+  const viewBounds = await page.getByTestId('simulation-view').boundingBox();
+
+  expect(canvasBounds.width).toBeCloseTo(viewBounds.width);
+  expect(canvasBounds.height).toBeCloseTo(viewBounds.height);
+  await context.close();
+});
+
 test('3D camera navigation controls remain reachable on a mobile viewport', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript(() => {

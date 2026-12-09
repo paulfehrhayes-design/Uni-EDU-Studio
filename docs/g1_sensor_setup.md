@@ -22,7 +22,19 @@ This command installs the app and sensors, enables stable model-derived LiDAR ca
 
 The installer supports Ubuntu 22.04 with ROS 2 Humble on the host, or Ubuntu 20.04 with its Humble sensor runtime in the supplied container. It installs/enables the ROS services, starts the read-only sensor provider even when distance calibration is pending, and configures the app to use robot-published localization by default.
 
-The first ROS container build must download the Humble/Jammy runtime and sensor packages. Each installer run checks for newer ROS/Jammy packages and pulls the current base image; on host installs it refreshes apt metadata and installs/upgrades the configured packages. BuildKit retains apt indexes and downloaded package archives, so unchanged packages should not need to be downloaded again. The container omits PCL/Livox development packages when reusing an existing LiDAR driver. Docker also excludes vendored sources and frontend files that are not needed as build context. Container installs require Docker Buildx; the installer attempts to install `docker-buildx-plugin` or `docker-buildx` from configured apt sources if missing, then stops with an explicit error if neither is available. Source pulls and package updates are independent: run the installer after either to apply available changes.
+The first ROS container build must download the Humble/Jammy runtime and sensor packages. Routine installer runs use Docker's cached layers and BuildKit apt caches, while `--pull` checks for an updated base image. A changed Dockerfile, bundled ROS source, or base image rebuilds the affected layers; unchanged ROS apt packages are not repeatedly downloaded or reinstalled. To explicitly refresh available ROS apt package versions, use `G1_REFRESH_ROS_PACKAGES=1` with the normal installer command. The same flag makes host installs refresh apt metadata and install/upgrade the configured packages. The container omits PCL/Livox development packages when reusing an existing LiDAR driver. Docker also excludes vendored sources and frontend files that are not needed as build context. Container installs require Docker Buildx; the installer attempts to install `docker-buildx-plugin` or `docker-buildx` from configured apt sources if missing, then stops with an explicit error if neither is available.
+
+Routine install/startup command (uses cached ROS layers):
+
+```bash
+G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" INSTALL_G1_LIDAR=1 bash backend/install_g1_service.sh
+```
+
+Only when you explicitly want to check and install newer ROS apt package versions:
+
+```bash
+G1_REFRESH_ROS_PACKAGES=1 G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" INSTALL_G1_LIDAR=1 bash backend/install_g1_service.sh
+```
 
 The ROS image needs `backend/static/g1/g1_23dof.xml` for its bundled geometry fallback; `.dockerignore` excludes the rest of `backend/static` while explicitly retaining that model. If an install reports that this file is missing from the build context, update the application checkout before rerunning the installer.
 
@@ -44,6 +56,8 @@ Replace `192.168.123.123` with the address reported on the target computer; do n
 
 For the Unitree-published `/utlidar/cloud_livox_mid360` stream, which uses `livox_frame`, the installer now publishes the URDF-derived `torso_link → livox_frame` frame alias so the cloud can be resolved through the robot's joint-state TF tree. This is explicitly a nominal model transform, not independent mount calibration. The installer stores the URDF and collision model under `~/.config/uni-edu-studio/` so the backend does not depend on a model file being present in a generated frontend asset directory.
 
+The distance provider waits up to 200 ms for TF at each cloud's capture timestamp using a dedicated TF listener thread. It will not use the latest transform as a substitute: if no timestamp-valid base/mount transform arrives, that LiDAR measurement is rejected and the distance endpoint remains unavailable. The teacher preview still shows the fresh cloud in its sensor frame while TF is unavailable, clearly labeled as not robot-aligned; once TF is valid, it switches to the base-frame preview. Verify that the robot publishes fresh `/tf` and `/tf_static` data (and `/joint_states` where needed) when the provider logs TF extrapolation errors.
+
 The managed ROS 2 driver publishes PointCloud2 at `/mid360/livox/lidar` and IMU at `/mid360/livox/imu`. Do not launch a second Livox driver on the same device/ports.
 
 ## 2. Connect camera sources
@@ -56,9 +70,16 @@ The primary installer enables automatic D435i startup:
 G1_SDK_ENV_DIR="$HOME/venvs/g1-sdk" INSTALL_G1_LIDAR=1 bash backend/install_g1_service.sh
 ```
 
-On an Ubuntu 22.04 ROS 2 Humble host it creates `uni-edu-d435i.service`; on Ubuntu 20.04 it installs the Humble wrapper in the sensor container and maps `/dev/bus/usb` into that container. Both paths start color, depth, gyro, and accel streams. Set `G1_D435I_AUTO_START=0` only if a separate externally managed RealSense launch owns the camera. If the camera is absent during installation, the expected image topics remain allowlisted and start reporting live frames once the D435i is connected. The setup does not claim camera calibration; intrinsics and camera-LiDAR extrinsics remain unverified until physically validated.
+On Ubuntu 22.04 it creates the user service `uni-edu-d435i.service`; on Ubuntu 20.04 it creates the system service `uni-edu-d435i.service` running the Humble camera container with USB/V4L2 device access. Both paths start color, depth, gyro, and accel streams. With camera auto-start enabled, the installer also installs a host udev permission rule for the D435i USB ID `8086:0b3a` and reloads udev; it does not clone or build librealsense. The ROS camera wrapper is already included in the Humble runtime image. The upstream [librealsense guide](https://github.com/realsenseai/librealsense/blob/50d06ec64d2c9b3d857ba0a1cb9cd04a38ef2160/doc/installation.md) says patched kernel modules are optional for cameras not recognized by the stock kernel driver. Do not run its kernel-patching scripts unless evidence from host USB/V4L2 diagnostics shows that the stock driver lacks required support. Set `G1_D435I_AUTO_START=0` only if a separate externally managed RealSense launch owns the camera. If the camera is absent during installation, the expected image topics remain allowlisted and start reporting live frames once the D435i is connected. The setup does not claim camera calibration; intrinsics and camera-LiDAR extrinsics remain unverified until physically validated.
 
-On Ubuntu 20.04, the installer starts the D435i inside the Humble provider container; do not source `/opt/ros/humble/setup.bash` or launch `realsense2_camera` from the host, which may have ROS Foxy instead. The container receives `/dev/bus/usb`, the host `/dev/video*` V4L2 nodes, and `/dev/hidraw*` nodes present when the installer runs. Check that the host has camera nodes and inspect the container service:
+On Ubuntu 20.04, do not source `/opt/ros/humble/setup.bash` or launch `realsense2_camera` from the host, which may have ROS Foxy instead. The camera and sensor provider are separate services; check the camera service with:
+
+```bash
+sudo systemctl status uni-edu-d435i --no-pager
+sudo journalctl -u uni-edu-d435i -n 80 --no-pager
+```
+
+The camera container receives `/dev/bus/usb`, the host `/dev/video*` V4L2 nodes, and `/dev/hidraw*` nodes present when the installer runs. Check that the host has camera nodes and inspect the sensor-provider service separately:
 
 ```bash
 ls -l /dev/video* /dev/hidraw*
@@ -99,7 +120,7 @@ After starting a camera driver that was absent during the initial installation, 
 
 The teacher-only **Sensors and diagnostics** panel provides:
 
-- **Preview point cloud** — a transient, base-frame top view of the latest bounded MID-360 point sample.
+- **Preview point cloud** — a transient top view of the latest bounded MID-360 point sample; it is labeled sensor-frame-only until a valid base transform is available.
 - **Preview** beside each discovered image topic — displays RGB or depth data.
 - **Live telemetry** — short in-memory histories of LowState IMU and available odometry/localization poses.
 
