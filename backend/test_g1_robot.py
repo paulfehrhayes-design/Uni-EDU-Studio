@@ -950,8 +950,17 @@ class G1RobotProgramTests(unittest.TestCase):
                 return_value=(None, (0.0, 0.0, 0.0)),
             ) as move:
                 g1_robot.execute_robot_program('robot.turn("right", 90)')
-            self.assertEqual(move.call_args.args[:3], (0, 0, -0.6))
-            self.assertAlmostEqual(move.call_args.args[3], (3.141592653589793 / 2) / 0.5)
+            self.assertEqual(
+                move.call_args.args[:3],
+                (*g1_robot._RIGHT_90_TURN_PIVOT_CORRECTION_VELOCITY, -0.6),
+            )
+            self.assertAlmostEqual(
+                move.call_args.args[3],
+                math.radians(90)
+                / g1_robot._TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND_BY_COMMAND[
+                    ("right", 90)
+                ],
+            )
         finally:
             g1_robot._client = original_client
 
@@ -1853,6 +1862,40 @@ class G1RobotProgramTests(unittest.TestCase):
             g1_robot._estimated_duration(turn_45),
         )
 
+    def test_turn_durations_use_recorded_direction_and_angle_response(self):
+        samples = (
+            ('robot.turn("left", 45)', 42.5),
+            ('robot.turn("left", 90)', 86.8),
+            ('robot.turn("right", 45)', 44.2),
+            ('robot.turn("right", 90)', 96.9),
+        )
+        for code, observed_degrees in samples:
+            with self.subTest(code=code):
+                command = parse_robot_program(code)[0]
+                expected_duration = (
+                    math.radians(command["degrees"])
+                    / (
+                        g1_robot._TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND
+                        * observed_degrees
+                        / command["degrees"]
+                    )
+                )
+                self.assertAlmostEqual(
+                    g1_robot._estimated_duration(command),
+                    expected_duration,
+                )
+
+    def test_only_right_90_turn_uses_measured_pivot_counter_motion(self):
+        right_90 = parse_robot_program('robot.turn("right", 90)')[0]
+        left_90 = parse_robot_program('robot.turn("left", 90)')[0]
+        right_45 = parse_robot_program('robot.turn("right", 45)')[0]
+        self.assertEqual(
+            g1_robot._command_locomotion_velocity(right_90),
+            (*g1_robot._RIGHT_90_TURN_PIVOT_CORRECTION_VELOCITY, -0.6),
+        )
+        self.assertEqual(g1_robot._command_locomotion_velocity(left_90), (0.0, 0.0, 0.6))
+        self.assertEqual(g1_robot._command_locomotion_velocity(right_45), (0.0, 0.0, -0.6))
+
     def test_measured_backward_and_left_sidestep_yaw_drift_is_countered(self):
         self.assertEqual(
             g1_robot._command_locomotion_velocity(
@@ -1896,6 +1939,8 @@ class G1RobotProgramTests(unittest.TestCase):
                     'robot.turn("left", 15)\nrobot.turn("left", 45)'
                 )
                 g1_robot.execute_robot_program("robot.walk(1)")
+                g1_robot.execute_robot_program('robot.turn("right", 90)')
+                g1_robot.execute_robot_program('robot.turn("left", 90)')
         finally:
             g1_robot._client = original_client
 
@@ -1914,6 +1959,18 @@ class G1RobotProgramTests(unittest.TestCase):
             moves[5][0][3],
             (g1_robot._STEP_METERS + g1_robot._STEP_STARTUP_DISTANCE_LOSS_METERS) / 0.27,
         )
+        self.assertEqual(
+            moves[6][0][:3],
+            (*g1_robot._RIGHT_90_TURN_PIVOT_CORRECTION_VELOCITY, -0.6),
+        )
+        self.assertAlmostEqual(
+            moves[6][0][3],
+            math.radians(90)
+            / g1_robot._TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND_BY_COMMAND[
+                ("right", 90)
+            ],
+        )
+        self.assertEqual(moves[7][0][:3], (0.0, 0.0, 0.6))
 
     def test_sidestep_accepts_bounded_step_count_and_dispatches_matching_duration(self):
         for direction in ("left", "right"):

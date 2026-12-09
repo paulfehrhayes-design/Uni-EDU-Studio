@@ -121,6 +121,14 @@ _FAST_STEP_STARTUP_DISTANCE_LOSS_METERS = 0.256
 _ESTIMATED_SIDESTEP_SPEEDS_METERS_PER_SECOND = {"left": 0.19, "right": 0.13}
 _TURN_COMMAND_RADIANS_PER_SECOND = 0.6
 _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND = 0.5
+_TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND_BY_COMMAND = {
+    ("left", 45): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 42.5 / 45,
+    ("left", 90): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 86.8 / 90,
+    ("right", 45): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 44.2 / 45,
+    ("right", 90): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 96.9 / 90,
+}
+# Counter-motion estimated from the repeated right-90-degree odometry displacement.
+_RIGHT_90_TURN_PIVOT_CORRECTION_VELOCITY = (0.025, -0.069)
 _BACKWARD_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.05
 _LEFT_SIDESTEP_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.04
 _SAFE_MODE_POLL_INTERVAL_SECONDS = 0.1
@@ -1735,7 +1743,12 @@ def _command_locomotion_velocity(
         yaw = _TURN_COMMAND_RADIANS_PER_SECOND * (
             1 if command["direction"] == "left" else -1
         )
-        return 0.0, 0.0, yaw
+        vx, vy = (
+            _RIGHT_90_TURN_PIVOT_CORRECTION_VELOCITY
+            if command["direction"] == "right" and command["degrees"] == 90
+            else (0.0, 0.0)
+        )
+        return vx, vy, yaw
     if method == "sidestep":
         lateral_speed = 0.2 * (1 if command["direction"] == "left" else -1)
         yaw = (
@@ -1784,7 +1797,11 @@ def _estimated_duration(
         return max(_ARM_ACTION_REQUEST_SPACING_SECONDS, command["seconds"])
     if method in {"turn", "turn_around_180"}:
         angle_radians = math.radians(command["degrees"])
-        duration = angle_radians / _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND
+        estimated_rate = _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND_BY_COMMAND.get(
+            (command["direction"], command["degrees"]),
+            _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND,
+        )
+        duration = angle_radians / estimated_rate
         if apply_startup_compensation and command["degrees"] <= 15:
             yaw_acceleration = configured_velocity_slew_limits().yaw_radps2
             duration = max(duration, math.sqrt(angle_radians / yaw_acceleration))
