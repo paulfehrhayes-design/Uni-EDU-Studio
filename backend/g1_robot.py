@@ -114,23 +114,42 @@ _ESTIMATED_STEP_SPEEDS_METERS_PER_SECOND = {
     "backward": 0.29,
     "slowwalk": 0.12,
 }
-# Legacy odometry shows a one-step startup loss and repeatable backward/left yaw drift.
+# Legacy odometry and IMU readings show gait-specific drift and turn-angle error.
 _STEP_STARTUP_DISTANCE_LOSS_METERS = 0.05
 _FAST_STEP_ESTIMATED_SPEED_METERS_PER_SECOND = 0.503
 _FAST_STEP_STARTUP_DISTANCE_LOSS_METERS = 0.256
 _ESTIMATED_SIDESTEP_SPEEDS_METERS_PER_SECOND = {"left": 0.19, "right": 0.13}
+_FORWARD_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.01
+_SLOWWALK_TIME_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.015
+_FASTWALK_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.015
+_BACKWARD_STEP_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.075
+_BACKWARD_TIME_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.07
+_RIGHT_SIDESTEP_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.01
 _TURN_COMMAND_RADIANS_PER_SECOND = 0.6
 _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND = 0.5
 _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND_BY_COMMAND = {
-    ("left", 45): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 42.5 / 45,
-    ("left", 90): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 86.8 / 90,
-    ("right", 45): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 44.2 / 45,
-    ("right", 90): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 96.9 / 90,
+    ("left", 15): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 8.5 / 15,
+    ("right", 15): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 9.3 / 15,
+    ("left", 45): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 43.5 / 45,
+    ("left", 90): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 91.9 / 90,
+    ("right", 45): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 49.7 / 45,
+    ("right", 90): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 91.6 / 90,
+    ("left", 180): _TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND * 193.8 / 180,
 }
 # Counter-motion estimated from the repeated right-90-degree odometry displacement.
 _RIGHT_90_TURN_PIVOT_CORRECTION_VELOCITY = (0.025, -0.069)
-_BACKWARD_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.05
-_LEFT_SIDESTEP_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.04
+_LEFT_SIDESTEP_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.01
+_HEADING_FEEDBACK_START_TIMEOUT_SECONDS = 0.5
+_HEADING_FEEDBACK_POLL_INTERVAL_SECONDS = 0.05
+_HEADING_HOLD_GAIN = 0.8
+_HEADING_HOLD_MAX_YAW_RATE = 0.15
+_HEADING_HOLD_DEADBAND_RADIANS = math.radians(1)
+_TURN_HEADING_GAIN = 1.2
+_TURN_HEADING_MIN_YAW_RATE = 0.08
+_TURN_HEADING_DEADBAND_RADIANS = math.radians(2)
+_TURN_HEADING_TIMEOUT_MARGIN_SECONDS = 1.5
+LOCOMOTION_HEADING_CORRECTION_MODES = ("imu_assisted", "calibrated_open_loop")
+DEFAULT_LOCOMOTION_HEADING_CORRECTION_MODE = "imu_assisted"
 _SAFE_MODE_POLL_INTERVAL_SECONDS = 0.1
 _NAVIGATION_VELOCITY_LEASE_SECONDS = 0.25
 _NAVIGATION_MAX_LINEAR_VELOCITY = 0.20
@@ -362,6 +381,36 @@ def robot_low_state() -> dict[str, Any]:
         **_low_state_cache.snapshot(),
         "motor_joint_mapping": mapping,
     }
+
+
+def _read_fresh_imu_yaw() -> float | None:
+    state = robot_low_state()
+    imu_state = state.get("imu_state")
+    rpy = imu_state.get("rpy") if isinstance(imu_state, dict) else None
+    if (
+        state.get("status") != "available"
+        or not isinstance(rpy, list)
+        or len(rpy) != 3
+        or isinstance(rpy[2], bool)
+        or not isinstance(rpy[2], (int, float))
+        or not math.isfinite(float(rpy[2]))
+    ):
+        return None
+    return float(rpy[2])
+
+
+def _wait_for_fresh_imu_yaw() -> float | None:
+    _start_low_state_subscriber()
+    deadline = time.monotonic() + _HEADING_FEEDBACK_START_TIMEOUT_SECONDS
+    while True:
+        yaw = _read_fresh_imu_yaw()
+        if yaw is not None:
+            return yaw
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        if _stop_requested.wait(min(_HEADING_FEEDBACK_POLL_INTERVAL_SECONDS, remaining)):
+            raise HTTPException(status_code=409, detail="Robot program stopped by teacher.")
 
 
 def _validate_arm_test_stationary_state(state: dict[str, Any]) -> None:
@@ -1754,7 +1803,7 @@ def _command_locomotion_velocity(
         yaw = (
             _LEFT_SIDESTEP_YAW_COMPENSATION_RADIANS_PER_SECOND
             if command["direction"] == "left"
-            else 0.0
+            else _RIGHT_SIDESTEP_YAW_COMPENSATION_RADIANS_PER_SECOND
         )
         return 0.0, lateral_speed, yaw
     if method in {
@@ -1766,10 +1815,19 @@ def _command_locomotion_velocity(
             else 0.8 if method.startswith("fast")
             else _FORWARD_METERS_PER_SECOND
         )
-        yaw = 0.0
         if method in {"backward", "backwardtime"}:
             speed *= -1
-            yaw = _BACKWARD_YAW_COMPENSATION_RADIANS_PER_SECOND
+            yaw = (
+                _BACKWARD_TIME_YAW_COMPENSATION_RADIANS_PER_SECOND
+                if method == "backwardtime"
+                else _BACKWARD_STEP_YAW_COMPENSATION_RADIANS_PER_SECOND
+            )
+        elif method == "slowwalktime":
+            yaw = _SLOWWALK_TIME_YAW_COMPENSATION_RADIANS_PER_SECOND
+        elif method in {"fastwalk", "fastwalktime"}:
+            yaw = _FASTWALK_YAW_COMPENSATION_RADIANS_PER_SECOND
+        else:
+            yaw = _FORWARD_YAW_COMPENSATION_RADIANS_PER_SECOND
         return speed, 0.0, yaw
     return None
 
@@ -2090,6 +2148,42 @@ def _safe_mode_movement_obstacle(
     }
 
 
+def _heading_hold_yaw_rate(target_yaw_rad: float, current_yaw_rad: float) -> float:
+    error = math.atan2(
+        math.sin(target_yaw_rad - current_yaw_rad),
+        math.cos(target_yaw_rad - current_yaw_rad),
+    )
+    if abs(error) <= _HEADING_HOLD_DEADBAND_RADIANS:
+        return 0.0
+    return max(
+        -_HEADING_HOLD_MAX_YAW_RATE,
+        min(_HEADING_HOLD_MAX_YAW_RATE, _HEADING_HOLD_GAIN * error),
+    )
+
+
+def _turn_to_heading_yaw_rate(
+    target_yaw_rad: float,
+    current_yaw_rad: float,
+    preferred_direction: int | None = None,
+) -> float:
+    error = math.atan2(
+        math.sin(target_yaw_rad - current_yaw_rad),
+        math.cos(target_yaw_rad - current_yaw_rad),
+    )
+    if (
+        preferred_direction is not None
+        and abs(abs(error) - math.pi) <= 1e-6
+    ):
+        error = math.copysign(math.pi, preferred_direction)
+    if abs(error) <= _TURN_HEADING_DEADBAND_RADIANS:
+        return 0.0
+    magnitude = min(
+        _TURN_COMMAND_RADIANS_PER_SECOND,
+        max(_TURN_HEADING_MIN_YAW_RATE, _TURN_HEADING_GAIN * abs(error)),
+    )
+    return math.copysign(magnitude, error)
+
+
 def _move(
     vx: float,
     vy: float,
@@ -2100,14 +2194,35 @@ def _move(
     continue_to_next: bool = False,
     safe_mode: bool = False,
     safe_mode_stop_margin_m: float = SAFE_MODE_STOP_MARGIN_METERS,
+    heading_target_rad: float | None = None,
+    turn_target_yaw_rad: float | None = None,
+    heading_reader: Callable[[], float | None] | None = None,
+    on_heading_feedback_warning: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any] | None, tuple[float, float, float]]:
     if _client is None:
         raise HTTPException(status_code=409, detail="Connect the G1 SDK before running a robot program.")
+    if heading_target_rad is not None and (
+        not math.isfinite(heading_target_rad) or heading_reader is None
+    ):
+        raise HTTPException(status_code=400, detail="Heading feedback configuration is invalid.")
+    if turn_target_yaw_rad is not None and (
+        not math.isfinite(turn_target_yaw_rad) or heading_reader is None
+    ):
+        raise HTTPException(status_code=400, detail="Turn heading feedback configuration is invalid.")
+    turn_started_at = time.monotonic()
+    nominal_deadline = turn_started_at + seconds
+    turn_deadline = turn_started_at + max(
+        seconds + _TURN_HEADING_TIMEOUT_MARGIN_SECONDS,
+        seconds * 1.25,
+    )
+    turn_feedback_lost = False
+    turn_target_reached = False
     try:
         slew_limits = configured_velocity_slew_limits()
     except ValueError as error:
         raise HTTPException(status_code=503, detail=f"Invalid G1 velocity slew configuration: {error}") from error
     preserved_velocity = False
+    feedback_fallback_reported = False
     try:
         if safe_mode:
             initial_obstacle = _safe_mode_movement_obstacle(
@@ -2116,7 +2231,7 @@ def _move(
             if initial_obstacle:
                 _log_event("safe_mode_motion_stopped", **initial_obstacle)
                 return initial_obstacle, (0.0, 0.0, 0.0)
-        deadline = time.monotonic() + seconds
+        deadline = turn_deadline if turn_target_yaw_rad is not None else nominal_deadline
         previous_velocity = initial_velocity
         previous_update = time.monotonic()
         refresh_interval = _SAFE_MODE_POLL_INTERVAL_SECONDS if safe_mode else 0.05
@@ -2124,14 +2239,61 @@ def _move(
             if _stop_requested.is_set():
                 break
             now = time.monotonic()
-            moving = now < deadline
+            moving_deadline = (
+                nominal_deadline
+                if turn_target_yaw_rad is not None and turn_feedback_lost
+                else deadline
+            )
+            moving = now < moving_deadline
             if not moving and (
-                previous_velocity == (0.0, 0.0, 0.0) or continue_to_next
+                previous_velocity == (0.0, 0.0, 0.0)
+                or (continue_to_next and turn_target_yaw_rad is None)
             ):
-                preserved_velocity = continue_to_next
+                preserved_velocity = continue_to_next and turn_target_yaw_rad is None
                 break
+            target_yaw_rate = vyaw
+            movement_scale = 1.0
+            if moving and turn_target_yaw_rad is not None and heading_reader is not None:
+                if turn_feedback_lost:
+                    moving = now < nominal_deadline
+                else:
+                    current_yaw = heading_reader()
+                    if current_yaw is None:
+                        turn_feedback_lost = True
+                        reason = "Fresh IMU yaw became unavailable during the turn; continuing with calibrated open-loop timing."
+                        _log_event("heading_feedback_fallback", reason=reason)
+                        if on_heading_feedback_warning is not None:
+                            on_heading_feedback_warning(reason)
+                        moving = now < nominal_deadline
+                    else:
+                        target_yaw_rate = _turn_to_heading_yaw_rate(
+                            turn_target_yaw_rad,
+                            current_yaw,
+                            preferred_direction=1 if vyaw > 0 else -1,
+                        )
+                        if target_yaw_rate == 0.0:
+                            turn_target_reached = True
+                            break
+                        if vyaw != 0.0:
+                            movement_scale = target_yaw_rate / vyaw
+            elif moving and heading_target_rad is not None and heading_reader is not None:
+                current_yaw = heading_reader()
+                if current_yaw is None:
+                    if not feedback_fallback_reported:
+                        feedback_fallback_reported = True
+                        reason = "Fresh IMU yaw became unavailable during motion; using calibrated open-loop correction."
+                        _log_event("heading_feedback_fallback", reason=reason)
+                        if on_heading_feedback_warning is not None:
+                            on_heading_feedback_warning(reason)
+                else:
+                    target_yaw_rate = _heading_hold_yaw_rate(heading_target_rad, current_yaw)
+            target_velocity = (
+                (vx * movement_scale, vy * movement_scale, target_yaw_rate)
+                if moving
+                else (0.0, 0.0, 0.0)
+            )
             if safe_mode:
-                checked_velocity = (vx, vy, vyaw) if moving else previous_velocity
+                checked_velocity = target_velocity if moving else previous_velocity
                 obstacle = _safe_mode_movement_obstacle(
                     *checked_velocity,
                     safe_mode_stop_margin_m,
@@ -2140,7 +2302,6 @@ def _move(
                 if obstacle:
                     _log_event("safe_mode_motion_stopped", **obstacle)
                     return obstacle, (0.0, 0.0, 0.0)
-            target_velocity = (vx, vy, vyaw) if moving else (0.0, 0.0, 0.0)
             current_velocity = slew_velocity(
                 previous_velocity,
                 target_velocity,
@@ -2168,6 +2329,17 @@ def _move(
     finally:
         if not preserved_velocity:
             _sdk_result(_client.SetVelocity(0.0, 0.0, 0.0, 1.0), "StopMove")
+    if (
+        turn_target_yaw_rad is not None
+        and not turn_target_reached
+        and not turn_feedback_lost
+        and not _stop_requested.is_set()
+        and time.monotonic() >= deadline
+    ):
+        reason = "IMU-guided turn did not reach the requested heading before its safety timeout; movement stopped."
+        _log_event("heading_feedback_turn_timeout", reason=reason)
+        if on_heading_feedback_warning is not None:
+            on_heading_feedback_warning(reason)
     if _stop_requested.is_set():
         raise HTTPException(status_code=409, detail="Robot program stopped by teacher.")
     return None, previous_velocity if preserved_velocity else (0.0, 0.0, 0.0)
@@ -2373,7 +2545,10 @@ def execute_robot_program(
     safe_mode_stop_margin_m: float = SAFE_MODE_STOP_MARGIN_METERS,
     prepare_locomotion: bool = False,
     include_command_events: bool = False,
+    heading_correction_mode: str = "calibrated_open_loop",
 ) -> dict[str, Any]:
+    if heading_correction_mode not in LOCOMOTION_HEADING_CORRECTION_MODES:
+        raise HTTPException(status_code=422, detail="Locomotion heading correction mode is invalid.")
     try:
         commands = parse_robot_program(code)
     except CommandValidationError as error:
@@ -2465,6 +2640,7 @@ def execute_robot_program(
     executed_count = 0
     execution_count_lock = threading.Lock()
     safety_interventions: list[dict[str, Any]] = []
+    heading_feedback_warnings: list[str] = []
     pending_auto_release: dict[str, Any] | None = None
     locomotion_velocity = (0.0, 0.0, 0.0)
     try:
@@ -2648,8 +2824,19 @@ def execute_robot_program(
             duration: float,
             *,
             continue_to_next: bool,
+            heading_target_rad: float | None = None,
+            turn_target_yaw_rad: float | None = None,
         ) -> dict[str, Any] | None:
             nonlocal locomotion_velocity
+            def on_heading_feedback_warning(reason: str) -> None:
+                if reason not in heading_feedback_warnings:
+                    heading_feedback_warnings.append(reason)
+
+            heading_reader = (
+                _read_fresh_imu_yaw
+                if heading_target_rad is not None or turn_target_yaw_rad is not None
+                else None
+            )
             if safe_mode:
                 obstacle, locomotion_velocity = _move(
                     vx,
@@ -2660,6 +2847,10 @@ def execute_robot_program(
                     continue_to_next=continue_to_next,
                     safe_mode=True,
                     safe_mode_stop_margin_m=float(safe_mode_stop_margin_m),
+                    heading_target_rad=heading_target_rad,
+                    turn_target_yaw_rad=turn_target_yaw_rad,
+                    heading_reader=heading_reader,
+                    on_heading_feedback_warning=on_heading_feedback_warning,
                 )
                 return obstacle
             obstacle, locomotion_velocity = _move(
@@ -2669,6 +2860,10 @@ def execute_robot_program(
                 duration,
                 initial_velocity=locomotion_velocity,
                 continue_to_next=continue_to_next,
+                heading_target_rad=heading_target_rad,
+                turn_target_yaw_rad=turn_target_yaw_rad,
+                heading_reader=heading_reader,
+                on_heading_feedback_warning=on_heading_feedback_warning,
             )
             return obstacle
 
@@ -2716,6 +2911,38 @@ def execute_robot_program(
                     and locomotion_velocity == (0.0, 0.0, 0.0)
                     and not continue_to_next
                 )
+                heading_target_rad = None
+                turn_target_yaw_rad = None
+                if (
+                    method in {
+                        "walk", "backward", "slowwalk", "fastwalk",
+                        "walktime", "backwardtime", "slowwalktime", "fastwalktime",
+                        "sidestep", "turn", "turn_around_180",
+                    }
+                    and heading_correction_mode == "imu_assisted"
+                ):
+                    starting_yaw_rad = _wait_for_fresh_imu_yaw()
+                    if starting_yaw_rad is None:
+                        reason = (
+                            "Fresh IMU yaw was unavailable before movement; "
+                            "using calibrated open-loop correction."
+                        )
+                        heading_feedback_warnings.append(reason)
+                        _log_event("heading_feedback_fallback", reason=reason, command=command)
+                    elif method in {"turn", "turn_around_180"}:
+                        direction_sign = 1 if command["direction"] == "left" else -1
+                        turn_target_yaw_rad = math.atan2(
+                            math.sin(
+                                starting_yaw_rad
+                                + direction_sign * math.radians(command["degrees"])
+                            ),
+                            math.cos(
+                                starting_yaw_rad
+                                + direction_sign * math.radians(command["degrees"])
+                            ),
+                        )
+                    else:
+                        heading_target_rad = starting_yaw_rad
                 if method in _APPROVED_ARM_MOTION_METHODS:
                     if not arm_motion_prevalidated:
                         _require_legacy_arm_released()
@@ -2814,7 +3041,11 @@ def execute_robot_program(
                 elif method in {"turn", "turn_around_180"}:
                     if current_target is None:
                         raise RuntimeError(f"No locomotion velocity is defined for {method}.")
-                    _require_locomotion_ready(keep_low_state_active=keep_low_state_active)
+                    _require_locomotion_ready(
+                        keep_low_state_active=(
+                            keep_low_state_active or turn_target_yaw_rad is not None
+                        )
+                    )
                     execute_locomotion(
                         *current_target,
                         _estimated_duration(
@@ -2822,11 +3053,16 @@ def execute_robot_program(
                             apply_startup_compensation=apply_startup_compensation,
                         ),
                         continue_to_next=continue_to_next,
+                        turn_target_yaw_rad=turn_target_yaw_rad,
                     )
                 elif method == "sidestep":
                     if current_target is None:
                         raise RuntimeError(f"No locomotion velocity is defined for {method}.")
-                    _require_locomotion_ready(keep_low_state_active=keep_low_state_active)
+                    _require_locomotion_ready(
+                        keep_low_state_active=(
+                            keep_low_state_active or heading_target_rad is not None
+                        )
+                    )
                     execute_locomotion(
                         *current_target,
                         _estimated_duration(
@@ -2834,6 +3070,7 @@ def execute_robot_program(
                             apply_startup_compensation=apply_startup_compensation,
                         ),
                         continue_to_next=continue_to_next,
+                        heading_target_rad=heading_target_rad,
                     )
                 else:
                     if current_target is not None:
@@ -2845,11 +3082,16 @@ def execute_robot_program(
                                 apply_startup_compensation=apply_startup_compensation,
                             )
                         )
-                        _require_locomotion_ready(keep_low_state_active=keep_low_state_active)
+                        _require_locomotion_ready(
+                            keep_low_state_active=(
+                                keep_low_state_active or heading_target_rad is not None
+                            )
+                        )
                         obstacle = execute_locomotion(
                             *current_target,
                             duration,
                             continue_to_next=continue_to_next,
+                            heading_target_rad=heading_target_rad,
                         )
                         if obstacle:
                             intervention = {
@@ -3075,6 +3317,8 @@ def execute_robot_program(
             response["conditionsEvaluated"] = conditions_evaluated
         if safety_interventions:
             response["safetyInterventions"] = safety_interventions
+        if heading_feedback_warnings:
+            response["warnings"] = heading_feedback_warnings
         return response
     except HTTPException as error:
         try:

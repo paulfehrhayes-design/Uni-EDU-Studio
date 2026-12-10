@@ -408,6 +408,50 @@ class ServerClassroomTests(unittest.TestCase):
         self.assertEqual(invalid.status_code, 422)
         self.assertEqual(student_write.status_code, 403)
 
+    def test_locomotion_heading_setting_is_teacher_only_and_persisted_per_account(self):
+        client = TestClient(app)
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            server, "DB_PATH", os.path.join(temp_dir, "classroom.db")
+        ):
+            server.init_db()
+            teacher = client.post(
+                "/api/classroom/login",
+                json={"username": "teacher", "password": "teacher"},
+            ).json()
+            student = client.post(
+                "/api/classroom/login",
+                json={"username": "student1", "password": "student1"},
+            ).json()
+            teacher_headers = {"Authorization": f"Bearer {teacher['token']}"}
+            student_headers = {"Authorization": f"Bearer {student['token']}"}
+            initial = client.get("/api/classroom/locomotion-heading", headers=teacher_headers)
+            saved = client.put(
+                "/api/classroom/locomotion-heading",
+                headers=teacher_headers,
+                json={"heading_correction_mode": "calibrated_open_loop"},
+            )
+            restored = client.get("/api/classroom/locomotion-heading", headers=teacher_headers)
+            invalid = client.put(
+                "/api/classroom/locomotion-heading",
+                headers=teacher_headers,
+                json={"heading_correction_mode": "unknown"},
+            )
+            student_read = client.get("/api/classroom/locomotion-heading", headers=student_headers)
+            student_write = client.put(
+                "/api/classroom/locomotion-heading",
+                headers=student_headers,
+                json={"heading_correction_mode": "imu_assisted"},
+            )
+
+        self.assertEqual(initial.status_code, 200)
+        self.assertEqual(initial.json(), {"heading_correction_mode": "imu_assisted"})
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json(), {"heading_correction_mode": "calibrated_open_loop"})
+        self.assertEqual(restored.json(), saved.json())
+        self.assertEqual(invalid.status_code, 422)
+        self.assertEqual(student_read.status_code, 403)
+        self.assertEqual(student_write.status_code, 403)
+
     def test_sidebar_settings_migrate_from_existing_teacher_preferences(self):
         with tempfile.TemporaryDirectory() as temp_dir, patch.object(
             server, "DB_PATH", os.path.join(temp_dir, "classroom.db")
@@ -626,7 +670,10 @@ class ServerClassroomTests(unittest.TestCase):
 
         def execute(code, **_kwargs):
             executions.append(code)
-            return {"status": "completed", "commandsExecuted": 1}
+            result = {"status": "completed", "commandsExecuted": 1}
+            if code != "robot.stand()":
+                result["warnings"] = ["Fresh IMU yaw was unavailable; using calibrated open-loop correction."]
+            return result
 
         with patch.dict(
             os.environ,
@@ -647,6 +694,7 @@ class ServerClassroomTests(unittest.TestCase):
         self.assertEqual(len(result["checkpoints"]), 2)
         self.assertTrue(all(checkpoint["error_m"] <= 0.25 for checkpoint in result["checkpoints"]))
         self.assertIn("robot.walktime", result["correctedCode"])
+        self.assertEqual(len(result["warnings"]), 1)
         self.assertEqual(executions[0], "robot.stand()")
         self.assertEqual(executions[-1], "robot.stand()")
 
@@ -1219,6 +1267,10 @@ class ServerClassroomTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertTrue(execute.call_args.kwargs["prepare_locomotion"])
         self.assertTrue(execute.call_args.kwargs["include_command_events"])
+        self.assertEqual(
+            execute.call_args.kwargs["heading_correction_mode"],
+            "imu_assisted",
+        )
 
     def test_robot_status_reports_distance_provider_only_to_teacher(self):
         client = TestClient(app)
@@ -2083,6 +2135,7 @@ class ServerClassroomTests(unittest.TestCase):
                 arm_motion_provider=ANY,
                 safe_mode=False,
                 safe_mode_stop_margin_m=server.SAFE_MODE_STOP_MARGIN_METERS,
+                heading_correction_mode="imu_assisted",
             )
 
     def test_run_next_allows_teacher_to_repeat_completed_queue_item(self):
@@ -2199,6 +2252,7 @@ class ServerClassroomTests(unittest.TestCase):
                 arm_motion_provider=ANY,
                 safe_mode=False,
                 safe_mode_stop_margin_m=server.SAFE_MODE_STOP_MARGIN_METERS,
+                heading_correction_mode="imu_assisted",
             )
             self.assertEqual(manual_result.status_code, 200)
             self.assertEqual(manual_result.json()["status"], "completed")

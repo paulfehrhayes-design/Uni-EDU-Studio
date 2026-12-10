@@ -49,6 +49,8 @@ try:
         connect_robot,
         execute_robot_program,
         execute_approved_arm_workspace,
+        DEFAULT_LOCOMOTION_HEADING_CORRECTION_MODE,
+        LOCOMOTION_HEADING_CORRECTION_MODES,
         navigation_set_velocity,
         parse_robot_program,
         probe_locomotion_fsm,
@@ -106,6 +108,8 @@ except ImportError:
         connect_robot,
         execute_robot_program,
         execute_approved_arm_workspace,
+        DEFAULT_LOCOMOTION_HEADING_CORRECTION_MODE,
+        LOCOMOTION_HEADING_CORRECTION_MODES,
         navigation_set_velocity,
         parse_robot_program,
         probe_locomotion_fsm,
@@ -420,6 +424,10 @@ class CommandVisibilitySettingsRequest(BaseModel):
 
 class SafeModeSettingsRequest(BaseModel):
     enabled: bool
+
+
+class LocomotionHeadingSettingsRequest(BaseModel):
+    heading_correction_mode: Literal["imu_assisted", "calibrated_open_loop"]
 
 
 class SimulationVisibilitySettingsRequest(BaseModel):
@@ -1330,6 +1338,16 @@ def init_db():
         CREATE TABLE IF NOT EXISTS teacher_safe_mode_settings (
             username TEXT PRIMARY KEY,
             enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS teacher_locomotion_heading_settings (
+            username TEXT PRIMARY KEY,
+            heading_correction_mode TEXT NOT NULL DEFAULT 'imu_assisted'
+                CHECK (heading_correction_mode IN ('imu_assisted', 'calibrated_open_loop')),
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
         """
@@ -3553,6 +3571,7 @@ def run_next(request: QueueRunRequest, user: dict = Depends(auth_required)):
                     arm_motion_provider=get_published_arm_workspace,
                     safe_mode=teacher_safe_mode_enabled(user["username"]),
                     safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
+                    heading_correction_mode=teacher_locomotion_heading_mode(user["username"]),
                 )
         except HTTPException as error:
             set_queue_status_after_motion_error(item["id"], error)
@@ -3993,6 +4012,7 @@ def run_code(request: CodeRequest, user: dict = Depends(auth_required)):
             arm_motion_provider=get_published_arm_workspace,
             safe_mode=teacher_safe_mode_enabled(user["username"]),
             safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
+            heading_correction_mode=teacher_locomotion_heading_mode(user["username"]),
             prepare_locomotion=request.prepare_locomotion,
             include_command_events=request.include_command_events,
         )
@@ -4092,6 +4112,7 @@ def run_checkpointed_planner(
         raise HTTPException(status_code=409, detail="Another robot motion operation is starting or running.")
     executed_code = []
     checkpoints = []
+    heading_warnings = []
     try:
         ensure_sdk_motion_available()
         status = robot_status()
@@ -4117,6 +4138,11 @@ def run_checkpointed_planner(
             clear_stop_request=False,
             safe_mode=safe_mode,
             safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
+            heading_correction_mode=teacher_locomotion_heading_mode(user["username"]),
+        )
+        heading_warnings.extend(
+            warning for warning in stand.get("warnings", [])
+            if warning not in heading_warnings
         )
         executed_code.append("robot.stand()")
         if stand.get("status") != "completed":
@@ -4136,6 +4162,11 @@ def run_checkpointed_planner(
                         clear_stop_request=False,
                         safe_mode=safe_mode,
                         safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
+                        heading_correction_mode=teacher_locomotion_heading_mode(user["username"]),
+                    )
+                    heading_warnings.extend(
+                        warning for warning in result.get("warnings", [])
+                        if warning not in heading_warnings
                     )
                     if result.get("status") != "completed":
                         raise HTTPException(status_code=502, detail=f"SDK did not complete waypoint {index + 1}.")
@@ -4165,17 +4196,25 @@ def run_checkpointed_planner(
             clear_stop_request=False,
             safe_mode=safe_mode,
             safe_mode_stop_margin_m=SAFE_MODE_STOP_MARGIN_METERS,
+            heading_correction_mode=teacher_locomotion_heading_mode(user["username"]),
+        )
+        heading_warnings.extend(
+            warning for warning in stand.get("warnings", [])
+            if warning not in heading_warnings
         )
         executed_code.append("robot.stand()")
         if stand.get("status") != "completed":
             raise HTTPException(status_code=502, detail="SDK did not confirm the final stand command.")
-        return {
+        response = {
             "status": "completed",
             "initialPose": start,
             "checkpoints": checkpoints,
             "correctedCode": "\n".join(executed_code),
             "physicalMotionVerified": False,
         }
+        if heading_warnings:
+            response["warnings"] = heading_warnings
+        return response
     except HTTPException:
         raise
     except NavigationBridgeError as error:
@@ -6718,6 +6757,63 @@ def teacher_safe_mode_enabled(username: str) -> bool:
     finally:
         conn.close()
     return bool(row["enabled"]) if row is not None else False
+
+
+def teacher_locomotion_heading_mode(username: str) -> str:
+    conn = get_db_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT heading_correction_mode
+            FROM teacher_locomotion_heading_settings
+            WHERE username = ?
+            """,
+            (username,),
+        ).fetchone()
+    finally:
+        conn.close()
+    mode = row["heading_correction_mode"] if row is not None else DEFAULT_LOCOMOTION_HEADING_CORRECTION_MODE
+    if mode not in LOCOMOTION_HEADING_CORRECTION_MODES:
+        raise HTTPException(status_code=500, detail="Saved locomotion heading correction mode is invalid.")
+    return mode
+
+
+@app.get("/api/classroom/locomotion-heading")
+def get_teacher_locomotion_heading_settings(
+    response: Response,
+    user: dict = Depends(auth_required),
+):
+    if user["role"] != "teacher":
+        raise HTTPException(status_code=403, detail="Teacher role required")
+    response.headers["Cache-Control"] = "no-store, max-age=0"
+    return {"heading_correction_mode": teacher_locomotion_heading_mode(user["username"])}
+
+
+@app.put("/api/classroom/locomotion-heading")
+def update_teacher_locomotion_heading_settings(
+    request: LocomotionHeadingSettingsRequest,
+    user: dict = Depends(auth_required),
+):
+    if user["role"] != "teacher":
+        raise HTTPException(status_code=403, detail="Teacher role required")
+    conn = get_db_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO teacher_locomotion_heading_settings (
+                username, heading_correction_mode, updated_at
+            )
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(username) DO UPDATE SET
+                heading_correction_mode = excluded.heading_correction_mode,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (user["username"], request.heading_correction_mode),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"heading_correction_mode": request.heading_correction_mode}
 
 
 @app.get("/api/classroom/safe-mode")

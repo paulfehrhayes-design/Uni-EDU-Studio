@@ -941,7 +941,12 @@ class G1RobotProgramTests(unittest.TestCase):
                 result = g1_robot.execute_robot_program("robot.turn_around_180()")
             self.assertEqual(move.call_count, 1)
             self.assertEqual(move.call_args.args[:3], (0, 0, 0.6))
-            self.assertAlmostEqual(move.call_args.args[3], 3.141592653589793 / 0.5)
+            self.assertAlmostEqual(
+                move.call_args.args[3],
+                math.pi / g1_robot._TURN_ESTIMATED_ACTUAL_RADIANS_PER_SECOND_BY_COMMAND[
+                    ("left", 180)
+                ],
+            )
             self.assertEqual(result["status"], "completed")
 
             with patch.object(
@@ -1786,7 +1791,10 @@ class G1RobotProgramTests(unittest.TestCase):
             {"status": "completed", "commandsExecuted": 3, "results": [], "physicalMotionVerified": False},
         )
         self.assertEqual(client.fsm_requests, [500])
-        self.assertEqual(moves[0][:3], (0.4, 0, 0))
+        self.assertEqual(
+            moves[0][:3],
+            (0.4, 0.0, g1_robot._FORWARD_YAW_COMPENSATION_RADIANS_PER_SECOND),
+        )
         self.assertAlmostEqual(moves[0][3], 2 * g1_robot._STEP_METERS / 0.27)
         self.assertAlmostEqual(moves[1][2], -0.6)
 
@@ -1835,24 +1843,33 @@ class G1RobotProgramTests(unittest.TestCase):
         )
 
     def test_short_turn_startup_compensation_uses_configured_yaw_acceleration(self):
+        turn_5 = parse_robot_program('robot.turn("left", 5)')[0]
         turn_15 = parse_robot_program('robot.turn("left", 15)')[0]
         turn_45 = parse_robot_program('robot.turn("left", 45)')[0]
-        ramp_duration = (
+        ramp_duration = math.sqrt(
+            math.radians(5)
+            / g1_robot.configured_velocity_slew_limits().yaw_radps2
+        )
+        self.assertGreater(ramp_duration, g1_robot._estimated_duration(turn_5))
+        self.assertAlmostEqual(
+            g1_robot._estimated_duration(
+                turn_5,
+                apply_startup_compensation=True,
+            ),
+            ramp_duration,
+        )
+        turn_15_ramp_duration = (
             math.sqrt(
                 math.radians(15)
                 / g1_robot.configured_velocity_slew_limits().yaw_radps2
             )
-        )
-        self.assertGreater(
-            ramp_duration,
-            g1_robot._estimated_duration(turn_15),
         )
         self.assertAlmostEqual(
             g1_robot._estimated_duration(
                 turn_15,
                 apply_startup_compensation=True,
             ),
-            ramp_duration,
+            max(g1_robot._estimated_duration(turn_15), turn_15_ramp_duration),
         )
         self.assertAlmostEqual(
             g1_robot._estimated_duration(
@@ -1862,12 +1879,148 @@ class G1RobotProgramTests(unittest.TestCase):
             g1_robot._estimated_duration(turn_45),
         )
 
+    def test_heading_hold_yaw_rate_wraps_angles_and_respects_deadband_and_limit(self):
+        self.assertAlmostEqual(
+            g1_robot._heading_hold_yaw_rate(0.1, -0.1),
+            g1_robot._HEADING_HOLD_MAX_YAW_RATE,
+        )
+        self.assertAlmostEqual(
+            g1_robot._heading_hold_yaw_rate(-math.pi + 0.01, math.pi - 0.01),
+            g1_robot._HEADING_HOLD_GAIN * 0.02,
+        )
+        self.assertEqual(
+            g1_robot._heading_hold_yaw_rate(0.0, math.radians(0.5)),
+            0.0,
+        )
+
+    def test_turn_heading_rate_uses_shortest_wrapped_error_and_angle_tolerance(self):
+        self.assertAlmostEqual(
+            g1_robot._turn_to_heading_yaw_rate(math.pi / 2, 0.0),
+            g1_robot._TURN_COMMAND_RADIANS_PER_SECOND,
+        )
+        self.assertAlmostEqual(
+            g1_robot._turn_to_heading_yaw_rate(math.pi, 0.0, preferred_direction=-1),
+            -g1_robot._TURN_COMMAND_RADIANS_PER_SECOND,
+        )
+        self.assertAlmostEqual(
+            g1_robot._turn_to_heading_yaw_rate(-math.pi + 0.05, math.pi - 0.05),
+            g1_robot._TURN_HEADING_GAIN * 0.1,
+        )
+        self.assertEqual(
+            g1_robot._turn_to_heading_yaw_rate(0.0, math.radians(1)),
+            0.0,
+        )
+
+    def test_move_applies_live_imu_heading_correction_and_falls_back_explicitly(self):
+        class FakeLocoClient:
+            def __init__(self):
+                self.velocities = []
+
+            def SetVelocity(self, vx, vy, vyaw, duration):
+                self.velocities.append((vx, vy, vyaw))
+                return 0
+
+        client = FakeLocoClient()
+        original_client = g1_robot._client
+        original_stop_state = g1_robot._stop_requested.is_set()
+        g1_robot._client = client
+        g1_robot._stop_requested.clear()
+        clock = [0.0]
+        try:
+            with patch.object(g1_robot.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(
+                        g1_robot.time,
+                        "sleep",
+                        side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+                    ):
+                g1_robot._move(
+                    0.4,
+                    0.0,
+                    0.0,
+                    0.2,
+                    heading_target_rad=0.0,
+                    heading_reader=lambda: -0.2,
+                )
+            self.assertTrue(any(yaw_rate > 0 for _, _, yaw_rate in client.velocities))
+
+            warnings = []
+            clock[0] = 0.0
+            client.velocities.clear()
+            with patch.object(g1_robot.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(
+                        g1_robot.time,
+                        "sleep",
+                        side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+                    ):
+                g1_robot._move(
+                    -0.4,
+                    0.0,
+                    0.05,
+                    0.2,
+                    heading_target_rad=0.0,
+                    heading_reader=lambda: None,
+                    on_heading_feedback_warning=warnings.append,
+                )
+            self.assertEqual(len(warnings), 1)
+            self.assertTrue(any(yaw_rate > 0 for _, _, yaw_rate in client.velocities))
+
+            clock[0] = 0.0
+            client.velocities.clear()
+            yaws = iter([0.0, 0.0, math.pi / 2])
+            with patch.object(g1_robot.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(
+                        g1_robot.time,
+                        "sleep",
+                        side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+                    ):
+                g1_robot._move(
+                    0.0,
+                    0.0,
+                    0.6,
+                    0.5,
+                    turn_target_yaw_rad=math.pi / 2,
+                    heading_reader=lambda: next(yaws),
+                )
+            self.assertTrue(any(yaw_rate > 0 for _, _, yaw_rate in client.velocities))
+            self.assertEqual(client.velocities[-1], (0.0, 0.0, 0.0))
+
+            clock[0] = 0.0
+            client.velocities.clear()
+            warnings.clear()
+            yaws = iter([0.0, None])
+            with patch.object(g1_robot.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(
+                        g1_robot.time,
+                        "sleep",
+                        side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+                    ):
+                g1_robot._move(
+                    0.0,
+                    0.0,
+                    0.6,
+                    0.2,
+                    turn_target_yaw_rad=math.pi / 2,
+                    heading_reader=lambda: next(yaws),
+                    on_heading_feedback_warning=warnings.append,
+                )
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("open-loop", warnings[0])
+        finally:
+            g1_robot._client = original_client
+            if original_stop_state:
+                g1_robot._stop_requested.set()
+            else:
+                g1_robot._stop_requested.clear()
+
     def test_turn_durations_use_recorded_direction_and_angle_response(self):
         samples = (
-            ('robot.turn("left", 45)', 42.5),
-            ('robot.turn("left", 90)', 86.8),
-            ('robot.turn("right", 45)', 44.2),
-            ('robot.turn("right", 90)', 96.9),
+            ('robot.turn("left", 15)', 8.5),
+            ('robot.turn("right", 15)', 9.3),
+            ('robot.turn("left", 45)', 43.5),
+            ('robot.turn("left", 90)', 91.9),
+            ('robot.turn("right", 45)', 49.7),
+            ('robot.turn("right", 90)', 91.6),
+            ('robot.turn_around_180()', 193.8),
         )
         for code, observed_degrees in samples:
             with self.subTest(code=code):
@@ -1901,7 +2054,13 @@ class G1RobotProgramTests(unittest.TestCase):
             g1_robot._command_locomotion_velocity(
                 parse_robot_program("robot.backwardtime(5)")[0]
             ),
-            (-0.4, 0.0, g1_robot._BACKWARD_YAW_COMPENSATION_RADIANS_PER_SECOND),
+            (-0.4, 0.0, g1_robot._BACKWARD_TIME_YAW_COMPENSATION_RADIANS_PER_SECOND),
+        )
+        self.assertEqual(
+            g1_robot._command_locomotion_velocity(
+                parse_robot_program("robot.backward(5)")[0]
+            ),
+            (-0.4, 0.0, g1_robot._BACKWARD_STEP_YAW_COMPENSATION_RADIANS_PER_SECOND),
         )
         self.assertEqual(
             g1_robot._command_locomotion_velocity(
@@ -1917,8 +2076,29 @@ class G1RobotProgramTests(unittest.TestCase):
             g1_robot._command_locomotion_velocity(
                 parse_robot_program('robot.sidestep("right", 5)')[0]
             ),
-            (0.0, -0.2, 0.0),
+            (0.0, -0.2, g1_robot._RIGHT_SIDESTEP_YAW_COMPENSATION_RADIANS_PER_SECOND),
         )
+
+    def test_latest_open_loop_yaw_calibration_covers_each_locomotion_gait(self):
+        calibrated_velocities = {
+            "robot.walk(3)": (0.4, 0.0, 0.01),
+            "robot.backward(3)": (-0.4, 0.0, 0.075),
+            "robot.slowwalk(3)": (0.2, 0.0, 0.01),
+            "robot.fastwalk(3)": (0.8, 0.0, 0.015),
+            "robot.walktime(3)": (0.4, 0.0, 0.01),
+            "robot.backwardtime(3)": (-0.4, 0.0, 0.07),
+            "robot.slowwalktime(3)": (0.2, 0.0, 0.015),
+            "robot.fastwalktime(3)": (0.8, 0.0, 0.015),
+            'robot.sidestep("left", 3)': (0.0, 0.2, 0.01),
+            'robot.sidestep("right", 3)': (0.0, -0.2, 0.01),
+        }
+        for code, expected_velocity in calibrated_velocities.items():
+            with self.subTest(code=code):
+                command = parse_robot_program(code)[0]
+                self.assertEqual(
+                    g1_robot._command_locomotion_velocity(command),
+                    expected_velocity,
+                )
 
     def test_locomotion_dispatch_applies_only_relevant_startup_and_heading_corrections(self):
         moves = []
@@ -1944,11 +2124,19 @@ class G1RobotProgramTests(unittest.TestCase):
         finally:
             g1_robot._client = original_client
 
-        self.assertEqual(moves[0][0][:3], (-0.4, 0.0, 0.05))
-        self.assertEqual(moves[1][0][:3], (0.0, 0.2, 0.04))
-        expected_ramp_duration = math.sqrt(
-            math.radians(15)
-            / g1_robot.configured_velocity_slew_limits().yaw_radps2
+        self.assertEqual(
+            moves[0][0][:3],
+            (-0.4, 0.0, g1_robot._BACKWARD_TIME_YAW_COMPENSATION_RADIANS_PER_SECOND),
+        )
+        self.assertEqual(moves[1][0][:3], (0.0, 0.2, 0.01))
+        expected_ramp_duration = max(
+            g1_robot._estimated_duration(
+                parse_robot_program('robot.turn("left", 15)')[0]
+            ),
+            math.sqrt(
+                math.radians(15)
+                / g1_robot.configured_velocity_slew_limits().yaw_radps2
+            ),
         )
         self.assertAlmostEqual(moves[2][0][3], expected_ramp_duration)
         self.assertAlmostEqual(
@@ -1971,6 +2159,106 @@ class G1RobotProgramTests(unittest.TestCase):
             ],
         )
         self.assertEqual(moves[7][0][:3], (0.0, 0.0, 0.6))
+
+    def test_imu_assisted_mode_holds_heading_and_reports_open_loop_fallback(self):
+        moves = []
+        ready_calls = []
+
+        def fake_move(*args, **kwargs):
+            moves.append((args, kwargs))
+            return None, (0.0, 0.0, 0.0)
+
+        original_client = g1_robot._client
+        g1_robot._client = object()
+        try:
+            with patch.object(g1_robot, "_wait_for_fresh_imu_yaw", return_value=0.75), \
+                    patch.object(g1_robot, "_read_fresh_imu_yaw", return_value=0.7), \
+                    patch.object(
+                        g1_robot,
+                        "_require_locomotion_ready",
+                        side_effect=lambda **kwargs: ready_calls.append(kwargs),
+                    ), \
+                    patch.object(g1_robot, "_move", side_effect=fake_move):
+                result = g1_robot.execute_robot_program(
+                    "robot.walktime(1)",
+                    heading_correction_mode="imu_assisted",
+                )
+
+            self.assertEqual(ready_calls, [{"keep_low_state_active": True}])
+            self.assertEqual(moves[0][1]["heading_target_rad"], 0.75)
+            self.assertEqual(moves[0][1]["heading_reader"](), 0.7)
+            self.assertNotIn("warnings", result)
+
+            moves.clear()
+            ready_calls.clear()
+            with patch.object(g1_robot, "_wait_for_fresh_imu_yaw", return_value=1.0), \
+                    patch.object(g1_robot, "_read_fresh_imu_yaw", return_value=0.7), \
+                    patch.object(
+                        g1_robot,
+                        "_require_locomotion_ready",
+                        side_effect=lambda **kwargs: ready_calls.append(kwargs),
+                    ), \
+                    patch.object(g1_robot, "_move", side_effect=fake_move):
+                result = g1_robot.execute_robot_program(
+                    'robot.turn("left", 45)',
+                    heading_correction_mode="imu_assisted",
+                )
+            self.assertEqual(ready_calls, [{"keep_low_state_active": True}])
+            self.assertAlmostEqual(
+                moves[0][1]["turn_target_yaw_rad"],
+                math.atan2(math.sin(1.0 + math.pi / 4), math.cos(1.0 + math.pi / 4)),
+            )
+            self.assertEqual(moves[0][1]["heading_reader"](), 0.7)
+            self.assertNotIn("warnings", result)
+
+            moves.clear()
+            ready_calls.clear()
+            with patch.object(g1_robot, "_wait_for_fresh_imu_yaw", return_value=None), \
+                    patch.object(
+                        g1_robot,
+                        "_require_locomotion_ready",
+                        side_effect=lambda **kwargs: ready_calls.append(kwargs),
+                    ), \
+                    patch.object(g1_robot, "_move", side_effect=fake_move):
+                result = g1_robot.execute_robot_program(
+                    'robot.sidestep("left", 5)',
+                    heading_correction_mode="imu_assisted",
+                )
+            self.assertEqual(ready_calls, [{"keep_low_state_active": False}])
+            self.assertEqual(moves[0][0][:3], (0.0, 0.2, 0.01))
+            self.assertTrue(any("open-loop" in warning for warning in result["warnings"]))
+
+            moves.clear()
+            ready_calls.clear()
+            with patch.object(g1_robot, "_wait_for_fresh_imu_yaw", return_value=None), \
+                    patch.object(
+                        g1_robot,
+                        "_require_locomotion_ready",
+                        side_effect=lambda **kwargs: ready_calls.append(kwargs),
+                    ), \
+                    patch.object(g1_robot, "_move", side_effect=fake_move):
+                result = g1_robot.execute_robot_program(
+                    'robot.turn("right", 45)',
+                    heading_correction_mode="imu_assisted",
+                )
+            self.assertEqual(ready_calls, [{"keep_low_state_active": False}])
+            self.assertIsNone(moves[0][1]["turn_target_yaw_rad"])
+            self.assertEqual(moves[0][0][2], -g1_robot._TURN_COMMAND_RADIANS_PER_SECOND)
+            self.assertTrue(any("open-loop" in warning for warning in result["warnings"]))
+
+            moves.clear()
+            with patch.object(g1_robot, "_wait_for_fresh_imu_yaw") as wait_for_imu, \
+                    patch.object(g1_robot, "_require_locomotion_ready"), \
+                    patch.object(g1_robot, "_move", side_effect=fake_move):
+                result = g1_robot.execute_robot_program(
+                    'robot.sidestep("left", 5)',
+                    heading_correction_mode="calibrated_open_loop",
+                )
+            wait_for_imu.assert_not_called()
+            self.assertEqual(moves[0][0][:3], (0.0, 0.2, 0.01))
+            self.assertNotIn("warnings", result)
+        finally:
+            g1_robot._client = original_client
 
     def test_sidestep_accepts_bounded_step_count_and_dispatches_matching_duration(self):
         for direction in ("left", "right"):
@@ -2007,7 +2295,14 @@ class G1RobotProgramTests(unittest.TestCase):
         finally:
             g1_robot._client = original_client
 
-        self.assertEqual(moves[0][:3], (0, -0.2, 0))
+        self.assertEqual(
+            moves[0][:3],
+            (
+                0.0,
+                -0.2,
+                g1_robot._RIGHT_SIDESTEP_YAW_COMPENSATION_RADIANS_PER_SECOND,
+            ),
+        )
         self.assertAlmostEqual(moves[0][3], 3 * g1_robot._STEP_METERS / 0.13)
 
     def test_robot_program_dispatches_stand_to_the_sdk_ready_fsm(self):
@@ -2130,7 +2425,10 @@ class G1RobotProgramTests(unittest.TestCase):
             g1_robot._client = original_client
 
         self.assertEqual(result["commandsExecuted"], 1)
-        self.assertEqual(moves, [(0.2, 0, 0, 0.5)])
+        self.assertEqual(
+            moves,
+            [(0.2, 0.0, g1_robot._SLOWWALK_TIME_YAW_COMPENSATION_RADIANS_PER_SECOND, 0.5)],
+        )
 
     def test_robot_program_dispatches_arm_diagnostics_and_audio_sdks(self):
         class FakeLocoClient:

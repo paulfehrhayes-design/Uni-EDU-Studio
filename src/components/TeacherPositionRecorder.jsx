@@ -1046,6 +1046,9 @@ export default function TeacherPositionRecorder({
       }
 
       const { result, runError } = await runPromise;
+      const headingWarning = Array.isArray(result?.warnings) && result.warnings.length
+        ? ` Heading correction warning: ${result.warnings.join(' ')}`
+        : '';
       if (Array.isArray(result?.command_events)) {
         if (useLocomotionSeries) {
           const section = activeSeriesSectionRef.current;
@@ -1125,7 +1128,7 @@ export default function TeacherPositionRecorder({
       }
       if (useLocomotionSeries) {
         const saved = await saveActiveSeriesSection();
-        setMessage(`Calibration section saved as "${saved.name}" with ${saved.frames.length} measured samples.`);
+        setMessage(`Calibration section saved as "${saved.name}" with ${saved.frames.length} measured samples.${headingWarning}`);
         return;
       }
       if (frames.length < 2) {
@@ -1148,7 +1151,7 @@ export default function TeacherPositionRecorder({
       ));
       setName('');
       setMessage(
-        `Saved ${frames.length} pose and joint samples${result.status === 'stopped' ? ' from the stopped movement' : ''}${captureLimitReached ? ` (${captureDurationLimitSeconds / 60}-minute safety limit reached)` : ''}.`,
+        `Saved ${frames.length} pose and joint samples${result.status === 'stopped' ? ' from the stopped movement' : ''}${captureLimitReached ? ` (${captureDurationLimitSeconds / 60}-minute safety limit reached)` : ''}.${headingWarning}`,
       );
     } catch (captureError) {
       setError(`Position capture failed: ${captureError.message}`);

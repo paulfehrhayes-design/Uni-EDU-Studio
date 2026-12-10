@@ -4,6 +4,7 @@ import {
   isG1ArmTransitionCollisionFree,
   isG1ArmTargetCollisionFree,
   mirrorG1ArmTarget,
+  mirrorG1ArmTargetAcrossBody,
 } from './g1ArmKinematics.js';
 
 test('arm targets crossing the torso or intersecting the body are rejected', () => {
@@ -42,4 +43,13 @@ test('arm mirroring copies either source arm with the correct left-right sign ch
     [-0.3, 0.4, 0.5, 0.8, -0.9, -0.3, -0.4, -0.5, 0.8, 0.9],
   );
   assert.throws(() => mirrorG1ArmTarget(target, 'both'), /left or right/);
+});
+
+test('arm mirroring across the body swaps and reflects both arms', () => {
+  const target = [0.2, 0.3, 0.4, 0.5, 0.6, -0.3, -0.4, -0.5, 0.8, 0.9];
+  assert.deepEqual(
+    mirrorG1ArmTargetAcrossBody(target),
+    [-0.3, 0.4, 0.5, 0.8, -0.9, 0.2, -0.3, -0.4, 0.5, -0.6],
+  );
+  assert.deepEqual(target, [0.2, 0.3, 0.4, 0.5, 0.6, -0.3, -0.4, -0.5, 0.8, 0.9]);
 });

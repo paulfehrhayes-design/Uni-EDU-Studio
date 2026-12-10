@@ -9,21 +9,16 @@ import {
   ARM_PREVIEW_SAMPLE_RATES_HZ,
   ARM_SDK_TARGET_RATE_HZ,
   ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+  ARM_CONTROL_PERIOD_SECONDS,
   DEFAULT_ARM_POSE_RAD,
   G1_ARM_JOINT_NAMES,
-  armTransitionDurationForSpeed,
-  armTransitionSpeedForDuration,
   buildArmMotionFrames,
   createArmMotionWorkspace,
   createRobotTrajectoryTargets,
-  defaultArmTransitionSeconds,
   getArmMotionFrameAtTime,
   getArmMotionTimeline,
-  maximumArmJointDelta,
-  minimumArmTransitionSeconds,
   normalizeArmMotionWorkspace,
   promoteArmMotionFrame,
-  retimeArmTransitionAtConstantSpeed,
   validateArmMotionWorkspace,
 } from '../sim/g1ArmTrajectory.js';
 import {
@@ -38,12 +33,98 @@ import {
 import {
   isG1ArmTargetCollisionFree,
   mirrorG1ArmTarget,
+  mirrorG1ArmTargetAcrossBody,
 } from '../sim/g1ArmKinematics.js';
 
 const JOINT_LABELS = [
   'Left shoulder pitch', 'Left shoulder roll', 'Left shoulder yaw', 'Left elbow', 'Left wrist roll',
   'Right shoulder pitch', 'Right shoulder roll', 'Right shoulder yaw', 'Right elbow', 'Right wrist roll',
 ];
+
+function getMaximumJointDelta(from, to) {
+  if (
+    !Array.isArray(from)
+    || !Array.isArray(to)
+    || from.length !== G1_ARM_JOINT_NAMES.length
+    || to.length !== G1_ARM_JOINT_NAMES.length
+    || from.some((position) => !Number.isFinite(position))
+    || to.some((position) => !Number.isFinite(position))
+  ) {
+    throw new Error('Arm poses must contain ten finite joint angles.');
+  }
+  return Math.max(...from.map((position, index) => Math.abs(to[index] - position)));
+}
+
+function peakSpeedMultiplier(profile) {
+  if (profile === 'smoothstep') return 1.5;
+  if (profile === 'recorded_linear') return 1;
+  throw new Error('Arm trajectory profile is unsupported.');
+}
+
+function minimumTransitionSeconds(from, to, profile) {
+  return Math.max(
+    ARM_CONTROL_PERIOD_SECONDS,
+    (getMaximumJointDelta(from, to) * peakSpeedMultiplier(profile))
+      / ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+  );
+}
+
+function transitionSpeedForDuration(from, to, duration, profile) {
+  if (!Number.isFinite(duration) || duration <= 0) {
+    throw new Error('Arm transition duration must be positive.');
+  }
+  const delta = getMaximumJointDelta(from, to);
+  return delta === 0
+    ? 0
+    : Math.min(
+      ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+      (delta * peakSpeedMultiplier(profile)) / duration,
+    );
+}
+
+function transitionDurationForSpeed(from, to, speed, profile) {
+  if (!Number.isFinite(speed) || speed <= 0 || speed > ARM_MAX_JOINT_SPEED_RAD_PER_SECOND) {
+    throw new Error(`Arm transition speed must be above 0 and no greater than ${ARM_MAX_JOINT_SPEED_RAD_PER_SECOND} rad/s.`);
+  }
+  const duration = Math.max(
+    ARM_CONTROL_PERIOD_SECONDS,
+    (getMaximumJointDelta(from, to) * peakSpeedMultiplier(profile)) / speed,
+  );
+  if (duration > 3600) {
+    throw new Error('That speed would require a transition longer than 3600 seconds.');
+  }
+  return duration;
+}
+
+function defaultTransitionSeconds(from, to, profile) {
+  return Math.max(
+    ARM_CONTROL_PERIOD_SECONDS,
+    (getMaximumJointDelta(from, to) * peakSpeedMultiplier(profile))
+      / ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+  );
+}
+
+function retimeTransitionAtConstantSpeed(
+  previousFrom,
+  previousTo,
+  previousDuration,
+  nextFrom,
+  nextTo,
+  profile,
+) {
+  const previousSpeed = transitionSpeedForDuration(
+    previousFrom,
+    previousTo,
+    previousDuration,
+    profile,
+  );
+  return transitionDurationForSpeed(
+    nextFrom,
+    nextTo,
+    previousSpeed || ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+    profile,
+  );
+}
 
 function resetLifecycle() {
   return { test_status: 'untested', test_evidence: null, approved: false, published_command: null };
@@ -119,7 +200,7 @@ function ensureSafeTiming(
       : DEFAULT_ARM_POSE_RAD;
     const previousDuration = oldTransition?.duration_seconds;
     const duration = Number.isInteger(previousIndex) && Number.isFinite(previousDuration)
-      ? retimeArmTransitionAtConstantSpeed(
+      ? retimeTransitionAtConstantSpeed(
         previousFrom,
         previousKeyframes[previousIndex].target_rad,
         previousDuration,
@@ -127,7 +208,7 @@ function ensureSafeTiming(
         frame.target_rad,
         trajectoryProfile,
       )
-      : defaultArmTransitionSeconds(previous, frame.target_rad, trajectoryProfile);
+      : defaultTransitionSeconds(previous, frame.target_rad, trajectoryProfile);
     previous = frame.target_rad;
     return {
       ...frame,
@@ -148,7 +229,7 @@ function ensureSafeTiming(
   const previousLastTarget = previousKeyframes.at(-1)?.target_rad || DEFAULT_ARM_POSE_RAD;
   const previousReturnDuration = Number.isFinite(returnTransitionSeconds)
     ? returnTransitionSeconds
-    : defaultArmTransitionSeconds(
+    : defaultTransitionSeconds(
       previousLastTarget,
       DEFAULT_ARM_POSE_RAD,
       trajectoryProfile,
@@ -156,7 +237,7 @@ function ensureSafeTiming(
   return {
     keyframes: safeFrames,
     transitions: adjusted.map(({ transition }) => transition),
-    return_transition_seconds: retimeArmTransitionAtConstantSpeed(
+    return_transition_seconds: retimeTransitionAtConstantSpeed(
       previousLastTarget,
       DEFAULT_ARM_POSE_RAD,
       previousReturnDuration,
@@ -209,14 +290,15 @@ export default function ArmMotionPlanner({
   const lastTickRef = useRef(0);
   const initialWorkspaceRef = useRef(initialWorkspace);
   const workspaceIdRef = useRef(workspace.id);
+  const workspaceSelectionRevisionRef = useRef(0);
   initialWorkspaceRef.current = initialWorkspace;
   workspaceIdRef.current = workspace.id;
   const selectedIndex = workspace.keyframes.findIndex((frame) => frame.id === selectedId);
   const safeSelectedIndex = Math.max(0, selectedIndex);
   const selectedFrame = workspace.keyframes[safeSelectedIndex];
   const returnFromTarget = workspace.keyframes.at(-1).target_rad;
-  const returnJointDelta = maximumArmJointDelta(returnFromTarget, DEFAULT_ARM_POSE_RAD);
-  const returnTransitionSpeed = armTransitionSpeedForDuration(
+  const returnJointDelta = getMaximumJointDelta(returnFromTarget, DEFAULT_ARM_POSE_RAD);
+  const returnTransitionSpeed = transitionSpeedForDuration(
     returnFromTarget,
     DEFAULT_ARM_POSE_RAD,
     workspace.return_transition_seconds,
@@ -316,6 +398,7 @@ export default function ArmMotionPlanner({
 
   const openLegacyDraft = (template) => {
     if (!confirmDiscardDraftChanges()) return;
+    workspaceSelectionRevisionRef.current += 1;
     const newId = createArmMotionWorkspace().id;
     const draft = {
       ...template,
@@ -364,11 +447,13 @@ export default function ArmMotionPlanner({
   useEffect(() => {
     if (!open) return undefined;
     let active = true;
+    const selectionRevision = workspaceSelectionRevisionRef.current;
     apiFetch('/api/robot/arm-workspaces')
       .then(({ workspaces }) => {
         if (!active) return;
         const normalizedWorkspaces = (workspaces || []).map(normalizeArmMotionWorkspace);
         setSavedWorkspaces(normalizedWorkspaces);
+        if (workspaceSelectionRevisionRef.current !== selectionRevision) return;
         const existing = initialWorkspaceRef.current
           || workspaces?.find((item) => item.id === workspaceIdRef.current)
           || normalizedWorkspaces[0];
@@ -468,8 +553,7 @@ export default function ArmMotionPlanner({
     }, setMessage);
   };
 
-  const mirrorSelectedArm = (sourceSide) => {
-    const target = mirrorG1ArmTarget(selectedFrame.target_rad, sourceSide);
+  const applyMirroredPoseTarget = (target, successMessage) => {
     if (!isG1ArmTargetCollisionFree(target) && !workspace.catalog_source) {
       setMessage('That mirrored pose would move an arm through the robot. The pose was not changed.');
       return;
@@ -490,7 +574,21 @@ export default function ArmMotionPlanner({
         ),
       };
     }, setMessage);
-    setMessage(`Mirrored ${sourceSide} arm to ${sourceSide === 'left' ? 'right' : 'left'} arm in this pose.`);
+    setMessage(successMessage);
+  };
+
+  const mirrorSelectedArm = (sourceSide) => {
+    applyMirroredPoseTarget(
+      mirrorG1ArmTarget(selectedFrame.target_rad, sourceSide),
+      `Mirrored ${sourceSide} arm to ${sourceSide === 'left' ? 'right' : 'left'} arm in this pose.`,
+    );
+  };
+
+  const mirrorSelectedPose = () => {
+    applyMirroredPoseTarget(
+      mirrorG1ArmTargetAcrossBody(selectedFrame.target_rad),
+      `Mirrored both arms in pose ${safeSelectedIndex + 1}.`,
+    );
   };
 
   const updateFrame = (key, value) => {
@@ -512,7 +610,7 @@ export default function ArmMotionPlanner({
       const previousTarget = index > 0
         ? current.keyframes[index - 1].target_rad
         : DEFAULT_ARM_POSE_RAD;
-      const minimum = minimumArmTransitionSeconds(
+      const minimum = minimumTransitionSeconds(
         previousTarget,
         current.keyframes[index].target_rad,
         current.trajectory_profile,
@@ -534,7 +632,7 @@ export default function ArmMotionPlanner({
       : DEFAULT_ARM_POSE_RAD;
     const minimumSpeed = Math.max(
       Number.EPSILON,
-      armTransitionSpeedForDuration(
+      transitionSpeedForDuration(
         from,
         workspace.keyframes[index].target_rad,
         3600,
@@ -545,7 +643,7 @@ export default function ArmMotionPlanner({
       ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
       Math.max(minimumSpeed, speed),
     );
-    const duration = armTransitionDurationForSpeed(
+    const duration = transitionDurationForSpeed(
       from,
       workspace.keyframes[index].target_rad,
       boundedSpeed,
@@ -564,7 +662,7 @@ export default function ArmMotionPlanner({
   const updateReturnTransition = (value) => {
     if (!Number.isFinite(value)) return;
     const from = workspace.keyframes.at(-1).target_rad;
-    const minimum = minimumArmTransitionSeconds(from, DEFAULT_ARM_POSE_RAD, workspace.trajectory_profile);
+    const minimum = minimumTransitionSeconds(from, DEFAULT_ARM_POSE_RAD, workspace.trajectory_profile);
     updateWorkspace(setWorkspace, (current) => ({
       ...current,
       return_transition_seconds: Math.min(3600, Math.max(minimum, value)),
@@ -576,7 +674,7 @@ export default function ArmMotionPlanner({
     const from = workspace.keyframes.at(-1).target_rad;
     const minimumSpeed = Math.max(
       Number.EPSILON,
-      armTransitionSpeedForDuration(
+      transitionSpeedForDuration(
         from,
         DEFAULT_ARM_POSE_RAD,
         3600,
@@ -589,7 +687,7 @@ export default function ArmMotionPlanner({
     );
     updateWorkspace(setWorkspace, (current) => ({
       ...current,
-      return_transition_seconds: armTransitionDurationForSpeed(
+      return_transition_seconds: transitionDurationForSpeed(
         from,
         DEFAULT_ARM_POSE_RAD,
         boundedSpeed,
@@ -644,7 +742,7 @@ export default function ArmMotionPlanner({
         id: `transition-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
         from_keyframe_id: first.id,
         to_keyframe_id: second.id,
-        duration_seconds: defaultArmTransitionSeconds(
+        duration_seconds: defaultTransitionSeconds(
           first.target_rad,
           second.target_rad,
           workspace.trajectory_profile,
@@ -686,7 +784,7 @@ export default function ArmMotionPlanner({
       to_keyframe_id: newFrame.id,
       duration_seconds: duplicate
         ? 1
-        : defaultArmTransitionSeconds(
+        : defaultTransitionSeconds(
           previousTarget,
           newFrame.target_rad,
           workspace.trajectory_profile,
@@ -956,6 +1054,7 @@ export default function ArmMotionPlanner({
       event.target.value = '';
       return;
     }
+    workspaceSelectionRevisionRef.current += 1;
     setBusy(true);
     setMessage('');
     try {
@@ -1096,7 +1195,9 @@ export default function ArmMotionPlanner({
           <label className="min-w-32 text-xs text-slate-600 sm:min-w-48">
             Action library
             <select
-              value={isWorkspaceSaved ? workspace.id : 'unsaved'}
+              value={isLegacyAction
+                ? `legacy:${workspace.catalog_source.id}`
+                : isWorkspaceSaved ? workspace.id : 'unsaved'}
               onChange={(event) => {
                 const { value } = event.target;
                 if (value.startsWith('legacy:')) {
@@ -1107,6 +1208,7 @@ export default function ArmMotionPlanner({
                 const next = savedWorkspaces.find((item) => item.id === value);
                 if (!next) return;
                 if (!confirmDiscardDraftChanges()) return;
+                workspaceSelectionRevisionRef.current += 1;
                 try {
                   const normalizedNext = normalizeArmMotionWorkspace(next);
                   validateArmMotionWorkspace(normalizedNext);
@@ -1149,6 +1251,7 @@ export default function ArmMotionPlanner({
             type="button"
             onClick={() => {
               if (!confirmDiscardDraftChanges()) return;
+              workspaceSelectionRevisionRef.current += 1;
               const next = createArmMotionWorkspace('');
               setWorkspace(next);
               setSelectedId(next.keyframes[0].id);
@@ -1261,6 +1364,15 @@ export default function ArmMotionPlanner({
               >
                 Right → left
               </button>
+              <button
+                type="button"
+                onClick={mirrorSelectedPose}
+                disabled={busy}
+                aria-label={`Mirror both arms in pose ${safeSelectedIndex + 1}`}
+                className="rounded border border-cyan-700 px-2.5 py-1.5 text-xs font-medium text-cyan-900 hover:bg-cyan-50 disabled:opacity-50"
+              >
+                Mirror pose
+              </button>
             </div>
             <div className="grid grid-cols-2 gap-2">
               <p className="self-center text-xs text-slate-600">
@@ -1365,8 +1477,8 @@ export default function ArmMotionPlanner({
                 const fromTarget = index > 0
                   ? workspace.keyframes[index - 1].target_rad
                   : DEFAULT_ARM_POSE_RAD;
-                const maximumJointDelta = maximumArmJointDelta(fromTarget, frame.target_rad);
-                const transitionSpeed = armTransitionSpeedForDuration(
+                const maximumJointDelta = getMaximumJointDelta(fromTarget, frame.target_rad);
+                const transitionSpeed = transitionSpeedForDuration(
                   fromTarget,
                   frame.target_rad,
                   workspace.transitions[index].duration_seconds,
@@ -1382,7 +1494,7 @@ export default function ArmMotionPlanner({
                       <label className="block text-[10px] text-slate-700">
                         Move (seconds)
                         <input
-                          type="text" inputMode="decimal" min={minimumArmTransitionSeconds(
+                          type="text" inputMode="decimal" min={minimumTransitionSeconds(
                             fromTarget,
                             frame.target_rad,
                             workspace.trajectory_profile,
@@ -1402,7 +1514,7 @@ export default function ArmMotionPlanner({
                             (value) => Math.min(
                               3600,
                               Math.max(
-                                minimumArmTransitionSeconds(
+                                minimumTransitionSeconds(
                                   fromTarget,
                                   frame.target_rad,
                                   workspace.trajectory_profile,
@@ -1485,7 +1597,7 @@ export default function ArmMotionPlanner({
                     <input
                       type="text"
                       inputMode="decimal"
-                      min={minimumArmTransitionSeconds(
+                      min={minimumTransitionSeconds(
                         returnFromTarget,
                         DEFAULT_ARM_POSE_RAD,
                         workspace.trajectory_profile,
@@ -1503,7 +1615,7 @@ export default function ArmMotionPlanner({
                         (value) => Math.min(
                           3600,
                           Math.max(
-                            minimumArmTransitionSeconds(
+                            minimumTransitionSeconds(
                               returnFromTarget,
                               DEFAULT_ARM_POSE_RAD,
                               workspace.trajectory_profile,

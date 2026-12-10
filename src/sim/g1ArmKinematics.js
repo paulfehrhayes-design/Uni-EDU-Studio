@@ -193,6 +193,15 @@ export function mirrorG1ArmTarget(target, sourceSide) {
   return mirrored;
 }
 
+export function mirrorG1ArmTargetAcrossBody(target) {
+  const mirroredFromRight = mirrorG1ArmTarget(target, 'right');
+  const mirroredFromLeft = mirrorG1ArmTarget(target, 'left');
+  return [
+    ...mirroredFromRight.slice(0, 5),
+    ...mirroredFromLeft.slice(5),
+  ];
+}
+
 function segmentDistance(startA, endA, startB, endB) {
   const directionA = endA.clone().sub(startA);
   const directionB = endB.clone().sub(startB);

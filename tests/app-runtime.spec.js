@@ -350,6 +350,72 @@ test('teacher can open the Legacy visual arm planner and edit storyboard poses',
   await expect(page).toHaveURL('/');
 });
 
+test('selecting a built-in Legacy action stays selected while saved drafts finish loading', async ({ page }) => {
+  let releaseWorkspaceResponse;
+  let workspaceRequestStarted = false;
+  const pageErrors = [];
+  const workspaceResponseGate = new Promise((resolve) => {
+    releaseWorkspaceResponse = resolve;
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem('edu-classroom-session', JSON.stringify({
+      token: 'teacher-legacy-workspace-selection-token',
+      user: { role: 'teacher', username: 'teacher-legacy-workspace-selection' },
+    }));
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function getContextWithoutWebGL(type, ...arguments_) {
+      if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') return null;
+      return getContext.call(this, type, ...arguments_);
+    };
+  });
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/robot/arm-workspaces' && route.request().method() === 'GET') {
+      workspaceRequestStarted = true;
+      await workspaceResponseGate;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ workspaces: [] }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({}),
+    });
+  });
+
+  await page.goto('/arm-motion-planner');
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  const planner = page.getByTestId('arm-motion-planner-page');
+  const library = planner.getByLabel('Action library');
+  await expect(planner).toBeVisible();
+  await expect.poll(() => workspaceRequestStarted).toBe(true);
+  const legacyOption = library.locator('option[value="legacy:legacy-clap-legacy-original"]');
+  await expect(legacyOption).toHaveCount(1);
+  await library.selectOption('legacy:legacy-clap-legacy-original');
+  await expect(library).toHaveValue('legacy:legacy-clap-legacy-original');
+  await expect(planner.getByLabel('Action name')).toHaveValue('Clap Legacy');
+  await expect(planner.getByText(/Legacy source: Legacy recording · Clap Legacy/)).toBeVisible();
+  await expect(planner.getByRole('button', { name: /Mirror left arm to right in pose/ })).toBeVisible();
+  await expect(planner.getByRole('button', { name: /Mirror right arm to left in pose/ })).toBeVisible();
+  await expect(planner.getByRole('button', { name: /Mirror both arms in pose/ })).toBeVisible();
+  await expect(planner.getByRole('button', { name: 'Save draft' })).toBeDisabled();
+  await planner.getByRole('button', { name: 'Mirror both arms in pose 1' }).click();
+  await expect(planner.getByText('Mirrored both arms in pose 1.')).toBeVisible();
+  expect(pageErrors).toEqual([]);
+
+  const workspaceResponse = page.waitForResponse((response) => (
+    new URL(response.url()).pathname === '/api/robot/arm-workspaces'
+  ));
+  releaseWorkspaceResponse();
+  await workspaceResponse;
+  await expect(library).toHaveValue('legacy:legacy-clap-legacy-original');
+  await expect(planner.getByLabel('Action name')).toHaveValue('Clap Legacy');
+});
+
 test('teacher Settings runs the stationary calibration load diagnostic without motion', async ({ page }) => {
   let diagnosticRequest;
   await page.addInitScript(() => {

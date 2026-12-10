@@ -6,7 +6,7 @@ import {
   DEFAULT_ARM_POSE_RAD,
   G1_ARM_JOINT_NAMES,
 } from './g1ArmTrajectory.js';
-import { mirrorG1ArmTarget } from './g1ArmKinematics.js';
+import { mirrorG1ArmTargetAcrossBody } from './g1ArmKinematics.js';
 
 export const LEGACY_ARM_RECORDING_COLLECTION_FORMAT = 'uni-edu-studio/g1-motion-recordings';
 
@@ -47,13 +47,6 @@ function getArmTargets(recording, jointIndexes) {
   });
 }
 
-function flipArmTarget(target) {
-  return [
-    ...mirrorG1ArmTarget(target, 'right').slice(0, 5),
-    ...mirrorG1ArmTarget(target, 'left').slice(5),
-  ];
-}
-
 function makeWorkspace(recording, targets, motionType, flipped, sourceIndex) {
   const direction = flipped ? 'flipped' : 'original';
   const name = `${recording.name}${flipped ? ' (Flipped)' : ''}`;
@@ -69,7 +62,7 @@ function makeWorkspace(recording, targets, motionType, flipped, sourceIndex) {
     })]
     : targets;
   const keyframes = keyframeSamples.map((sample, index) => {
-    const target = flipped ? flipArmTarget(sample.target) : [...sample.target];
+    const target = flipped ? mirrorG1ArmTargetAcrossBody(sample.target) : [...sample.target];
     return {
       id: `keyframe-${sourceIndex}-${direction}-${index + 1}`,
       target_rad: target,

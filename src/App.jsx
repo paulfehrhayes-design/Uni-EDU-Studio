@@ -922,6 +922,10 @@ export default function App() {
   const [isSafeModeSettingsLoading, setIsSafeModeSettingsLoading] = useState(true);
   const [isSafeModeSettingsSaving, setIsSafeModeSettingsSaving] = useState(false);
   const [safeModeSettingsError, setSafeModeSettingsError] = useState('');
+  const [headingCorrectionMode, setHeadingCorrectionMode] = useState('imu_assisted');
+  const [isHeadingCorrectionSettingsLoading, setIsHeadingCorrectionSettingsLoading] = useState(true);
+  const [isHeadingCorrectionSettingsSaving, setIsHeadingCorrectionSettingsSaving] = useState(false);
+  const [headingCorrectionSettingsError, setHeadingCorrectionSettingsError] = useState('');
   const [speakerVolume, setSpeakerVolume] = useState(70);
   const [speakerVolumeStatus, setSpeakerVolumeStatus] = useState('Read the current robot volume or choose a level and apply it.');
   const [isSpeakerVolumeBusy, setIsSpeakerVolumeBusy] = useState(false);
@@ -1389,6 +1393,36 @@ export default function App() {
   }, [apiFetch, currentUser.role, session?.token]);
 
   useEffect(() => {
+    if (currentUser.role !== 'teacher' || !session?.token) {
+      setHeadingCorrectionMode('imu_assisted');
+      setIsHeadingCorrectionSettingsLoading(false);
+      return undefined;
+    }
+    let active = true;
+    setIsHeadingCorrectionSettingsLoading(true);
+    apiFetch('/api/classroom/locomotion-heading')
+      .then((settings) => {
+        if (!['imu_assisted', 'calibrated_open_loop'].includes(settings.heading_correction_mode)) {
+          throw new Error('Locomotion heading correction setting is invalid.');
+        }
+        if (!active) return;
+        setHeadingCorrectionMode(settings.heading_correction_mode);
+        setHeadingCorrectionSettingsError('');
+      })
+      .catch((error) => {
+        if (!active) return;
+        console.error('Unable to load locomotion heading correction settings.', error);
+        setHeadingCorrectionSettingsError(`Locomotion heading correction settings could not be loaded: ${error.message}`);
+      })
+      .finally(() => {
+        if (active) setIsHeadingCorrectionSettingsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [apiFetch, currentUser.role, session?.token]);
+
+  useEffect(() => {
     if (!session?.token) {
       setIsSimulationVisible(true);
       setIsSimulationVisibilityLoading(false);
@@ -1442,6 +1476,30 @@ export default function App() {
       setSafeModeSettingsError(`Safe Mode could not be saved: ${error.message}`);
     } finally {
       setIsSafeModeSettingsSaving(false);
+    }
+  };
+
+  const handleHeadingCorrectionModeChange = async (mode) => {
+    if (!['imu_assisted', 'calibrated_open_loop'].includes(mode)) return;
+    const previousValue = headingCorrectionMode;
+    setHeadingCorrectionMode(mode);
+    setIsHeadingCorrectionSettingsSaving(true);
+    try {
+      const settings = await apiFetch('/api/classroom/locomotion-heading', {
+        method: 'PUT',
+        body: JSON.stringify({ heading_correction_mode: mode }),
+      });
+      if (!['imu_assisted', 'calibrated_open_loop'].includes(settings.heading_correction_mode)) {
+        throw new Error('Locomotion heading correction response is invalid.');
+      }
+      setHeadingCorrectionMode(settings.heading_correction_mode);
+      setHeadingCorrectionSettingsError('');
+    } catch (error) {
+      setHeadingCorrectionMode(previousValue);
+      console.error('Unable to save locomotion heading correction settings.', error);
+      setHeadingCorrectionSettingsError(`Locomotion heading correction mode could not be saved: ${error.message}`);
+    } finally {
+      setIsHeadingCorrectionSettingsSaving(false);
     }
   };
 
@@ -2173,7 +2231,7 @@ export default function App() {
         method: 'POST',
         body: JSON.stringify({ item_id: queueReviewItem.id }),
       });
-      setQueueReviewStatus(result.status === 'completed'
+      const queueStatus = result.status === 'completed'
         ? result.process?.saved_project_error
           ? `Request completed, but its project could not be saved • ${result.process.saved_project_error}`
           : result.process?.saved_project
@@ -2181,7 +2239,11 @@ export default function App() {
             : 'Request completed. Physical movement is not independently verified.'
         : result.status === 'paused'
           ? 'Request was stopped and paused.'
-        : 'Request approved and running. Waiting for the controller terminal status.');
+          : 'Request approved and running. Waiting for the controller terminal status.';
+      const queueHeadingWarning = result.process?.warnings?.length
+        ? ` Heading correction warning: ${result.process.warnings.join(' ')}`
+        : '';
+      setQueueReviewStatus(`${queueStatus}${queueHeadingWarning}`);
       if (result.item) setQueueReviewItem(result.item);
       const savedProject = result.saved_project || result.item?.result_project;
       if (savedProject) setQueueReviewSavedProject(savedProject);
@@ -4086,8 +4148,11 @@ export default function App() {
         }),
       });
       await refreshClassroomData();
+      const headingWarning = result.warnings?.length
+        ? ` Heading correction warning: ${result.warnings.join(' ')}`
+        : '';
       setNavigationExecutionStatus(
-        `SDK route completed • ${result.checkpoints.length} waypoint checkpoints confirmed. Saved ${saved.project.name} to the shared project library; the original compiled route is retained there. Physical accuracy remains unverified.`,
+        `SDK route completed • ${result.checkpoints.length} waypoint checkpoints confirmed. Saved ${saved.project.name} to the shared project library; the original compiled route is retained there. Physical accuracy remains unverified.${headingWarning}`,
       );
     } catch (error) {
       setNavigationExecutionStatus(`Checkpointed SDK route stopped or rejected • ${error.message}`);
@@ -4127,11 +4192,14 @@ export default function App() {
       if (result.status !== 'completed') {
         throw new Error(`Controller returned an unexpected status: ${result.status || 'missing status'}.`);
       }
+      const headingWarning = Array.isArray(result.warnings) && result.warnings.length
+        ? ` Heading correction warning: ${result.warnings.join(' ')}`
+        : '';
       setIsRunning(false);
       setTeacherControlStatus(
-        `${label} ${result.status}. Physical movement is not verified by the app.`,
+        `${label} ${result.status}.${headingWarning} Physical movement is not verified by the app.`,
       );
-      setRobotConnectionStatus(`Teacher control: ${label} ${result.status}. Physical movement is not verified.`);
+      setRobotConnectionStatus(`Teacher control: ${label} ${result.status}.${headingWarning} Physical movement is not verified.`);
     } catch (error) {
       setIsRunning(false);
       const message = legacyStopRequestedRef.current
@@ -4253,7 +4321,10 @@ export default function App() {
           `${intervention.command} ${intervention.status} (${intervention.reason})`
         )).join('; ')}.`
         : '';
-      setRobotConnectionStatus(`SDK finished sending ${result.commandsExecuted} command(s). Physical movement is not verified.${conditionOutput}${safetyOutput}${output}`);
+      const headingOutput = result.warnings?.length
+        ? ` Heading correction warning: ${result.warnings.join(' ')}`
+        : '';
+      setRobotConnectionStatus(`SDK finished sending ${result.commandsExecuted} command(s). Physical movement is not verified.${conditionOutput}${safetyOutput}${headingOutput}${output}`);
     } catch (error) {
       if (legacyStopRequestedRef.current) {
         setRobotConnectionStatus(
@@ -5697,6 +5768,50 @@ export default function App() {
                   className="h-5 w-5 accent-cyan-700"
                 />
               </div>
+              {currentUser.role === 'teacher' && (
+                <fieldset className="rounded-xl border border-blue-200 bg-blue-50 px-5 py-4">
+                  <legend className="text-sm font-semibold text-blue-950">Locomotion heading correction</legend>
+                  <p className="mb-3 text-xs text-blue-900">
+                    IMU-assisted mode holds heading during forward, backward, and sideways gaits and uses yaw feedback
+                    to reach requested turn angles. If fresh IMU yaw is unavailable, locomotion uses calibrated
+                    open-loop corrections and reports a warning. Heading feedback cannot remove all lateral gait or odometry error.
+                  </p>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-blue-100 bg-white p-3 text-xs text-slate-700">
+                      <input
+                        type="radio"
+                        name="locomotion-heading-mode"
+                        aria-label="IMU-assisted heading correction with open-loop fallback"
+                        checked={headingCorrectionMode === 'imu_assisted'}
+                        disabled={isHeadingCorrectionSettingsLoading || isHeadingCorrectionSettingsSaving || isRunning}
+                        onChange={() => void handleHeadingCorrectionModeChange('imu_assisted')}
+                        className="mt-0.5 h-4 w-4 accent-blue-700"
+                      />
+                      <span>
+                        <span className="block font-semibold text-slate-800">IMU-assisted with fallback</span>
+                        Hold direction during translation and correct turns toward their requested angle; use calibrated timing if IMU yaw is missing or stale.
+                      </span>
+                    </label>
+                    <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-blue-100 bg-white p-3 text-xs text-slate-700">
+                      <input
+                        type="radio"
+                        name="locomotion-heading-mode"
+                        aria-label="Calibrated open-loop locomotion"
+                        checked={headingCorrectionMode === 'calibrated_open_loop'}
+                        disabled={isHeadingCorrectionSettingsLoading || isHeadingCorrectionSettingsSaving || isRunning}
+                        onChange={() => void handleHeadingCorrectionModeChange('calibrated_open_loop')}
+                        className="mt-0.5 h-4 w-4 accent-blue-700"
+                      />
+                      <span>
+                        <span className="block font-semibold text-slate-800">Calibrated open-loop</span>
+                        Run commands without live feedback, using gait-, direction-, and turn-specific corrections.
+                      </span>
+                    </label>
+                  </div>
+                  {isHeadingCorrectionSettingsLoading && <p role="status" className="mt-2 text-xs text-slate-600">Loading heading correction setting…</p>}
+                  {headingCorrectionSettingsError && <p role="alert" className="mt-2 text-xs text-red-700">{headingCorrectionSettingsError}</p>}
+                </fieldset>
+              )}
               <fieldset className="rounded-xl border border-amber-300 bg-amber-50 px-5 py-4">
                 <div className="flex items-start justify-between gap-4">
                   <div>
