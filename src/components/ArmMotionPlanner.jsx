@@ -1129,7 +1129,9 @@ export default function ArmMotionPlanner({
 
   const selectKeyframe = (frame) => {
     setSelectedId(frame.id);
-    const time = previewFrames.find((sample) => sample.keyframe_id === frame.id)?.time ?? 0;
+    const frameIndex = workspace.keyframes.findIndex((keyframe) => keyframe.id === frame.id);
+    const time = timeline.keyframes[frameIndex].arrival_time_seconds;
+    setPlaying(false);
     setPlaybackTime(time);
     setWorkspace((current) => ({
       ...current,
@@ -1286,7 +1288,9 @@ export default function ArmMotionPlanner({
             <div className="absolute bottom-3 left-3 right-3 rounded-xl border border-white/10 bg-slate-950/80 p-3 text-white shadow-xl backdrop-blur-sm">
               <div className="flex items-center justify-between gap-3 text-xs">
                 <span>Preview · {workspace.preview_sample_hz} samples/sec · robot test fixed at {ARM_SDK_TARGET_RATE_HZ} Hz</span>
-                <span>{playbackTime.toFixed(2)} / {duration.toFixed(2)} sec</span>
+                <span data-testid="arm-motion-preview-time">
+                  {playbackTime.toFixed(2)} / {duration.toFixed(2)} sec
+                </span>
               </div>
               <input
                 type="range"

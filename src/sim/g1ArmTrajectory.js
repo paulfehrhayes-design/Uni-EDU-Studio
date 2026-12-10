@@ -42,14 +42,17 @@ export const DEFAULT_ARM_POSE_RAD = Object.freeze([
   0.35, -0.18, 0, 0.87, 0,
 ]);
 
-function isValidTarget(target) {
+function hasValidJointPositions(target) {
   return Array.isArray(target)
     && target.length === G1_ARM_JOINT_NAMES.length
     && target.every((position, index) => {
       const [minimum, maximum] = G1_ARM_JOINT_LIMITS[index];
       return Number.isFinite(position) && position >= minimum && position <= maximum;
-    })
-    && isG1ArmTargetCollisionFree(target);
+    });
+}
+
+function isValidTarget(target) {
+  return hasValidJointPositions(target) && isG1ArmTargetCollisionFree(target);
 }
 
 export function minimumArmTransitionSeconds(from, to, profile = 'recorded_linear') {
@@ -408,8 +411,11 @@ export function validateArmMotionWorkspace(workspace) {
   const transitionIds = new Set();
   for (const [index, frame] of workspace.keyframes.entries()) {
     if (typeof frame.id !== 'string' || !frame.id || keyframeIds.has(frame.id)
-        || !isValidTarget(frame.target_rad)) {
+        || !hasValidJointPositions(frame.target_rad)) {
       throw new Error(`Keyframe ${index + 1} has invalid joint values.`);
+    }
+    if (!isG1ArmTargetCollisionFree(frame.target_rad)) {
+      throw new Error(`Keyframe ${index + 1} fails the arm self-collision and clearance check.`);
     }
     if (!isG1ArmTransitionCollisionFree(previousTarget, frame.target_rad)) {
       throw new Error(`Keyframe ${index + 1} transition passes through a self-collision.`);

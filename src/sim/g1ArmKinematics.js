@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { G1_MODEL_INFO } from './g1ModelRuntime.js';
 
+export const G1_ARM_ELBOW_CLEARANCE_RANGE_RAD = Object.freeze([0.25, 1.6]);
+
 const ARM_JOINTS = ['shoulder_pitch_joint', 'shoulder_roll_joint', 'shoulder_yaw_joint', 'elbow_joint'];
 const HAND_LINKS = {
   left: 'left_wrist_roll_rubber_hand',
@@ -259,10 +261,11 @@ function getArmSegments(side, arm) {
     start: points[index],
     end,
     radius: index === points.length - 2 ? 0.035 : 0.03,
+    joint_index: (side === 'left' ? 0 : 5) + Math.min(index + 1, 4),
   }));
 }
 
-function armClearsBody(segments) {
+function findArmBodyCollisionJointIndex(segments) {
   const bodyParts = [
     { center: new THREE.Vector3(0, 0, 0.25), radii: [0.16, 0.10, 0.26] },
     { center: new THREE.Vector3(0.005, 0, 0.55), radii: [0.12, 0.12, 0.12] },
@@ -282,45 +285,80 @@ function armClearsBody(segments) {
         center,
         radii,
         segment.radius,
-      ))) return false;
+      ))) return segment.joint_index;
     }
     distanceFromShoulder += length;
   }
-  return true;
+  return null;
 }
 
-function armSegmentsClear(segments) {
+function findArmSelfCollisionJointIndexes(segments) {
   for (let first = 0; first < segments.length; first += 1) {
     for (let second = first + 3; second < segments.length; second += 1) {
       const a = segments[first];
       const b = segments[second];
-      if (segmentDistance(a.start, a.end, b.start, b.end) <= a.radius + b.radius) return false;
+      if (segmentDistance(a.start, a.end, b.start, b.end) <= a.radius + b.radius) {
+        return [a.joint_index, b.joint_index];
+      }
     }
   }
-  return true;
+  return [];
+}
+
+export function getG1ArmTargetCollisionJointIndexes(target) {
+  if (!Array.isArray(target) || target.length !== 10 || target.some((value) => !Number.isFinite(value))) {
+    return [];
+  }
+
+  const collisionJoints = new Set();
+  const arms = {};
+  for (const side of ['left', 'right']) {
+    const offset = side === 'left' ? 0 : 5;
+    const arm = target.slice(offset, offset + 5);
+    const [minimumElbow, maximumElbow] = G1_ARM_ELBOW_CLEARANCE_RANGE_RAD;
+    if (arm[3] < minimumElbow || arm[3] > maximumElbow) collisionJoints.add(offset + 3);
+    arms[side] = getArmSegments(side, arm);
+    const bodyCollisionJoint = findArmBodyCollisionJointIndex(arms[side]);
+    if (bodyCollisionJoint !== null) collisionJoints.add(bodyCollisionJoint);
+    for (const jointIndex of findArmSelfCollisionJointIndexes(arms[side])) {
+      collisionJoints.add(jointIndex);
+    }
+  }
+
+  for (const left of arms.left) {
+    for (const right of arms.right) {
+      if (segmentDistance(left.start, left.end, right.start, right.end)
+          <= left.radius + right.radius) {
+        collisionJoints.add(left.joint_index);
+        collisionJoints.add(right.joint_index);
+      }
+    }
+  }
+  return [...collisionJoints].sort((a, b) => a - b);
 }
 
 export function isG1ArmTargetCollisionFree(target) {
   if (!Array.isArray(target) || target.length !== 10 || target.some((value) => !Number.isFinite(value))) {
     return false;
   }
+  return getG1ArmTargetCollisionJointIndexes(target).length === 0;
+}
 
-  const arms = {};
-  for (const side of ['left', 'right']) {
-    const offset = side === 'left' ? 0 : 5;
-    const arm = target.slice(offset, offset + 5);
-    if (arm[3] < 0.25 || arm[3] > 1.6) return false;
-    arms[side] = getArmSegments(side, arm);
-    if (!armClearsBody(arms[side]) || !armSegmentsClear(arms[side])) return false;
+export function getG1ArmTransitionCollisionJointIndexes(from, to) {
+  if (!Array.isArray(from) || from.length !== 10
+      || !Array.isArray(to) || to.length !== 10
+      || from.some((value) => !Number.isFinite(value))
+      || to.some((value) => !Number.isFinite(value))) return [];
+  const steps = Math.max(1, Math.ceil(Math.max(...from.map(
+    (value, index) => Math.abs(to[index] - value),
+  )) / 0.06));
+  for (let step = 0; step <= steps; step += 1) {
+    const amount = step / steps;
+    const target = from.map((value, index) => value + (to[index] - value) * amount);
+    const collisionJoints = getG1ArmTargetCollisionJointIndexes(target);
+    if (collisionJoints.length) return collisionJoints;
   }
-
-  for (const left of arms.left) {
-    for (const right of arms.right) {
-      if (segmentDistance(left.start, left.end, right.start, right.end)
-          <= left.radius + right.radius) return false;
-    }
-  }
-  return true;
+  return [];
 }
 
 export function isG1ArmTransitionCollisionFree(from, to) {
@@ -328,13 +366,5 @@ export function isG1ArmTransitionCollisionFree(from, to) {
       || !Array.isArray(to) || to.length !== 10
       || from.some((value) => !Number.isFinite(value))
       || to.some((value) => !Number.isFinite(value))) return false;
-  const steps = Math.max(1, Math.ceil(Math.max(...from.map(
-    (value, index) => Math.abs(to[index] - value),
-  )) / 0.06));
-  for (let step = 0; step <= steps; step += 1) {
-    const amount = step / steps;
-    const target = from.map((value, index) => value + (to[index] - value) * amount);
-    if (!isG1ArmTargetCollisionFree(target)) return false;
-  }
-  return true;
+  return getG1ArmTransitionCollisionJointIndexes(from, to).length === 0;
 }

@@ -205,13 +205,18 @@ const commandGroups = [
 export const G1_NOMINAL_STEP_METERS = 0.345;
 export const G1_NOMINAL_LATERAL_METERS_PER_SECOND = 0.2;
 export const G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND = 0.27;
+// Step-based forward commands were about 11% longer than backward commands
+// at matched 3- and 5-step counts across the two odometry recording batches.
+// Keep this step-command estimate separate from the timed-walk estimate.
+export const G1_ESTIMATED_STEP_WALK_SPEED_METERS_PER_SECOND = 0.30;
 export const G1_ESTIMATED_BACKWARD_SPEED_METERS_PER_SECOND = 0.29;
 export const G1_ESTIMATED_SLOW_WALK_SPEED_METERS_PER_SECOND = 0.12;
 export const G1_ESTIMATED_FAST_WALK_SPEED_METERS_PER_SECOND = 0.52;
 export const G1_ESTIMATED_FAST_STEP_SPEED_METERS_PER_SECOND = 0.503;
 export const G1_FAST_STEP_STARTUP_DISTANCE_LOSS_METERS = 0.256;
 export const G1_ESTIMATED_SIDESTEP_LEFT_SPEED_METERS_PER_SECOND = 0.19;
-export const G1_ESTIMATED_SIDESTEP_RIGHT_SPEED_METERS_PER_SECOND = 0.13;
+// Pooled 3- and 5-step odometry trials show right sidesteps about 6% shorter.
+export const G1_ESTIMATED_SIDESTEP_RIGHT_SPEED_METERS_PER_SECOND = 0.12;
 export const G1_ESTIMATED_TURN_RATE_RAD_PER_SECOND = 0.5;
 export const G1_COMMANDS = Object.freeze(commandGroups.flat());
 export const G1_EXECUTABLE_COMMANDS = Object.freeze(
@@ -440,7 +445,9 @@ function estimatedLegacyCommandDuration(node) {
       ? G1_ESTIMATED_BACKWARD_SPEED_METERS_PER_SECOND
       : node.method === 'slowwalk'
         ? G1_ESTIMATED_SLOW_WALK_SPEED_METERS_PER_SECOND
-        : G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND;
+        : node.method === 'walk'
+          ? G1_ESTIMATED_STEP_WALK_SPEED_METERS_PER_SECOND
+          : G1_ESTIMATED_WALK_SPEED_METERS_PER_SECOND;
     return first * G1_NOMINAL_STEP_METERS / speed;
   }
   if (node.method === 'sidestep') {

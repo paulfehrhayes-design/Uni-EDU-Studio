@@ -110,7 +110,11 @@ _CONTINUOUS_MOVE_DURATION = 864000.0
 _STEP_METERS = 0.345
 _FORWARD_METERS_PER_SECOND = 0.4
 _ESTIMATED_STEP_SPEEDS_METERS_PER_SECOND = {
-    "walk": 0.27,
+    # Timestamped odometry shows forward step commands traveling about 11%
+    # farther than matched backward commands at 3 and 5 steps (pooled median
+    # ratio 1.107 across two recordings). Shorten only step-based forward
+    # commands; timed-walk velocity/duration behavior remains unchanged.
+    "walk": 0.30,
     "backward": 0.29,
     "slowwalk": 0.12,
 }
@@ -118,7 +122,9 @@ _ESTIMATED_STEP_SPEEDS_METERS_PER_SECOND = {
 _STEP_STARTUP_DISTANCE_LOSS_METERS = 0.05
 _FAST_STEP_ESTIMATED_SPEED_METERS_PER_SECOND = 0.503
 _FAST_STEP_STARTUP_DISTANCE_LOSS_METERS = 0.256
-_ESTIMATED_SIDESTEP_SPEEDS_METERS_PER_SECOND = {"left": 0.19, "right": 0.13}
+# Pooled 3- and 5-step odometry trials show right sidesteps about 6% shorter;
+# lower the right effective speed estimate to extend its duration.
+_ESTIMATED_SIDESTEP_SPEEDS_METERS_PER_SECOND = {"left": 0.19, "right": 0.12}
 _FORWARD_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.01
 _SLOWWALK_TIME_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.015
 _FASTWALK_YAW_COMPENSATION_RADIANS_PER_SECOND = 0.015

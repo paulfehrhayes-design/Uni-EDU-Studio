@@ -6,7 +6,10 @@ import {
   DEFAULT_ARM_POSE_RAD,
   G1_ARM_JOINT_NAMES,
 } from './g1ArmTrajectory.js';
-import { mirrorG1ArmTargetAcrossBody } from './g1ArmKinematics.js';
+import {
+  G1_ARM_ELBOW_CLEARANCE_RANGE_RAD,
+  mirrorG1ArmTargetAcrossBody,
+} from './g1ArmKinematics.js';
 
 export const LEGACY_ARM_RECORDING_COLLECTION_FORMAT = 'uni-edu-studio/g1-motion-recordings';
 
@@ -61,8 +64,19 @@ function makeWorkspace(recording, targets, motionType, flipped, sourceIndex) {
       return sampleDelta > farthestDelta ? sample : farthest;
     })]
     : targets;
+  let adjustedElbowKeyframeCount = 0;
   const keyframes = keyframeSamples.map((sample, index) => {
     const target = flipped ? mirrorG1ArmTargetAcrossBody(sample.target) : [...sample.target];
+    const [minimumElbow, maximumElbow] = G1_ARM_ELBOW_CLEARANCE_RANGE_RAD;
+    let adjustedElbow = false;
+    for (const jointIndex of [3, 8]) {
+      const bounded = Math.min(maximumElbow, Math.max(minimumElbow, target[jointIndex]));
+      if (bounded !== target[jointIndex]) {
+        target[jointIndex] = bounded;
+        adjustedElbow = true;
+      }
+    }
+    if (adjustedElbow) adjustedElbowKeyframeCount += 1;
     return {
       id: `keyframe-${sourceIndex}-${direction}-${index + 1}`,
       target_rad: target,
@@ -100,6 +114,14 @@ function makeWorkspace(recording, targets, motionType, flipped, sourceIndex) {
     catalog_source: {
       id: `legacy-${createId(recording.name)}-${direction}`,
       label: `Legacy recording · ${recording.name}${flipped ? ' · flipped' : ''}`,
+      ...(adjustedElbowKeyframeCount > 0
+        ? {
+          safety_adjustments: {
+            elbow_keyframes: adjustedElbowKeyframeCount,
+            elbow_range_rad: [...G1_ARM_ELBOW_CLEARANCE_RANGE_RAD],
+          },
+        }
+        : {}),
     },
     trajectory_profile: 'recorded_linear',
     motion_type: motionType,

@@ -139,10 +139,10 @@ test('unsafe Legacy references can be previewed without becoming valid robot tra
   workspace.trajectory_profile = 'recorded_linear';
   workspace.keyframes[0].target_rad[3] = -0.9;
 
-  assert.throws(() => buildArmMotionFrames(workspace), /invalid joint values/);
+  assert.throws(() => buildArmMotionFrames(workspace), /self-collision and clearance check/);
   const previewFrames = buildArmMotionFrames(workspace, { allowUnsafePreview: true });
   assert.equal(previewFrames.at(-1).kind, 'return');
-  assert.throws(() => createRobotTrajectoryTargets(workspace), /invalid joint values/);
+  assert.throws(() => createRobotTrajectoryTargets(workspace), /self-collision and clearance check/);
 });
 
 test('robot gesture test trajectory includes its repeat path and return to relaxed default', () => {
@@ -246,10 +246,13 @@ test('arm trajectory rejects impossible transition times and out-of-range values
   assert.throws(() => validateArmMotionWorkspace(workspace), /invalid joint values/);
 });
 
-test('arm trajectory rejects elbow poses that are within joint limits but unsafe for self-collision', () => {
+test('arm trajectory rejects elbow poses that are within joint limits but fail clearance checks', () => {
   const workspace = twoPoseWorkspace();
   workspace.keyframes[1].target_rad[3] = -0.9;
-  assert.throws(() => validateArmMotionWorkspace(workspace), /invalid joint values/);
+  assert.throws(
+    () => validateArmMotionWorkspace(workspace),
+    /Keyframe 2 fails the arm self-collision and clearance check/,
+  );
 });
 
 test('arm trajectory rejects safe keyframes whose connecting path collides', () => {

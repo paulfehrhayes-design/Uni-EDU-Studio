@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import { buildLegacyArmMotionWorkspaces } from './legacyArmMotionMappings.js';
-import { G1_ARM_JOINT_NAMES } from './g1ArmTrajectory.js';
+import { G1_ARM_JOINT_NAMES, validateArmMotionWorkspace } from './g1ArmTrajectory.js';
+import { G1_ARM_ELBOW_CLEARANCE_RANGE_RAD } from './g1ArmKinematics.js';
 
 const collection = JSON.parse(fs.readFileSync(
   new URL('../../g1-recorded-motions.json', import.meta.url),
@@ -28,6 +29,14 @@ test('maps each Legacy capture and creates a flipped draft without changing reco
   assert.equal(
     clap.transitions[4].duration_seconds,
     clapRecording.frames[4].time_s - clapRecording.frames[3].time_s,
+  );
+  const rightElbowIndex = clapRecording.joint_names.indexOf('right_elbow_joint');
+  assert.equal(clap.keyframes[9].target_rad[8], G1_ARM_ELBOW_CLEARANCE_RANGE_RAD[0]);
+  assert.equal(clapRecording.frames[9].positions_rad[rightElbowIndex], 0.22);
+  assert.ok(clap.catalog_source.safety_adjustments.elbow_keyframes > 0);
+  assert.throws(
+    () => validateArmMotionWorkspace(clap),
+    /self-collision and clearance check/,
   );
   assert.deepEqual(
     flippedClap.keyframes[4].target_rad,

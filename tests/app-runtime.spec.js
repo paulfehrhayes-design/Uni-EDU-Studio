@@ -403,8 +403,21 @@ test('selecting a built-in Legacy action stays selected while saved drafts finis
   await expect(planner.getByRole('button', { name: /Mirror right arm to left in pose/ })).toBeVisible();
   await expect(planner.getByRole('button', { name: /Mirror both arms in pose/ })).toBeVisible();
   await expect(planner.getByRole('button', { name: 'Save draft' })).toBeDisabled();
-  await planner.getByRole('button', { name: 'Mirror both arms in pose 1' }).click();
-  await expect(planner.getByText('Mirrored both arms in pose 1.')).toBeVisible();
+  await expect(planner.getByRole('status').filter({ hasText: 'Legacy reference draft' }))
+    .toContainText('Keyframe 10 fails the arm self-collision and clearance check.');
+
+  const secondPoseArrival = await planner.getByText('Pose 1 → Pose 2', { exact: true })
+    .locator('xpath=..')
+    .getByText(/^Arrives /)
+    .innerText();
+  const arrivalTime = secondPoseArrival.match(/Arrives (\d+\.\d+)s/)?.[1];
+  expect(arrivalTime).toBeTruthy();
+  await planner.getByRole('button', { name: /^Pose 2 Hold/ }).click();
+  await expect(planner.getByTestId('arm-motion-preview-time'))
+    .toContainText(`${arrivalTime} /`);
+
+  await planner.getByRole('button', { name: 'Mirror both arms in pose 2' }).click();
+  await expect(planner.getByText('Mirrored both arms in pose 2.')).toBeVisible();
   expect(pageErrors).toEqual([]);
 
   const workspaceResponse = page.waitForResponse((response) => (

@@ -1795,12 +1795,12 @@ class G1RobotProgramTests(unittest.TestCase):
             moves[0][:3],
             (0.4, 0.0, g1_robot._FORWARD_YAW_COMPENSATION_RADIANS_PER_SECOND),
         )
-        self.assertAlmostEqual(moves[0][3], 2 * g1_robot._STEP_METERS / 0.27)
+        self.assertAlmostEqual(moves[0][3], 2 * g1_robot._STEP_METERS / 0.30)
         self.assertAlmostEqual(moves[1][2], -0.6)
 
-    def test_step_count_durations_use_provisional_measured_motion_rates(self):
+    def test_step_count_durations_use_calibrated_motion_rates(self):
         speed_durations = [
-            ("robot.walk(1)", 0.4, g1_robot._STEP_METERS / 0.27),
+            ("robot.walk(1)", 0.4, g1_robot._STEP_METERS / 0.30),
             ("robot.backward(1)", -0.4, g1_robot._STEP_METERS / 0.29),
             ("robot.slowwalk(1)", 0.2, g1_robot._STEP_METERS / 0.12),
             (
@@ -1817,7 +1817,7 @@ class G1RobotProgramTests(unittest.TestCase):
 
     def test_standalone_one_step_commands_compensate_for_startup_distance_loss(self):
         for code, speed in (
-            ("robot.walk(1)", 0.27),
+            ("robot.walk(1)", 0.30),
             ("robot.backward(1)", 0.29),
         ):
             with self.subTest(code=code):
@@ -1839,8 +1839,61 @@ class G1RobotProgramTests(unittest.TestCase):
                 walk_three_steps,
                 apply_startup_compensation=True,
             ),
-            3 * g1_robot._STEP_METERS / 0.27,
+            3 * g1_robot._STEP_METERS / 0.30,
         )
+
+    def test_opposite_step_commands_keep_the_same_nominal_distance_target(self):
+        self.assertAlmostEqual(g1_robot._STEP_METERS, 0.345)
+        self.assertAlmostEqual(
+            g1_robot._ESTIMATED_STEP_SPEEDS_METERS_PER_SECOND["walk"],
+            0.30,
+        )
+        commands = (
+            ("walk", 0.4, "walk"),
+            ("backward", -0.4, "backward"),
+            ("sidestep", 0.2, "left"),
+            ("sidestep", -0.2, "right"),
+        )
+        for steps in (1, 3, 5, 20):
+            target_distance = steps * g1_robot._STEP_METERS
+            for method, expected_velocity, direction in commands:
+                command = (
+                    {"method": method, "steps": steps}
+                    if method != "sidestep"
+                    else {"method": method, "direction": direction, "steps": steps}
+                )
+                speed = (
+                    g1_robot._ESTIMATED_SIDESTEP_SPEEDS_METERS_PER_SECOND[direction]
+                    if method == "sidestep"
+                    else g1_robot._ESTIMATED_STEP_SPEEDS_METERS_PER_SECOND[method]
+                )
+                duration = g1_robot._estimated_duration(command)
+                vx, vy, _ = g1_robot._command_locomotion_velocity(command)
+
+                self.assertAlmostEqual(
+                    duration,
+                    target_distance / speed,
+                    msg=f"{method} {direction} {steps}",
+                )
+                self.assertAlmostEqual(
+                    (vy if method == "sidestep" else vx),
+                    expected_velocity,
+                )
+                self.assertAlmostEqual(speed * duration, target_distance)
+
+        # Idle-start compensation remains a duration-only transient correction
+        # and is applied equally to one-step forward/backward commands.
+        for method in ("walk", "backward"):
+            command = {"method": method, "steps": 1}
+            target = g1_robot._STEP_METERS + g1_robot._STEP_STARTUP_DISTANCE_LOSS_METERS
+            speed = g1_robot._ESTIMATED_STEP_SPEEDS_METERS_PER_SECOND[method]
+            self.assertAlmostEqual(
+                g1_robot._estimated_duration(
+                    command,
+                    apply_startup_compensation=True,
+                ),
+                target / speed,
+            )
 
     def test_short_turn_startup_compensation_uses_configured_yaw_acceleration(self):
         turn_5 = parse_robot_program('robot.turn("left", 5)')[0]
@@ -2145,7 +2198,7 @@ class G1RobotProgramTests(unittest.TestCase):
         )
         self.assertAlmostEqual(
             moves[5][0][3],
-            (g1_robot._STEP_METERS + g1_robot._STEP_STARTUP_DISTANCE_LOSS_METERS) / 0.27,
+            (g1_robot._STEP_METERS + g1_robot._STEP_STARTUP_DISTANCE_LOSS_METERS) / 0.30,
         )
         self.assertEqual(
             moves[6][0][:3],
@@ -2266,7 +2319,7 @@ class G1RobotProgramTests(unittest.TestCase):
                 command = parse_robot_program(f'robot.sidestep("{direction}", 3)')[0]
                 self.assertEqual(command["direction"], direction)
                 self.assertEqual(command["steps"], 3)
-                expected_speed = 0.19 if direction == "left" else 0.13
+                expected_speed = 0.19 if direction == "left" else 0.12
                 self.assertAlmostEqual(
                     g1_robot._estimated_duration(command),
                     3 * g1_robot._STEP_METERS / expected_speed,
@@ -2303,7 +2356,7 @@ class G1RobotProgramTests(unittest.TestCase):
                 g1_robot._RIGHT_SIDESTEP_YAW_COMPENSATION_RADIANS_PER_SECOND,
             ),
         )
-        self.assertAlmostEqual(moves[0][3], 3 * g1_robot._STEP_METERS / 0.13)
+        self.assertAlmostEqual(moves[0][3], 3 * g1_robot._STEP_METERS / 0.12)
 
     def test_robot_program_dispatches_stand_to_the_sdk_ready_fsm(self):
         class FakeLocoClient:
