@@ -1,8 +1,6 @@
 import * as THREE from 'three';
 import { G1_MODEL_INFO } from './g1ModelRuntime.js';
 
-export const G1_ARM_ELBOW_CLEARANCE_RANGE_RAD = Object.freeze([0.25, 1.6]);
-
 const ARM_JOINTS = ['shoulder_pitch_joint', 'shoulder_roll_joint', 'shoulder_yaw_joint', 'elbow_joint'];
 const HAND_LINKS = {
   left: 'left_wrist_roll_rubber_hand',
@@ -43,7 +41,9 @@ function getArmLinkPoints(side, angles) {
     transform.multiply(getOriginTransform(joint));
     if (joint.type !== 'revolute') continue;
     const [x, y, z] = joint.axis.split(/\s+/).map(Number);
-    const angle = angles[getArmJointName(side, joint.name.slice(side.length + 1))] || 0;
+    const angle = joint.name === 'waist_yaw_joint'
+      ? angles.waist_yaw_joint || 0
+      : angles[getArmJointName(side, joint.name.slice(side.length + 1))] || 0;
     transform.multiply(new THREE.Matrix4().makeRotationFromQuaternion(
       new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(x, y, z).normalize(), angle),
     ));
@@ -83,12 +83,13 @@ function solveLinearSystem(matrix, vector) {
   return rows.map((row) => row[3]);
 }
 
-export function getG1ArmHandPosition(side, target) {
+export function getG1ArmHandPosition(side, target, waistYawRad = 0) {
   const angles = {};
   ARM_JOINTS.forEach((suffix, index) => {
     angles[getArmJointName(side, suffix)] = target[index] || 0;
   });
   angles[getArmJointName(side, 'wrist_roll_joint')] = target[4] || 0;
+  angles.waist_yaw_joint = waistYawRad;
   return getHandPosition(side, angles);
 }
 
@@ -240,61 +241,115 @@ function segmentDistance(startA, endA, startB, endB) {
   return closestA.distanceTo(closestB);
 }
 
-function isInsideBody(point, center, radii, clearance) {
-  const [radiusX, radiusY, radiusZ] = radii.map((radius) => radius + clearance);
-  return (
-    (((point.x - center.x) ** 2) / (radiusX ** 2))
-    + (((point.y - center.y) ** 2) / (radiusY ** 2))
-    + (((point.z - center.z) ** 2) / (radiusZ ** 2))
-    < 1
-  );
-}
+const ARM_COLLISION_CAPSULES = [
+  {
+    jointSuffix: 'shoulder_yaw_joint',
+    from: [0, 0, -0.08],
+    to: [0, 0, 0.05],
+    jointOffset: 2,
+    kind: 'upper-arm',
+  },
+  {
+    jointSuffix: 'elbow_joint',
+    from: [-0.01, 0, -0.01],
+    to: [0.08, 0, -0.01],
+    jointOffset: 3,
+    kind: 'forearm',
+  },
+  {
+    jointSuffix: 'wrist_roll_joint',
+    from: [0.02, 0, 0],
+    to: [0.22, 0, 0],
+    jointOffset: 4,
+    kind: 'hand',
+  },
+];
 
-function getArmSegments(side, arm) {
+const BODY_COLLISION_CAPSULES = [
+  {
+    start: new THREE.Vector3(0.0060365, 0, 0.124),
+    end: new THREE.Vector3(0.0060365, 0, 0.244),
+    radius: 0.09,
+    rotatesWithWaist: true,
+  },
+  {
+    start: new THREE.Vector3(-0.0039635, 0, 0.474),
+    end: new THREE.Vector3(-0.0039635, 0, 0.474),
+    radius: 0.06,
+    rotatesWithWaist: true,
+  },
+  {
+    start: new THREE.Vector3(0, 0, -0.08),
+    end: new THREE.Vector3(0, 0, -0.08),
+    radius: 0.07,
+    rotatesWithWaist: false,
+  },
+];
+const WAIST_YAW_PIVOT = new THREE.Vector3(-0.0039635, 0, 0.044);
+
+function getArmCollisionSegments(side, arm, waistYawRad) {
   const angles = {};
   ARM_JOINTS.forEach((suffix, index) => {
     angles[getArmJointName(side, suffix)] = arm[index] || 0;
   });
   angles[getArmJointName(side, 'wrist_roll_joint')] = arm[4] || 0;
-  const points = getArmLinkPoints(side, angles);
-  return points.slice(1).map((end, index) => ({
-    start: points[index],
-    end,
-    radius: index === points.length - 2 ? 0.035 : 0.03,
-    joint_index: (side === 'left' ? 0 : 5) + Math.min(index + 1, 4),
-  }));
+  angles.waist_yaw_joint = waistYawRad;
+  const segments = [];
+  const transform = new THREE.Matrix4();
+  for (const joint of ARM_CHAINS[side]) {
+    transform.multiply(getOriginTransform(joint));
+    if (joint.type !== 'revolute') continue;
+    const [x, y, z] = joint.axis.split(/\s+/).map(Number);
+    const angle = joint.name === 'waist_yaw_joint'
+      ? angles.waist_yaw_joint || 0
+      : angles[getArmJointName(side, joint.name.slice(side.length + 1))] || 0;
+    transform.multiply(new THREE.Matrix4().makeRotationFromQuaternion(
+      new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(x, y, z).normalize(), angle),
+    ));
+    const geometry = ARM_COLLISION_CAPSULES.find(
+      ({ jointSuffix }) => joint.name === getArmJointName(side, jointSuffix),
+    );
+    if (!geometry) continue;
+    const handEnd = geometry.kind === 'hand'
+      ? [0.22, side === 'left' ? -0.02 : 0.02, 0]
+      : geometry.to;
+    segments.push({
+      start: new THREE.Vector3(...geometry.from).applyMatrix4(transform),
+      end: new THREE.Vector3(...handEnd).applyMatrix4(transform),
+      radius: 0.035,
+      joint_index: (side === 'left' ? 0 : 5) + geometry.jointOffset,
+      kind: geometry.kind,
+    });
+  }
+  return segments;
 }
 
-function findArmBodyCollisionJointIndex(segments) {
-  const bodyParts = [
-    { center: new THREE.Vector3(0, 0, 0.25), radii: [0.16, 0.10, 0.26] },
-    { center: new THREE.Vector3(0.005, 0, 0.55), radii: [0.12, 0.12, 0.12] },
-    { center: new THREE.Vector3(0, 0, -0.08), radii: [0.15, 0.13, 0.12] },
-  ];
-  let distanceFromShoulder = 0;
-
+function findArmBodyCollisionJointIndex(segments, waistYawRad) {
   for (const segment of segments) {
-    const length = segment.start.distanceTo(segment.end);
-    const samples = Math.max(1, Math.ceil(length / 0.02));
-    for (let sample = 0; sample <= samples; sample += 1) {
-      const distance = length * sample / samples;
-      if (distanceFromShoulder + distance < 0.10) continue;
-      const point = segment.start.clone().lerp(segment.end, sample / samples);
-      if (bodyParts.some(({ center, radii }) => isInsideBody(
-        point,
-        center,
-        radii,
-        segment.radius,
-      ))) return segment.joint_index;
-    }
-    distanceFromShoulder += length;
+    const collision = BODY_COLLISION_CAPSULES.some((body) => {
+      const start = body.start.clone();
+      const end = body.end.clone();
+      if (body.rotatesWithWaist) {
+        start.sub(WAIST_YAW_PIVOT).applyAxisAngle(
+          new THREE.Vector3(0, 0, 1),
+          waistYawRad,
+        ).add(WAIST_YAW_PIVOT);
+        end.sub(WAIST_YAW_PIVOT).applyAxisAngle(
+          new THREE.Vector3(0, 0, 1),
+          waistYawRad,
+        ).add(WAIST_YAW_PIVOT);
+      }
+      return segmentDistance(segment.start, segment.end, start, end)
+        <= segment.radius + body.radius;
+    });
+    if (collision) return segment.joint_index;
   }
   return null;
 }
 
 function findArmSelfCollisionJointIndexes(segments) {
   for (let first = 0; first < segments.length; first += 1) {
-    for (let second = first + 3; second < segments.length; second += 1) {
+    for (let second = first + 2; second < segments.length; second += 1) {
       const a = segments[first];
       const b = segments[second];
       if (segmentDistance(a.start, a.end, b.start, b.end) <= a.radius + b.radius) {
@@ -305,20 +360,19 @@ function findArmSelfCollisionJointIndexes(segments) {
   return [];
 }
 
-export function getG1ArmTargetCollisionJointIndexes(target) {
+export function getG1ArmTargetCollisionJointIndexes(target, waistYawRad = 0) {
   if (!Array.isArray(target) || target.length !== 10 || target.some((value) => !Number.isFinite(value))) {
     return [];
   }
+  if (!Number.isFinite(waistYawRad)) return [];
 
   const collisionJoints = new Set();
   const arms = {};
   for (const side of ['left', 'right']) {
     const offset = side === 'left' ? 0 : 5;
     const arm = target.slice(offset, offset + 5);
-    const [minimumElbow, maximumElbow] = G1_ARM_ELBOW_CLEARANCE_RANGE_RAD;
-    if (arm[3] < minimumElbow || arm[3] > maximumElbow) collisionJoints.add(offset + 3);
-    arms[side] = getArmSegments(side, arm);
-    const bodyCollisionJoint = findArmBodyCollisionJointIndex(arms[side]);
+    arms[side] = getArmCollisionSegments(side, arm, waistYawRad);
+    const bodyCollisionJoint = findArmBodyCollisionJointIndex(arms[side], waistYawRad);
     if (bodyCollisionJoint !== null) collisionJoints.add(bodyCollisionJoint);
     for (const jointIndex of findArmSelfCollisionJointIndexes(arms[side])) {
       collisionJoints.add(jointIndex);
@@ -327,6 +381,7 @@ export function getG1ArmTargetCollisionJointIndexes(target) {
 
   for (const left of arms.left) {
     for (const right of arms.right) {
+      if (left.kind === 'hand' && right.kind === 'hand') continue;
       if (segmentDistance(left.start, left.end, right.start, right.end)
           <= left.radius + right.radius) {
         collisionJoints.add(left.joint_index);
@@ -334,37 +389,51 @@ export function getG1ArmTargetCollisionJointIndexes(target) {
       }
     }
   }
+  if (
+    collisionJoints.size
+    && Math.abs(waistYawRad) > 1e-9
+    && getG1ArmTargetCollisionJointIndexes(target, 0).length === 0
+  ) collisionJoints.add(10);
   return [...collisionJoints].sort((a, b) => a - b);
 }
 
-export function isG1ArmTargetCollisionFree(target) {
+export function isG1ArmTargetCollisionFree(target, waistYawRad = 0) {
   if (!Array.isArray(target) || target.length !== 10 || target.some((value) => !Number.isFinite(value))) {
     return false;
   }
-  return getG1ArmTargetCollisionJointIndexes(target).length === 0;
+  return getG1ArmTargetCollisionJointIndexes(target, waistYawRad).length === 0;
 }
 
-export function getG1ArmTransitionCollisionJointIndexes(from, to) {
+export function getG1ArmTransitionCollisionJointIndexes(from, to, fromWaistYawRad = 0, toWaistYawRad = 0) {
   if (!Array.isArray(from) || from.length !== 10
       || !Array.isArray(to) || to.length !== 10
       || from.some((value) => !Number.isFinite(value))
-      || to.some((value) => !Number.isFinite(value))) return [];
-  const steps = Math.max(1, Math.ceil(Math.max(...from.map(
-    (value, index) => Math.abs(to[index] - value),
-  )) / 0.06));
+      || to.some((value) => !Number.isFinite(value))
+      || !Number.isFinite(fromWaistYawRad)
+      || !Number.isFinite(toWaistYawRad)) return [];
+  const steps = Math.max(1, Math.ceil(Math.max(
+    ...from.map((value, index) => Math.abs(to[index] - value)),
+    Math.abs(toWaistYawRad - fromWaistYawRad),
+  ) / 0.06));
   for (let step = 0; step <= steps; step += 1) {
     const amount = step / steps;
     const target = from.map((value, index) => value + (to[index] - value) * amount);
-    const collisionJoints = getG1ArmTargetCollisionJointIndexes(target);
+    const waistYawRad = fromWaistYawRad + (toWaistYawRad - fromWaistYawRad) * amount;
+    const collisionJoints = getG1ArmTargetCollisionJointIndexes(target, waistYawRad);
     if (collisionJoints.length) return collisionJoints;
   }
   return [];
 }
 
-export function isG1ArmTransitionCollisionFree(from, to) {
+export function isG1ArmTransitionCollisionFree(from, to, fromWaistYawRad = 0, toWaistYawRad = 0) {
   if (!Array.isArray(from) || from.length !== 10
       || !Array.isArray(to) || to.length !== 10
       || from.some((value) => !Number.isFinite(value))
       || to.some((value) => !Number.isFinite(value))) return false;
-  return getG1ArmTransitionCollisionJointIndexes(from, to).length === 0;
+  return getG1ArmTransitionCollisionJointIndexes(
+    from,
+    to,
+    fromWaistYawRad,
+    toWaistYawRad,
+  ).length === 0;
 }

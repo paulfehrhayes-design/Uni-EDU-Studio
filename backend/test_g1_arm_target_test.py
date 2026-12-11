@@ -30,9 +30,20 @@ class FakeArmController:
         self.trajectory_profiles = []
         self.held_targets = []
         self.hold_durations = []
+        self.waist_targets = []
+        self.held_waist_targets = []
 
-    def move_to(self, target, stop_requested, duration_seconds=None, profile="smoothstep", on_tick=None):
+    def move_to(
+        self,
+        target,
+        stop_requested,
+        duration_seconds=None,
+        profile="smoothstep",
+        on_tick=None,
+        waist_yaw_rad=None,
+    ):
         self.targets.append(tuple(target))
+        self.waist_targets.append(waist_yaw_rad)
         self.transition_durations.append(duration_seconds)
         self.trajectory_profiles.append(profile)
         if self.move_error:
@@ -43,8 +54,9 @@ class FakeArmController:
                 g1_robot.time.sleep(0.004)
         return duration_seconds or 0.8
 
-    def hold(self, target, duration, stop_requested, on_tick=None):
+    def hold(self, target, duration, stop_requested, on_tick=None, waist_yaw_rad=None):
         self.held_targets.append(tuple(target))
+        self.held_waist_targets.append(waist_yaw_rad)
         self.hold_durations.append(duration)
         steps = int(duration / 0.02)
         for _ in range(steps):
@@ -71,8 +83,9 @@ class FakeClock:
         self.now += seconds
 
 
-def low_state(received_at):
+def low_state(received_at, waist_yaw=0.0):
     motors = [{"index": index, "q": 0.0, "dq": 0.0, "tau_est": 0.0} for index in range(35)]
+    motors[12]["q"] = waist_yaw
     arm_target_by_index = dict(zip(ARM_MOTOR_INDICES, TARGET))
     for index, position in arm_target_by_index.items():
         motors[index]["q"] = position
@@ -103,6 +116,7 @@ class LegacyArmTargetTestTests(unittest.TestCase):
         hold_seconds=1.0,
         transition_seconds=None,
         hold_seconds_by_target=None,
+        waist_yaw_rad_by_target=None,
         trajectory_profile="smoothstep",
         include_recording=True,
         state_factory=None,
@@ -128,6 +142,7 @@ class LegacyArmTargetTestTests(unittest.TestCase):
                 hold_seconds=hold_seconds,
                 transition_seconds=transition_seconds,
                 hold_seconds_by_target=hold_seconds_by_target,
+                waist_yaw_rad_by_target=waist_yaw_rad_by_target,
                 trajectory_profile=trajectory_profile,
                 include_recording=include_recording,
                 confirm_robot_stationary=True,
@@ -176,6 +191,22 @@ class LegacyArmTargetTestTests(unittest.TestCase):
         saved_recording_request = RobotMotionRecordingSaveRequest(**recording)
         self.assertIsNone(saved_recording_request.frames[0].pose)
         self.assertEqual(controller.held_targets, [tuple(TARGET)])
+
+    def test_test_operation_commands_and_records_waist_yaw(self):
+        controller = FakeArmController()
+        result = self._run_with_controller(
+            controller,
+            waist_yaw_rad_by_target=[0.3],
+            state_factory=lambda timestamp: low_state(timestamp, waist_yaw=0.3),
+        )
+
+        self.assertEqual(controller.waist_targets, [0.3])
+        self.assertEqual(controller.held_waist_targets, [0.3])
+        self.assertTrue(result["passed_threshold"])
+        self.assertEqual(result["waist_yaw_rad_by_target"], [0.3])
+        self.assertEqual(result["target_results"][0]["waist_yaw_rad"], 0.3)
+        self.assertEqual(result["p95_error_rad_by_joint"]["waist_yaw_joint"], 0.0)
+        self.assertEqual(result["recording"]["requested_waist_yaw_rad_by_target"], [0.3])
 
     def test_workspace_test_returns_compact_evidence_without_a_large_raw_recording(self):
         result = self._run_with_controller(

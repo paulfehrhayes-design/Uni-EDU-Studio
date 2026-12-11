@@ -56,6 +56,53 @@ test('arm trajectory minimum duration follows the largest joint delta and safe s
   assert.equal(minimumArmTransitionSeconds(target, target), ARM_CONTROL_PERIOD_SECONDS);
 });
 
+test('waist yaw is interpolated, speed-limited, and included in physical trajectory targets', () => {
+  const workspace = createArmMotionWorkspace('Waist pose');
+  workspace.keyframes[0].waist_yaw_rad = 0.6;
+  workspace.transitions[0].duration_seconds = defaultArmTransitionSeconds(
+    DEFAULT_ARM_POSE_RAD,
+    DEFAULT_ARM_POSE_RAD,
+    workspace.trajectory_profile,
+    0,
+    0.6,
+  );
+  workspace.return_transition_seconds = defaultArmTransitionSeconds(
+    DEFAULT_ARM_POSE_RAD,
+    DEFAULT_ARM_POSE_RAD,
+    workspace.trajectory_profile,
+    0.6,
+    0,
+  );
+
+  validateArmMotionWorkspace(workspace);
+  assert.equal(
+    minimumArmTransitionSeconds(
+      DEFAULT_ARM_POSE_RAD,
+      DEFAULT_ARM_POSE_RAD,
+      'smoothstep',
+      0,
+      0.6,
+    ),
+    0.6 * 1.5 / ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+  );
+  const halfway = getArmMotionFrameAtTime(
+    workspace,
+    workspace.transitions[0].duration_seconds / 2,
+  );
+  assert.ok(Math.abs(halfway.waist_yaw_rad - 0.3) < 1e-9);
+  const trajectory = createRobotTrajectoryTargets(workspace);
+  assert.equal(trajectory.targets[0].waist_yaw_rad, 0.6);
+  assert.equal(trajectory.targets.at(-1).waist_yaw_rad, 0);
+});
+
+test('legacy arm-only workspaces continue omitting waist commands', () => {
+  const workspace = createArmMotionWorkspace('Legacy workspace');
+  delete workspace.keyframes[0].waist_yaw_rad;
+
+  const trajectory = createRobotTrajectoryTargets(workspace);
+  assert.ok(trajectory.targets.every((target) => !('waist_yaw_rad' in target)));
+});
+
 test('transition speed input maps to a duration within the SDK execution limit', () => {
   const workspace = createArmMotionWorkspace();
   const from = workspace.keyframes[0].target_rad;
@@ -137,7 +184,11 @@ test('arm motion preview interpolates transition and hold samples at the selecte
 test('unsafe Legacy references can be previewed without becoming valid robot trajectories', () => {
   const workspace = createArmMotionWorkspace('Legacy reference');
   workspace.trajectory_profile = 'recorded_linear';
-  workspace.keyframes[0].target_rad[3] = -0.9;
+  workspace.keyframes[0].target_rad = [
+    -1.36, -1.21, -0.25, 0.96, -1.42,
+    0.35, -0.18, 0, 0.87, 0,
+  ];
+  workspace.transitions[0].duration_seconds = 1;
 
   assert.throws(() => buildArmMotionFrames(workspace), /self-collision and clearance check/);
   const previewFrames = buildArmMotionFrames(workspace, { allowUnsafePreview: true });
@@ -246,23 +297,20 @@ test('arm trajectory rejects impossible transition times and out-of-range values
   assert.throws(() => validateArmMotionWorkspace(workspace), /invalid joint values/);
 });
 
-test('arm trajectory rejects elbow poses that are within joint limits but fail clearance checks', () => {
+test('arm trajectory accepts Legacy elbow angles within model limits when collision-free', () => {
   const workspace = twoPoseWorkspace();
   workspace.keyframes[1].target_rad[3] = -0.9;
-  assert.throws(
-    () => validateArmMotionWorkspace(workspace),
-    /Keyframe 2 fails the arm self-collision and clearance check/,
-  );
+  assert.doesNotThrow(() => validateArmMotionWorkspace(workspace));
 });
 
 test('arm trajectory rejects safe keyframes whose connecting path collides', () => {
   const first = [
-    0.8349225622905807, 0.8612893787439557, -1.043680551849345, 0.6674618576008682, 1.8071769827805184,
-    1.00521565493214, -1.104688732782382, -0.19674352474834533, 0.7929403376275612, 0.16837002746003904,
+    -2.6387624205835163, -0.16749841105891394, -2.567105369204655, -0.2859221752244049, 0.6076342563331125,
+    0.6918672302784401, -0.5308308464521543, -1.0842750067776068, -0.8441541478503496, -0.011344014201313257,
   ];
   const second = [
-    -0.0463577180796908, 0.32466801507888343, -0.6929878416684884, 0.2947975628657371, 0.9332957954055283,
-    -0.7912186634806155, -0.8966441667998074, 1.167165174795178, 0.7384714788306846, 0.5239724809010093,
+    1.503431018451229, -0.26484359332593166, 0.5955426988005637, -0.636460356770549, -0.1646409305557608,
+    -1.4100507802190259, 0.39235709491185844, -0.21459447645116603, -0.961234364756383, 0.2916788547672331,
   ];
   const workspace = createArmMotionWorkspace('Unsafe transition', { targets: [first, second] });
 

@@ -259,7 +259,7 @@ export default function TeacherPositionRecorder({
   const [code, setCode] = useState(defaultCommand);
   const [confirmClearArea, setConfirmClearArea] = useState(false);
   const [captureLowState, setCaptureLowState] = useState(false);
-  const useLocomotionSeries = true;
+  const [useLocomotionSeries, setUseLocomotionSeries] = useState(true);
   const [selectedCalibrationBatchIndex, setSelectedCalibrationBatchIndex] = useState(0);
   const [isStarting, setIsStarting] = useState(false);
   const [isCapturing, setIsCapturing] = useState(false);
@@ -1265,8 +1265,21 @@ export default function TeacherPositionRecorder({
         </span>
       </label>
       <p className="mt-3 rounded-lg border border-cyan-200 bg-white p-3 text-xs leading-5 text-slate-800">
-        Legacy locomotion calibration always runs one selected section per press. Each section is measured and saved independently; there is no all-at-once run.
+        Legacy locomotion calibration runs one selected section per press. Each section is measured and saved independently; there is no all-at-once run. You can also record a custom sequence of approved Legacy commands.
       </p>
+      <label className="mt-2 block text-xs font-semibold text-slate-700">
+        Capture mode
+        <select
+          aria-label="Position capture mode"
+          value={useLocomotionSeries ? 'calibration' : 'custom'}
+          onChange={(event) => setUseLocomotionSeries(event.target.value === 'calibration')}
+          disabled={isStarting || isCapturing || isStopping || isMeasuringRates}
+          className="mt-1 w-full rounded-md border border-cyan-200 bg-white px-3 py-2"
+        >
+          <option value="calibration">Legacy calibration section</option>
+          <option value="custom">Custom command sequence</option>
+        </select>
+      </label>
       <label className="mt-2 flex items-start gap-2 rounded-lg border border-cyan-200 bg-white p-3 text-xs leading-5 text-slate-800">
         <input
           type="checkbox"
@@ -1383,16 +1396,21 @@ export default function TeacherPositionRecorder({
               </p>
             </div>
           ) : (
-            <textarea
-              aria-label="Calibration command sequence"
-              value={code}
-              onChange={(event) => setCode(event.target.value)}
-              rows={5}
-              maxLength={10_000}
-              spellCheck={false}
-              disabled={isStarting || isCapturing || isMeasuringRates}
-              className="mt-1 w-full resize-y rounded-md border border-cyan-200 bg-white px-3 py-2 font-mono text-xs"
-            />
+            <>
+              <textarea
+                aria-label="Calibration command sequence"
+                value={code}
+                onChange={(event) => setCode(event.target.value)}
+                rows={5}
+                maxLength={10_000}
+                spellCheck={false}
+                disabled={isStarting || isCapturing || isMeasuringRates}
+                className="mt-1 w-full resize-y rounded-md border border-cyan-200 bg-white px-3 py-2 font-mono text-xs"
+              />
+              <span className="mt-1 block font-normal text-slate-600">
+                Use approved sequential Legacy commands and bounded loops. The capture records pose and all 23 joint readings; enable ROS LowState above for motor and IMU samples.
+              </span>
+            </>
           )}
         </label>
         <div className="flex flex-wrap items-center gap-2">
@@ -1426,10 +1444,14 @@ export default function TeacherPositionRecorder({
       </form>
       <p className="mt-2 text-[11px] leading-4 text-slate-600">
         Sequential commands and bounded loops are limited to 20 expanded commands and an estimated five minutes.
-        Each calibration section runs independently with one API command and is saved as its own recording and JSON file. Select any section to run or rerun it; reruns receive unique names.
+        {useLocomotionSeries
+          ? ' Each calibration section runs independently with one API command and is saved as its own recording and JSON file. Select any section to run or rerun it; reruns receive unique names.'
+          : ' Custom command sequences are validated and saved as individual recordings.'}
         Position captures target 30 Hz based on the completed sensor sweep. The temporary sweep tests 10, 20, 30, 40, 50, 60, 80, 100, 150, and 200 Hz with bounded forward/backward movement cycles.
-        Selected sections request walking-ready FSM 500 before movement when needed and wait for confirmation; a timeout prevents movement commands. They use only existing Legacy SDK locomotion commands; fast-walk commands are forward-only in the current SDK. Legacy Stop requests locomotion stop and interrupts cooperative low-level arm sequences, but does not independently verify immobility or cancel an accepted high-level arm preset.
-        Fresh odometry/localization and all 23 ROS joint values are required. Optional LowState data is relayed from the existing ROS reader at up to 10 Hz; missing LowState samples never interrupt pose/joint capture. A required sensor/boundary failure or STOP offers the measured partial section when at least two valid samples exist.
+        {useLocomotionSeries && ' Selected sections request walking-ready FSM 500 before movement when needed and wait for confirmation; a timeout prevents movement commands.'}
+        {' '}Fast-walk commands are forward-only in the current SDK. Legacy Stop requests locomotion stop and interrupts cooperative low-level arm sequences, but does not independently verify immobility or cancel an accepted high-level arm preset.
+        Fresh odometry/localization and all 23 ROS joint values are required. Optional LowState motor/IMU data is relayed from the existing ROS reader at up to 10 Hz; missing LowState samples never interrupt pose/joint capture.
+        {useLocomotionSeries && ' A required sensor/boundary failure or STOP offers the measured partial section when at least two valid samples exist.'}
       </p>
       {message && <p role="status" className="mt-2 text-xs text-emerald-800">{message}</p>}
       <div className="mt-4 border-t border-cyan-200 pt-3">

@@ -42,6 +42,7 @@ try:
         validate_arm_target,
         validate_arm_target_collision_free,
         validate_arm_transition_collision_free,
+        validate_waist_yaw_target,
     )
     from .g1_robot import (
         CommandValidationError,
@@ -101,6 +102,7 @@ except ImportError:
         validate_arm_target,
         validate_arm_target_collision_free,
         validate_arm_transition_collision_free,
+        validate_waist_yaw_target,
     )
     from g1_robot import (
         CommandValidationError,
@@ -290,6 +292,7 @@ class CalibrationLoadTestRequest(BaseModel):
 class LegacyArmTargetTestRequest(BaseModel):
     target_rad: Optional[List[float]] = Field(default=None, min_length=10, max_length=10)
     targets_rad: Optional[List[List[float]]] = Field(default=None, min_length=1, max_length=130)
+    waist_yaw_rad_by_target: Optional[List[float]] = Field(default=None, min_length=1, max_length=130)
     candidate_id: Optional[str] = Field(default=None, max_length=128)
     catalog_id: Optional[str] = Field(default=None, max_length=128)
     hold_seconds: float = Field(default=1.5, ge=0, le=3600)
@@ -4451,19 +4454,19 @@ def _normalize_arm_workspace_type(workspace: dict) -> None:
     if isinstance(keyframes, list) and keyframes:
         final_target = keyframes[-1].get("target_rad") if isinstance(keyframes[-1], dict) else None
         if isinstance(final_target, (list, tuple)) and len(final_target) == len(DEFAULT_ARM_POSE_RAD):
+            final_waist_yaw = keyframes[-1].get("waist_yaw_rad", 0) if isinstance(keyframes[-1], dict) else 0
+            waist_delta = abs(float(final_waist_yaw)) if isinstance(final_waist_yaw, (int, float)) else 0.0
+            arm_delta = max(
+                abs(float(value) - default_value)
+                for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
+            )
             minimum = max(
                 CONTROL_PERIOD_SECONDS,
-                max(
-                    abs(float(value) - default_value)
-                    for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
-                ) / MAX_JOINT_SPEED_RAD_PER_SECOND,
+                max(arm_delta, waist_delta) / MAX_JOINT_SPEED_RAD_PER_SECOND,
             )
             default_duration = max(
                 CONTROL_PERIOD_SECONDS,
-                max(
-                    abs(float(value) - default_value)
-                    for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
-                ) * peak_speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+                max(arm_delta, waist_delta) * peak_speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
             )
             current = workspace.get("return_transition_seconds")
             if current is None:
@@ -4511,13 +4514,17 @@ def _validate_arm_workspace(workspace: dict) -> None:
         final_target = keyframes[-1].get("target_rad")
         try:
             final_target = validate_arm_target(final_target)
+            final_waist_yaw = validate_waist_yaw_target(keyframes[-1].get("waist_yaw_rad")) or 0.0
         except Exception as error:
             raise HTTPException(status_code=400, detail=f"Arm return target: {error}") from error
         return_duration = max(
             CONTROL_PERIOD_SECONDS,
             max(
-                abs(value - default_value)
-                for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
+                max(
+                    abs(value - default_value)
+                    for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
+                ),
+                abs(final_waist_yaw)
             ) * peak_speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
         )
     if (
@@ -4534,6 +4541,7 @@ def _validate_arm_workspace(workspace: dict) -> None:
         raise HTTPException(status_code=400, detail="Arm workspace requires one transition for every pose.")
     starting_pose = (0.35, 0.18, 0.0, 0.87, 0.0, 0.35, -0.18, 0.0, 0.87, 0.0)
     previous_target = starting_pose
+    previous_waist_yaw = 0.0
     seen_ids = set()
     seen_transition_ids = set()
     for index, keyframe in enumerate(keyframes):
@@ -4544,11 +4552,17 @@ def _validate_arm_workspace(workspace: dict) -> None:
             raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1} ID is invalid or duplicated.")
         seen_ids.add(frame_id)
         try:
-            target = validate_arm_target_collision_free(keyframe.get("target_rad"))
+            waist_yaw = validate_waist_yaw_target(keyframe.get("waist_yaw_rad"))
+            target = validate_arm_target_collision_free(keyframe.get("target_rad"), waist_yaw)
         except Exception as error:
             raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1}: {error}") from error
         try:
-            validate_arm_transition_collision_free(previous_target, target)
+            validate_arm_transition_collision_free(
+                previous_target,
+                target,
+                previous_waist_yaw,
+                waist_yaw,
+            )
         except Exception as error:
             raise HTTPException(
                 status_code=400,
@@ -4584,34 +4598,65 @@ def _validate_arm_workspace(workspace: dict) -> None:
             or not math.isfinite(float(hold)) or not 0 <= float(hold) <= 3600
         ):
             raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1} hold duration is invalid.")
-        minimum = max(
-            abs(target[joint_index] - previous_target[joint_index])
-            for joint_index in range(len(ARM_JOINT_NAMES))
-        ) * peak_speed_multiplier / MAX_JOINT_SPEED_RAD_PER_SECOND
+        maximum_delta = max(
+            max(
+                abs(target[joint_index] - previous_target[joint_index])
+                for joint_index in range(len(ARM_JOINT_NAMES))
+            ),
+            abs((waist_yaw or 0.0) - previous_waist_yaw),
+        )
+        minimum = (
+            max(
+                CONTROL_PERIOD_SECONDS,
+                maximum_delta * peak_speed_multiplier / MAX_JOINT_SPEED_RAD_PER_SECOND,
+            )
+            if maximum_delta > 0
+            else 0.0
+        )
         if float(transition) + 1e-9 < minimum:
             raise HTTPException(
                 status_code=400,
                 detail=f"Arm transition {index + 1} is too short; minimum is {minimum:.2f} seconds.",
             )
         previous_target = target
+        previous_waist_yaw = waist_yaw or 0.0
     if motion_type == "gesture":
         try:
-            validate_arm_transition_collision_free(previous_target, keyframes[0]["target_rad"])
+            validate_arm_transition_collision_free(
+                previous_target,
+                keyframes[0]["target_rad"],
+                previous_waist_yaw,
+                validate_waist_yaw_target(keyframes[0].get("waist_yaw_rad")),
+            )
         except Exception as error:
             raise HTTPException(
                 status_code=400,
                 detail=f"Arm gesture repeat transition: {error}",
             ) from error
+    return_waist_yaw = (
+        0.0
+        if any(frame.get("waist_yaw_rad") is not None for frame in keyframes)
+        else previous_waist_yaw
+    )
     try:
-        validate_arm_transition_collision_free(previous_target, DEFAULT_ARM_POSE_RAD)
+        validate_arm_transition_collision_free(
+            previous_target,
+            DEFAULT_ARM_POSE_RAD,
+            previous_waist_yaw,
+            return_waist_yaw,
+        )
     except Exception as error:
         raise HTTPException(status_code=400, detail=f"Arm return transition: {error}") from error
-    return_minimum = max(
-        CONTROL_PERIOD_SECONDS,
+    return_delta = max(
         max(
             abs(previous_target[joint_index] - default_value)
             for joint_index, default_value in enumerate(DEFAULT_ARM_POSE_RAD)
-        ) * peak_speed_multiplier / MAX_JOINT_SPEED_RAD_PER_SECOND,
+        ),
+        abs(previous_waist_yaw - return_waist_yaw),
+    )
+    return_minimum = max(
+        CONTROL_PERIOD_SECONDS,
+        return_delta * peak_speed_multiplier / MAX_JOINT_SPEED_RAD_PER_SECOND,
     )
     if float(return_duration) + 1e-9 < return_minimum:
         raise HTTPException(
@@ -4673,6 +4718,7 @@ def _arm_workspace_motion_signature(workspace: dict) -> tuple:
         (
             frame.get("id"),
             tuple(frame.get("target_rad", [])),
+            frame.get("waist_yaw_rad"),
             frame.get("hold_seconds"),
         )
         for frame in keyframes
@@ -5172,24 +5218,44 @@ def run_legacy_arm_target_test(
         if (request.target_rad is None) == (request.targets_rad is None):
             raise HTTPException(status_code=400, detail="Provide either target_rad or targets_rad, but not both.")
         targets = request.targets_rad if request.targets_rad is not None else [request.target_rad]
+        waist_targets = request.waist_yaw_rad_by_target
+        if waist_targets is not None and len(waist_targets) != len(targets):
+            raise HTTPException(status_code=400, detail="Provide one waist yaw target for each arm target.")
         if request.transition_seconds is not None and len(request.transition_seconds) != len(targets):
             raise HTTPException(status_code=400, detail="Provide one transition duration for each arm target.")
         if request.hold_seconds_by_target is not None and len(request.hold_seconds_by_target) != len(targets):
             raise HTTPException(status_code=400, detail="Provide one hold duration for each arm target.")
         if request.workspace is None:
             previous_target = DEFAULT_ARM_POSE_RAD
-            for index, target in enumerate(targets):
+            previous_waist_yaw = 0.0
+            checked_waist_targets = (
+                [validate_waist_yaw_target(target) for target in waist_targets]
+                if waist_targets is not None
+                else [None] * len(targets)
+            )
+            for index, (target, waist_yaw) in enumerate(zip(targets, checked_waist_targets)):
                 try:
-                    checked_target = validate_arm_target_collision_free(target)
-                    validate_arm_transition_collision_free(previous_target, checked_target)
+                    checked_target = validate_arm_target_collision_free(target, waist_yaw)
+                    validate_arm_transition_collision_free(
+                        previous_target,
+                        checked_target,
+                        previous_waist_yaw,
+                        waist_yaw,
+                    )
                 except Exception as error:
                     raise HTTPException(
                         status_code=400,
                         detail=f"Arm test target {index + 1}: {error}",
                     ) from error
                 previous_target = checked_target
+                previous_waist_yaw = waist_yaw or 0.0
             try:
-                validate_arm_transition_collision_free(previous_target, DEFAULT_ARM_POSE_RAD)
+                validate_arm_transition_collision_free(
+                    previous_target,
+                    DEFAULT_ARM_POSE_RAD,
+                    previous_waist_yaw,
+                    0.0 if waist_targets is not None else previous_waist_yaw,
+                )
             except Exception as error:
                 raise HTTPException(status_code=400, detail=f"Arm test return transition: {error}") from error
         if request.workspace is not None:
@@ -5208,38 +5274,60 @@ def run_legacy_arm_target_test(
                 else [frame["transition_seconds"] for frame in trajectory["keyframes"]]
             )
             expected_holds = [frame["hold_seconds"] for frame in trajectory["keyframes"]]
+            controls_waist = any(
+                frame.get("waist_yaw_rad") is not None
+                for frame in trajectory["keyframes"]
+            )
+            expected_waist_targets = (
+                [float(frame.get("waist_yaw_rad") or 0.0) for frame in trajectory["keyframes"]]
+                if controls_waist
+                else None
+            )
             final_target = trajectory["keyframes"][-1]["target_rad"]
+            final_waist_yaw = float(trajectory["keyframes"][-1].get("waist_yaw_rad") or 0.0)
             speed_multiplier = (
                 1.5 if trajectory.get("trajectory_profile", "smoothstep") == "smoothstep" else 1.0
             )
             if trajectory.get("motion_type") == "gesture":
                 first_target = trajectory["keyframes"][0]["target_rad"]
+                first_waist_yaw = float(trajectory["keyframes"][0].get("waist_yaw_rad") or 0.0)
                 wrap_duration = max(
                     CONTROL_PERIOD_SECONDS,
                     max(
-                        abs(float(value) - float(first_value))
-                        for value, first_value in zip(final_target, first_target)
+                        max(
+                            abs(float(value) - float(first_value))
+                            for value, first_value in zip(final_target, first_target)
+                        ),
+                        abs(first_waist_yaw - final_waist_yaw),
                     ) * speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
                 )
                 expected_targets.append(first_target)
                 expected_transitions.append(wrap_duration)
                 expected_holds.append(0)
+                if expected_waist_targets is not None:
+                    expected_waist_targets.append(first_waist_yaw)
             return_transition = trajectory.get("return_transition_seconds")
             if return_transition is None:
                 return_transition = max(
                     CONTROL_PERIOD_SECONDS,
                     max(
-                        abs(float(value) - default_value)
-                        for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
+                        max(
+                            abs(float(value) - default_value)
+                            for value, default_value in zip(final_target, DEFAULT_ARM_POSE_RAD)
+                        ),
+                        abs(final_waist_yaw) if controls_waist else 0.0,
                     ) * speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
                 )
             expected_targets.append(list(DEFAULT_ARM_POSE_RAD))
             expected_transitions.append(return_transition)
             expected_holds.append(0)
+            if expected_waist_targets is not None:
+                expected_waist_targets.append(0.0)
             if (
                 trajectory["id"] != request.candidate_id
                 or request.catalog_id != expected_catalog_id
                 or targets != expected_targets
+                or waist_targets != expected_waist_targets
                 or request.transition_seconds != expected_transitions
                 or request.hold_seconds_by_target != expected_holds
                 or trajectory["ending"]["behavior"] != "release_in_final"
@@ -5306,6 +5394,7 @@ def run_legacy_arm_target_test(
                 hold_seconds=request.hold_seconds,
                 transition_seconds=request.transition_seconds,
                 hold_seconds_by_target=request.hold_seconds_by_target,
+                waist_yaw_rad_by_target=request.waist_yaw_rad_by_target,
                 trajectory_profile=(
                     request.workspace.get("trajectory_profile", "smoothstep")
                     if request.workspace is not None

@@ -21,6 +21,9 @@ ARM_JOINT_NAMES = (
     "right_wrist_roll_joint",
 )
 ARM_MOTOR_INDICES = (15, 16, 17, 18, 19, 22, 23, 24, 25, 26)
+WAIST_YAW_MOTOR_INDEX = 12
+WAIST_YAW_JOINT_NAME = "waist_yaw_joint"
+WAIST_YAW_JOINT_LIMITS = (-2.618, 2.618)
 ARM_ENABLE_WEIGHT_INDEX = 29
 ARM_JOINT_LIMITS = (
     (-3.0892, 2.6704),
@@ -35,18 +38,21 @@ ARM_JOINT_LIMITS = (
     (-1.972222054, 1.972222054),
 )
 
-ARM_SAFE_ELBOW_RANGE = (0.25, 1.6)
 DEFAULT_ARM_POSE_RAD = (
     0.35, 0.18, 0.0, 0.87, 0.0,
     0.35, -0.18, 0.0, 0.87, 0.0,
 )
-ARM_COLLISION_BODY_PARTS = (
-    ((0.0, 0.0, 0.25), (0.16, 0.10, 0.26)),
-    ((0.005, 0.0, 0.55), (0.12, 0.12, 0.12)),
-    ((0.0, 0.0, -0.08), (0.15, 0.13, 0.12)),
+ARM_COLLISION_CAPSULES = (
+    ("shoulder_yaw_joint", (0.0, 0.0, -0.08), (0.0, 0.0, 0.05), 2, "upper-arm"),
+    ("elbow_joint", (-0.01, 0.0, -0.01), (0.08, 0.0, -0.01), 3, "forearm"),
+    ("wrist_roll_joint", (0.02, 0.0, 0.0), (0.22, 0.0, 0.0), 4, "hand"),
 )
-ARM_COLLISION_LINK_RADII = (0.03, 0.03, 0.03, 0.03, 0.035)
-ARM_COLLISION_SHOULDER_EXCLUSION_METERS = 0.10
+ARM_COLLISION_BODY_CAPSULES = (
+    ((0.0060365, 0.0, 0.124), (0.0060365, 0.0, 0.244), 0.09, True),
+    ((-0.0039635, 0.0, 0.474), (-0.0039635, 0.0, 0.474), 0.06, True),
+    ((0.0, 0.0, -0.08), (0.0, 0.0, -0.08), 0.07, False),
+)
+WAIST_YAW_PIVOT = (-0.0039635, 0.0, 0.044)
 
 # Match the G1-23 arm cadence and velocity limiter used by XR teleoperation.
 CONTROL_PERIOD_SECONDS = 1 / 250
@@ -74,15 +80,23 @@ def validate_arm_target(target: Sequence[float]) -> tuple[float, ...]:
             raise G1ArmSdkError(
                 f"Arm target for {name} must be between {minimum:g} and {maximum:g} radians."
             )
-    for elbow_index in (3, 8):
-        elbow_value = values[elbow_index]
-        if not ARM_SAFE_ELBOW_RANGE[0] <= elbow_value <= ARM_SAFE_ELBOW_RANGE[1]:
-            raise G1ArmSdkError(
-                f"Arm target for {ARM_JOINT_NAMES[elbow_index]} must remain between "
-                f"{ARM_SAFE_ELBOW_RANGE[0]:g} and {ARM_SAFE_ELBOW_RANGE[1]:g} radians "
-                "to avoid robot self-collision."
-            )
     return values
+
+
+def validate_waist_yaw_target(target: float | None) -> float | None:
+    if target is None:
+        return None
+    if (
+        isinstance(target, bool)
+        or not isinstance(target, (int, float))
+        or not math.isfinite(float(target))
+        or not WAIST_YAW_JOINT_LIMITS[0] <= float(target) <= WAIST_YAW_JOINT_LIMITS[1]
+    ):
+        raise G1ArmSdkError(
+            f"Waist yaw must be between {WAIST_YAW_JOINT_LIMITS[0]:g} and "
+            f"{WAIST_YAW_JOINT_LIMITS[1]:g} radians."
+        )
+    return float(target)
 
 
 def _matrix_multiply(first: tuple, second: tuple) -> tuple:
@@ -177,16 +191,21 @@ def _load_arm_kinematic_chains() -> dict[str, tuple[dict, ...]]:
     return chains
 
 
-def _arm_collision_segments(side: str, target: tuple[float, ...]) -> tuple[tuple, ...]:
+def _arm_collision_segments(
+    side: str,
+    target: tuple[float, ...],
+    waist_yaw_rad: float = 0.0,
+) -> tuple[tuple, ...]:
     chain = _load_arm_kinematic_chains()[side]
     target_offset = 0 if side == "left" else 5
     joint_angles = {
         joint_name: target[target_offset + index]
         for index, joint_name in enumerate(ARM_JOINT_NAMES[target_offset:target_offset + 5])
     }
+    joint_angles[WAIST_YAW_JOINT_NAME] = waist_yaw_rad
     position = (0.0, 0.0, 0.0)
     rotation = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-    points = []
+    segments = []
     for joint in chain:
         translated = _rotate_vector(rotation, joint["origin_xyz"])
         position = tuple(position[index] + translated[index] for index in range(3))
@@ -201,14 +220,27 @@ def _arm_collision_segments(side: str, target: tuple[float, ...]) -> tuple[tuple
                 joint_angles.get(joint_name, 0.0),
             ),
         )
-        if joint_name.startswith(f"{side}_"):
-            points.append(position)
-    hand_offset = _rotate_vector(rotation, (0.2, 0.0, 0.0))
-    points.append(tuple(position[index] + hand_offset[index] for index in range(3)))
-    return tuple(
-        (points[index], points[index + 1], ARM_COLLISION_LINK_RADII[index])
-        for index in range(len(points) - 1)
-    )
+        geometry = next((
+            item for item in ARM_COLLISION_CAPSULES
+            if joint_name == f"{side}_{item[0]}"
+        ), None)
+        if geometry is None:
+            continue
+        _, local_start, local_end, joint_offset, kind = geometry
+        if kind == "hand":
+            local_end = (0.22, -0.02 if side == "left" else 0.02, 0.0)
+        start_offset = _rotate_vector(rotation, local_start)
+        end_offset = _rotate_vector(rotation, local_end)
+        start = tuple(position[index] + start_offset[index] for index in range(3))
+        end = tuple(position[index] + end_offset[index] for index in range(3))
+        segments.append((
+            start,
+            end,
+            0.035,
+            (0 if side == "left" else 5) + joint_offset,
+            kind,
+        ))
+    return tuple(segments)
 
 
 def _segment_distance(start_a: tuple, end_a: tuple, start_b: tuple, end_b: tuple) -> float:
@@ -241,53 +273,63 @@ def _segment_distance(start_a: tuple, end_a: tuple, start_b: tuple, end_b: tuple
     return math.sqrt(sum((closest_a[index] - closest_b[index]) ** 2 for index in range(3)))
 
 
-def _arm_clears_body(segments: tuple[tuple, ...]) -> bool:
-    distance_from_shoulder = 0.0
-    for start, end, clearance in segments:
-        delta = tuple(end[index] - start[index] for index in range(3))
-        length = math.sqrt(sum(value * value for value in delta))
-        samples = max(1, math.ceil(length / 0.02))
-        for sample in range(samples + 1):
-            distance = length * sample / samples
-            if distance_from_shoulder + distance < ARM_COLLISION_SHOULDER_EXCLUSION_METERS:
-                continue
-            point = tuple(start[index] + delta[index] * sample / samples for index in range(3))
-            for center, radii in ARM_COLLISION_BODY_PARTS:
-                if sum(
-                    ((point[index] - center[index]) / (radii[index] + clearance)) ** 2
-                    for index in range(3)
-                ) < 1:
-                    return False
-        distance_from_shoulder += length
+def _arm_clears_body(segments: tuple[tuple, ...], waist_yaw_rad: float = 0.0) -> bool:
+    cosine = math.cos(waist_yaw_rad)
+    sine = math.sin(waist_yaw_rad)
+
+    def rotate_body_point(point: tuple[float, float, float]) -> tuple[float, float, float]:
+        relative = tuple(point[index] - WAIST_YAW_PIVOT[index] for index in range(3))
+        return (
+            WAIST_YAW_PIVOT[0] + cosine * relative[0] - sine * relative[1],
+            WAIST_YAW_PIVOT[1] + sine * relative[0] + cosine * relative[1],
+            point[2],
+        )
+
+    for start, end, radius, _, _ in segments:
+        for body_start, body_end, body_radius, rotates_with_waist in ARM_COLLISION_BODY_CAPSULES:
+            if rotates_with_waist:
+                body_start = rotate_body_point(body_start)
+                body_end = rotate_body_point(body_end)
+            if _segment_distance(start, end, body_start, body_end) <= radius + body_radius:
+                return False
     return True
 
 
 def _arm_segments_clear(segments: tuple[tuple, ...]) -> bool:
-    for first, (start_a, end_a, radius_a) in enumerate(segments):
-        for start_b, end_b, radius_b in segments[first + 3:]:
+    for first, (start_a, end_a, radius_a, _, _) in enumerate(segments):
+        for start_b, end_b, radius_b, _, _ in segments[first + 2:]:
             if _segment_distance(start_a, end_a, start_b, end_b) <= radius_a + radius_b:
                 return False
     return True
 
 
-def is_arm_target_collision_free(target: Sequence[float]) -> bool:
+def is_arm_target_collision_free(target: Sequence[float], waist_yaw_rad: float | None = None) -> bool:
     checked_target = validate_arm_target(target)
+    checked_waist_yaw = validate_waist_yaw_target(waist_yaw_rad) or 0.0
     arms = {
-        side: _arm_collision_segments(side, checked_target)
+        side: _arm_collision_segments(side, checked_target, checked_waist_yaw)
         for side in ("left", "right")
     }
-    if any(not _arm_clears_body(segments) or not _arm_segments_clear(segments) for segments in arms.values()):
+    if any(
+        not _arm_clears_body(segments, checked_waist_yaw) or not _arm_segments_clear(segments)
+        for segments in arms.values()
+    ):
         return False
     return not any(
-        _segment_distance(start_left, end_left, start_right, end_right) <= radius_left + radius_right
-        for start_left, end_left, radius_left in arms["left"]
-        for start_right, end_right, radius_right in arms["right"]
+        kind_left != "hand" or kind_right != "hand"
+        for start_left, end_left, radius_left, _, kind_left in arms["left"]
+        for start_right, end_right, radius_right, _, kind_right in arms["right"]
+        if _segment_distance(start_left, end_left, start_right, end_right) <= radius_left + radius_right
     )
 
 
-def validate_arm_target_collision_free(target: Sequence[float]) -> tuple[float, ...]:
+def validate_arm_target_collision_free(
+    target: Sequence[float],
+    waist_yaw_rad: float | None = None,
+) -> tuple[float, ...]:
     checked_target = validate_arm_target(target)
-    if not is_arm_target_collision_free(checked_target):
+    checked_waist_yaw = validate_waist_yaw_target(waist_yaw_rad)
+    if not is_arm_target_collision_free(checked_target, checked_waist_yaw):
         raise G1ArmSdkError("Arm target would cause a robot self-collision.")
     return checked_target
 
@@ -295,12 +337,21 @@ def validate_arm_target_collision_free(target: Sequence[float]) -> tuple[float, 
 def validate_arm_transition_collision_free(
     start: Sequence[float],
     end: Sequence[float],
+    start_waist_yaw_rad: float | None = None,
+    end_waist_yaw_rad: float | None = None,
 ) -> None:
-    checked_start = validate_arm_target_collision_free(start)
-    checked_end = validate_arm_target_collision_free(end)
+    checked_start_waist = validate_waist_yaw_target(start_waist_yaw_rad)
+    checked_end_waist = validate_waist_yaw_target(end_waist_yaw_rad)
+    checked_start = validate_arm_target_collision_free(start, checked_start_waist)
+    checked_end = validate_arm_target_collision_free(end, checked_end_waist)
+    checked_start_waist = checked_start_waist or 0.0
+    checked_end_waist = checked_end_waist or 0.0
     steps = max(
         1,
-        math.ceil(max(abs(end_value - start_value) for start_value, end_value in zip(checked_start, checked_end)) / 0.06),
+        math.ceil(max(
+            max(abs(end_value - start_value) for start_value, end_value in zip(checked_start, checked_end)),
+            abs(checked_end_waist - checked_start_waist),
+        ) / 0.06),
     )
     for step in range(1, steps):
         amount = step / steps
@@ -308,7 +359,8 @@ def validate_arm_transition_collision_free(
             start_value + (end_value - start_value) * amount
             for start_value, end_value in zip(checked_start, checked_end)
         )
-        if not is_arm_target_collision_free(target):
+        waist_yaw_rad = checked_start_waist + (checked_end_waist - checked_start_waist) * amount
+        if not is_arm_target_collision_free(target, waist_yaw_rad):
             raise G1ArmSdkError("Arm transition passes through a robot self-collision.")
 
 
@@ -335,6 +387,7 @@ class G1ArmSdkController:
         self._max_joint_speed = max_joint_speed
         self._active = False
         self._last_target: tuple[float, ...] | None = None
+        self._last_waist_yaw_target: float | None = None
 
     def _measured_arm_positions(self) -> tuple[float, ...]:
         state = self._state_provider()
@@ -365,11 +418,47 @@ class G1ArmSdkController:
     def measured_arm_positions(self) -> tuple[float, ...]:
         return self._measured_arm_positions()
 
-    def _publish(self, positions: Sequence[float], enable_weight: float) -> None:
+    def measured_waist_yaw(self) -> float:
+        state = self._state_provider()
+        if state.get("status") != "available":
+            raise G1ArmSdkError(state.get("reason", "Fresh G1 LowState is unavailable."))
+        age_ms = state.get("age_ms")
+        if (
+            isinstance(age_ms, bool)
+            or not isinstance(age_ms, (int, float))
+            or not math.isfinite(age_ms)
+            or not 0 <= age_ms <= 250
+        ):
+            raise G1ArmSdkError("Fresh G1 LowState is required before commanding waist yaw.")
+        motors = state.get("motor_state")
+        if not isinstance(motors, list) or len(motors) <= WAIST_YAW_MOTOR_INDEX:
+            raise G1ArmSdkError("G1 LowState does not contain the waist yaw motor.")
+        try:
+            position = float(motors[WAIST_YAW_MOTOR_INDEX]["q"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise G1ArmSdkError("G1 LowState waist yaw position is invalid.") from error
+        if not math.isfinite(position):
+            raise G1ArmSdkError("G1 LowState waist yaw position is non-finite.")
+        return position
+
+    def _publish(
+        self,
+        positions: Sequence[float],
+        enable_weight: float,
+        waist_yaw_rad: float | None = None,
+    ) -> None:
         message = self._message_factory()
         for index, position in zip(ARM_MOTOR_INDICES, positions):
             motor = message.motor_cmd[index]
             motor.q = float(position)
+            motor.dq = 0.0
+            motor.tau = 0.0
+            motor.kp = ARM_KP
+            motor.kd = ARM_KD
+        checked_waist_yaw = validate_waist_yaw_target(waist_yaw_rad)
+        if checked_waist_yaw is not None:
+            motor = message.motor_cmd[WAIST_YAW_MOTOR_INDEX]
+            motor.q = checked_waist_yaw
             motor.dq = 0.0
             motor.tau = 0.0
             motor.kp = ARM_KP
@@ -379,6 +468,7 @@ class G1ArmSdkController:
         if self._publisher.Write(message, timeout=1.0) is False:
             raise G1ArmSdkError("Unitree rt/arm_sdk did not accept the arm command.")
         self._last_target = tuple(float(position) for position in positions)
+        self._last_waist_yaw_target = checked_waist_yaw
         self._active = enable_weight > 0.0
 
     def move_to(
@@ -388,17 +478,25 @@ class G1ArmSdkController:
         duration_seconds: float | None = None,
         profile: str = "smoothstep",
         on_tick: Callable[[Sequence[float]], None] | None = None,
+        waist_yaw_rad: float | None = None,
     ) -> float:
         checked_target = validate_arm_target(target)
+        checked_waist_yaw = validate_waist_yaw_target(waist_yaw_rad)
         if not isinstance(profile, str) or profile not in {"smoothstep", "recorded_linear"}:
             raise G1ArmSdkError("Arm trajectory profile is unsupported.")
         measured = self._measured_arm_positions()
+        measured_waist_yaw = self.measured_waist_yaw() if checked_waist_yaw is not None else None
         if stop_requested():
             raise G1ArmSdkError("Legacy arm target test stopped by teacher.")
         peak_speed_multiplier = 1.5 if profile == "smoothstep" else 1.0
         minimum_duration = max(
             self._control_period,
-            max(abs(end - start) for start, end in zip(measured, checked_target))
+            max(
+                max(abs(end - start) for start, end in zip(measured, checked_target)),
+                abs(checked_waist_yaw - measured_waist_yaw)
+                if checked_waist_yaw is not None and measured_waist_yaw is not None
+                else 0.0,
+            )
             * peak_speed_multiplier
             / self._max_joint_speed,
         )
@@ -412,7 +510,7 @@ class G1ArmSdkController:
                 f"Arm transition needs at least {minimum_duration:.2f} seconds at the supported joint speed."
             )
         duration = max(minimum_duration, float(duration_seconds or minimum_duration))
-        self._publish(measured, 1.0)
+        self._publish(measured, 1.0, measured_waist_yaw)
         steps = max(1, math.ceil(duration / self._control_period))
         next_tick = self._monotonic()
         for step in range(1, steps + 1):
@@ -427,7 +525,12 @@ class G1ArmSdkController:
                 start + (end - start) * ratio
                 for start, end in zip(measured, checked_target)
             )
-            self._publish(positions, 1.0)
+            waist_position = (
+                measured_waist_yaw + (checked_waist_yaw - measured_waist_yaw) * ratio
+                if checked_waist_yaw is not None and measured_waist_yaw is not None
+                else None
+            )
+            self._publish(positions, 1.0, waist_position)
             if on_tick:
                 on_tick(positions)
         return steps * self._control_period
@@ -438,8 +541,10 @@ class G1ArmSdkController:
         duration: float,
         stop_requested: Callable[[], bool] = lambda: False,
         on_tick: Callable[[], None] | None = None,
+        waist_yaw_rad: float | None = None,
     ) -> None:
         checked_target = validate_arm_target(target)
+        checked_waist_yaw = validate_waist_yaw_target(waist_yaw_rad)
         if not math.isfinite(duration) or duration <= 0:
             raise G1ArmSdkError("Arm hold duration must be a positive finite number of seconds.")
         steps = max(1, math.ceil(duration / self._control_period))
@@ -448,7 +553,9 @@ class G1ArmSdkController:
             if stop_requested():
                 raise G1ArmSdkError("Legacy arm target test stopped by teacher.")
             self._measured_arm_positions()
-            self._publish(checked_target, 1.0)
+            if checked_waist_yaw is not None:
+                self.measured_waist_yaw()
+            self._publish(checked_target, 1.0, checked_waist_yaw)
             if on_tick is not None:
                 on_tick()
             next_tick += self._control_period
@@ -459,10 +566,15 @@ class G1ArmSdkController:
         if not self._active or self._last_target is None:
             return
         positions = self._measured_arm_positions()
+        waist_yaw_rad = (
+            self.measured_waist_yaw()
+            if self._last_waist_yaw_target is not None
+            else None
+        )
         steps = max(1, math.ceil(RELEASE_DURATION_SECONDS / self._control_period))
         for step in range(1, steps + 1):
             ratio = step / steps
-            self._publish(positions, 1.0 - ratio)
+            self._publish(positions, 1.0 - ratio, waist_yaw_rad)
             if step < steps:
                 self._sleep(self._control_period)
 

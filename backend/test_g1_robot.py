@@ -19,6 +19,57 @@ except ImportError:
 
 
 class G1RobotProgramTests(unittest.TestCase):
+    def test_approved_workspace_executes_waist_with_pose_and_return(self):
+        class FakeController:
+            def __init__(self):
+                self.waist_yaw = 0.0
+                self.moves = []
+                self.released = False
+
+            def measured_arm_positions(self):
+                return g1_robot.DEFAULT_ARM_POSE_RAD
+
+            def measured_waist_yaw(self):
+                return self.waist_yaw
+
+            def move_to(
+                self,
+                target,
+                stop,
+                duration_seconds,
+                profile="smoothstep",
+                waist_yaw_rad=None,
+            ):
+                self.moves.append((tuple(target), duration_seconds, waist_yaw_rad))
+                if waist_yaw_rad is not None:
+                    self.waist_yaw = waist_yaw_rad
+                return duration_seconds
+
+            def release(self):
+                self.released = True
+
+        workspace = {
+            "trajectory_profile": "smoothstep",
+            "keyframes": [{
+                "target_rad": list(g1_robot.DEFAULT_ARM_POSE_RAD),
+                "waist_yaw_rad": 0.4,
+                "transition_seconds": 0.2,
+                "hold_seconds": 0,
+            }],
+            "return_transition_seconds": 0.2,
+            "ending": {"behavior": "release_in_final"},
+        }
+        controller = FakeController()
+
+        g1_robot.execute_approved_arm_workspace(
+            workspace,
+            controller,
+            return_to_default=True,
+        )
+
+        self.assertEqual([move[2] for move in controller.moves], [0.4, 0.0])
+        self.assertTrue(controller.released)
+
     def test_stop_robot_requests_program_cancellation_and_locomotion_stop(self):
         class FakeLocoClient:
             def __init__(self):

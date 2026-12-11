@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Minus, Plus, RotateCcw } from 'lucide-react';
 import { G1_ARM_JOINT_NAMES } from '../sim/g1ArmTrajectory.js';
-import { G1_ARM_JOINT_LIMITS } from '../sim/g1ArmJointLimits.js';
+import { G1_ARM_JOINT_LIMITS, G1_WAIST_YAW_LIMITS } from '../sim/g1ArmJointLimits.js';
 import {
   composeMujocoJointQuaternion,
   G1_ARM_PREVIEW_MESH_PATH,
@@ -60,7 +60,10 @@ function visibleRobotBounds(robot) {
   return bounds;
 }
 
-function applyArmPose(joints, targets) {
+const WAIST_YAW_JOINT_NAME = 'waist_yaw_joint';
+const PREVIEW_JOINT_NAMES = [...G1_ARM_JOINT_NAMES, WAIST_YAW_JOINT_NAME];
+
+function applyArmPose(joints, targets, waistYaw) {
   G1_ARM_JOINT_NAMES.forEach((name, index) => {
     const joint = joints[name];
     if (!joint) return;
@@ -72,17 +75,27 @@ function applyArmPose(joints, targets) {
       radians,
     ));
   });
+  const waistJoint = joints[WAIST_YAW_JOINT_NAME];
+  if (waistJoint) {
+    waistJoint.quaternion.copy(composeMujocoJointQuaternion(
+      waistJoint.userData.baseQuaternion,
+      waistJoint.userData.rotationAxis,
+      THREE.MathUtils.clamp(waistYaw ?? 0, ...G1_WAIST_YAW_LIMITS),
+    ));
+  }
 }
 
 
 function addJointHandles(joints) {
   const handles = [];
-  G1_ARM_JOINT_NAMES.forEach((name) => {
+  PREVIEW_JOINT_NAMES.forEach((name) => {
     const joint = joints[name];
     if (!joint) return;
-    const color = name.startsWith('left_') ? 0x0284c7 : 0xdb2777;
+    const color = name === WAIST_YAW_JOINT_NAME
+      ? 0xf59e0b
+      : name.startsWith('left_') ? 0x0284c7 : 0xdb2777;
     const handle = new THREE.Mesh(
-      new THREE.SphereGeometry(0.034, 24, 18),
+      new THREE.SphereGeometry(name === WAIST_YAW_JOINT_NAME ? 0.048 : 0.034, 24, 18),
       new THREE.MeshStandardMaterial({
         color,
         emissive: color,
@@ -97,16 +110,57 @@ function addJointHandles(joints) {
     handle.userData.baseColor = color;
     handle.renderOrder = 5;
     const side = name.startsWith('left_') ? 1 : -1;
-    if (name.includes('shoulder_pitch')) handle.position.set(side * 0.075, 0, 0.015);
-    if (name.includes('shoulder_roll')) handle.position.set(0, 0.075, 0.025);
-    if (name.includes('shoulder_yaw')) handle.position.set(side * 0.012, 0.025, 0.015);
-    if (name.includes('elbow')) handle.position.set(side * 0.025, -0.035, 0.015);
-    if (name.includes('wrist_roll')) handle.position.set(0, -0.075, 0);
-    if (!name.includes('shoulder_yaw')) handle.position.x += side * 0.012;
+    if (name === WAIST_YAW_JOINT_NAME) {
+      handle.position.set(0, 0.02, 0.22);
+    } else {
+      if (name.includes('shoulder_pitch')) handle.position.set(side * 0.075, 0, 0.015);
+      if (name.includes('shoulder_roll')) handle.position.set(0, 0.075, 0.025);
+      if (name.includes('shoulder_yaw')) handle.position.set(side * 0.012, 0.025, 0.015);
+      if (name.includes('elbow')) handle.position.set(side * 0.025, -0.035, 0.015);
+      if (name.includes('wrist_roll')) handle.position.set(0, -0.075, 0);
+      if (!name.includes('shoulder_yaw')) handle.position.x += side * 0.012;
+    }
     joint.add(handle);
     handles.push(handle);
   });
   return handles;
+}
+
+function addStationaryWaistReference(waistYawJoint) {
+  const pelvis = waistYawJoint?.parent;
+  if (!pelvis) return;
+
+  const reference = new THREE.Group();
+  reference.name = 'stationary-waist-yaw-reference';
+  reference.position.copy(waistYawJoint.position);
+  reference.position.y -= 0.035;
+
+  const material = new THREE.MeshStandardMaterial({
+    color: 0x22d3ee,
+    emissive: 0x0e7490,
+    emissiveIntensity: 0.35,
+    roughness: 0.3,
+    metalness: 0.15,
+  });
+  const ring = new THREE.Mesh(
+    new THREE.TorusGeometry(0.16, 0.009, 10, 48),
+    material,
+  );
+  ring.name = 'stationary-waist-yaw-reference-ring';
+  ring.rotation.x = Math.PI / 2;
+  ring.renderOrder = 4;
+  reference.add(ring);
+
+  const index = new THREE.Mesh(
+    new THREE.SphereGeometry(0.022, 16, 12),
+    material,
+  );
+  index.name = 'stationary-waist-yaw-reference-index';
+  index.position.set(0, 0, 0.16);
+  index.renderOrder = 5;
+  reference.add(index);
+
+  pelvis.add(reference);
 }
 
 function getJointHandleAtPointer(handles, camera, canvas, event) {
@@ -133,12 +187,13 @@ function getJointHandleAtPointer(handles, camera, canvas, event) {
 
 export default function ArmUpperBodyPreview3D({
   targets,
+  waistYaw = 0,
   onJointChange,
 }) {
   const [renderError, setRenderError] = useState('');
   const [activeJointLabel, setActiveJointLabel] = useState('');
   const mountRef = useRef(null);
-  const targetsRef = useRef(targets);
+  const targetsRef = useRef({ targets, waistYaw });
   const changeCallbackRef = useRef(onJointChange);
   const viewRef = useRef({ ...INITIAL_VIEW });
   const initialViewRef = useRef({ ...INITIAL_VIEW });
@@ -149,8 +204,8 @@ export default function ArmUpperBodyPreview3D({
   const selectedHandleRef = useRef(null);
 
   useEffect(() => {
-    targetsRef.current = targets;
-  }, [targets]);
+    targetsRef.current = { targets, waistYaw };
+  }, [targets, waistYaw]);
 
   useEffect(() => {
     changeCallbackRef.current = onJointChange;
@@ -373,7 +428,9 @@ export default function ArmUpperBodyPreview3D({
     loadG1MeshRig({
       modelPath: G1_ARM_PREVIEW_MODEL_PATH,
       meshPath: G1_ARM_PREVIEW_MESH_PATH,
-      meshBodyNames: [...VISIBLE_UPPER_BODY_LINKS].filter((name) => name !== 'pelvis' && name !== 'head_link'),
+      meshBodyNames: [...VISIBLE_UPPER_BODY_LINKS].filter(
+        (name) => name !== 'pelvis' && name !== 'head_link',
+      ),
     }).then((loaded) => {
       if (disposed) {
         loaded.robot.traverse((object) => {
@@ -390,9 +447,9 @@ export default function ArmUpperBodyPreview3D({
         if (object.name.endsWith('_link') && !VISIBLE_UPPER_BODY_LINKS.has(object.name)) {
           object.visible = false;
         }
-        if (object.isMesh && object.name === 'pelvis') object.visible = false;
       });
-      applyArmPose(joints, targetsRef.current);
+      applyArmPose(joints, targetsRef.current.targets, targetsRef.current.waistYaw);
+      addStationaryWaistReference(joints[WAIST_YAW_JOINT_NAME]);
       handles = addJointHandles(joints);
       scene.add(robot);
       fitCamera(robot);
@@ -404,7 +461,7 @@ export default function ArmUpperBodyPreview3D({
     const animate = () => {
       if (disposed) return;
       if (robot) {
-        applyArmPose(joints, targetsRef.current);
+        applyArmPose(joints, targetsRef.current.targets, targetsRef.current.waistYaw);
         robot.updateWorldMatrix(true, true);
       }
       renderer.render(scene, camera);
@@ -474,14 +531,16 @@ export default function ArmUpperBodyPreview3D({
         </div>
       )}
       {renderError && (
-        <div role="alert" className="absolute inset-0 z-20 flex items-center justify-center bg-slate-100/95 p-6 text-center text-sm text-slate-700">
+        <div role="alert" className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-slate-100/95 p-6 text-center text-sm text-slate-700">
           {renderError}
         </div>
       )}
-      <div className="pointer-events-none absolute left-3 top-3 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-slate-300/80 bg-white/85 px-3 py-2 text-xs font-medium text-slate-700 shadow-sm backdrop-blur-sm">
+      <div data-testid="arm-preview-legend" className="pointer-events-none absolute left-3 right-[9.5rem] top-3 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-slate-300/80 bg-white/85 px-3 py-2 text-xs font-medium text-slate-700 shadow-sm backdrop-blur-sm">
         <span>Drag a joint marker to pose</span>
         <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-sky-600" /> Left arm</span>
         <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-pink-600" /> Right arm</span>
+        <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-amber-500" /> Waist yaw</span>
+        <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-cyan-500" /> Fixed base</span>
         <span>Drag empty space to orbit 360°</span>
       </div>
       <div role="group" aria-label="Arm preview camera controls" className="absolute right-3 top-3 z-10 flex items-center gap-1 rounded-lg border border-slate-300/80 bg-white/85 p-1 shadow-sm backdrop-blur-sm">

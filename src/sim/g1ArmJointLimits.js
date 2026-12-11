@@ -11,6 +11,8 @@ export const G1_ARM_JOINT_LIMITS = Object.freeze([
   Object.freeze([-1.972222054, 1.972222054]),
 ]);
 
+export const G1_WAIST_YAW_LIMITS = Object.freeze([-2.618, 2.618]);
+
 export function clampG1ArmJointPosition(jointIndex, position) {
   const [minimum, maximum] = G1_ARM_JOINT_LIMITS[jointIndex] || [];
   if (!Number.isFinite(position) || !Number.isFinite(minimum) || !Number.isFinite(maximum)) {

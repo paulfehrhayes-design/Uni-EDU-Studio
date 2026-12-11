@@ -24,10 +24,13 @@ try:
         DEFAULT_ARM_POSE_RAD,
         DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
+        WAIST_YAW_MOTOR_INDEX,
+        WAIST_YAW_JOINT_NAME,
         G1ArmSdkController,
         G1ArmSdkError,
         create_unitree_g1_arm_sdk,
         validate_arm_target,
+        validate_waist_yaw_target,
     )
     from .lidar_distance import DistanceSensorError, distance_sensor_status, get_front_distance_sample, get_rear_distance_sample
     from .safe_mode import (
@@ -47,10 +50,13 @@ except ImportError:
         DEFAULT_ARM_POSE_RAD,
         DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
+        WAIST_YAW_MOTOR_INDEX,
+        WAIST_YAW_JOINT_NAME,
         G1ArmSdkController,
         G1ArmSdkError,
         create_unitree_g1_arm_sdk,
         validate_arm_target,
+        validate_waist_yaw_target,
     )
     from lidar_distance import DistanceSensorError, distance_sensor_status, get_front_distance_sample, get_rear_distance_sample
     from safe_mode import (
@@ -454,6 +460,7 @@ def test_legacy_arm_targets(
     hold_seconds: float = 1.5,
     transition_seconds: list[float] | None = None,
     hold_seconds_by_target: list[float] | None = None,
+    waist_yaw_rad_by_target: list[float] | None = None,
     trajectory_profile: str = "smoothstep",
     catalog_id: str | None = None,
     include_recording: bool = True,
@@ -480,8 +487,15 @@ def test_legacy_arm_targets(
         raise HTTPException(status_code=400, detail="Arm test catalog ID is invalid.")
     try:
         checked_targets = [validate_arm_target(target) for target in targets]
+        checked_waist_targets = (
+            [validate_waist_yaw_target(target) for target in waist_yaw_rad_by_target]
+            if waist_yaw_rad_by_target is not None
+            else [None] * len(checked_targets)
+        )
     except G1ArmSdkError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+    if len(checked_waist_targets) != len(checked_targets):
+        raise HTTPException(status_code=400, detail="Provide one waist yaw target for each arm target.")
     if (
         isinstance(hold_seconds, bool)
         or not isinstance(hold_seconds, (int, float))
@@ -544,16 +558,19 @@ def test_legacy_arm_targets(
         target_results = []
         movement_durations = []
         planned_targets = list(checked_targets)
+        planned_waist_targets = list(checked_waist_targets)
         planned_transitions = list(transition_seconds) if transition_seconds is not None else [None] * len(checked_targets)
         planned_holds = (
             list(hold_seconds_by_target)
             if hold_seconds_by_target is not None
             else [hold_seconds] * len(checked_targets)
         )
-        for target_index, (checked_target, requested_transition, target_hold) in enumerate(
-            zip(planned_targets, planned_transitions, planned_holds)
+        for target_index, (checked_target, checked_waist_yaw, requested_transition, target_hold) in enumerate(
+            zip(planned_targets, planned_waist_targets, planned_transitions, planned_holds)
         ):
             target_error_samples = {joint_name: [] for joint_name in ARM_JOINT_NAMES}
+            if checked_waist_yaw is not None:
+                target_error_samples[WAIST_YAW_JOINT_NAME] = []
             target_low_state_ages: list[float] = []
             target_sample_count = 0
             hold_started = time.monotonic()
@@ -580,6 +597,13 @@ def test_legacy_arm_targets(
                 for joint_name, target_position in zip(ARM_JOINT_NAMES, commanded_target):
                     target_error_samples[joint_name].append(
                         abs(joint_positions[joint_offsets[joint_name]] - target_position)
+                    )
+                if checked_waist_yaw is not None:
+                    target_error_samples[WAIST_YAW_JOINT_NAME].append(
+                        abs(
+                            float(state["motor_state"][WAIST_YAW_MOTOR_INDEX]["q"])
+                            - checked_waist_yaw
+                        )
                     )
                 target_sample_count += 1
                 total_sample_count += 1
@@ -628,6 +652,13 @@ def test_legacy_arm_targets(
                     target_error_samples[joint_name].append(
                         abs(joint_positions[joint_offsets[joint_name]] - target_position)
                     )
+                if checked_waist_yaw is not None:
+                    target_error_samples[WAIST_YAW_JOINT_NAME].append(
+                        abs(
+                            float(state["motor_state"][WAIST_YAW_MOTOR_INDEX]["q"])
+                            - checked_waist_yaw
+                        )
+                    )
                 target_sample_count += 1
                 total_sample_count += 1
                 if include_recording:
@@ -651,6 +682,8 @@ def test_legacy_arm_targets(
                 move_options["profile"] = trajectory_profile
             if trajectory_profile == "recorded_linear":
                 move_options["on_tick"] = capture_recorded_sample
+            if checked_waist_yaw is not None:
+                move_options["waist_yaw_rad"] = checked_waist_yaw
             if requested_transition is None:
                 movement_duration = controller.move_to(
                     checked_target,
@@ -665,12 +698,18 @@ def test_legacy_arm_targets(
                     **move_options,
                 )
             movement_durations.append(movement_duration)
+            hold_options = (
+                {"waist_yaw_rad": checked_waist_yaw}
+                if checked_waist_yaw is not None
+                else {}
+            )
             if trajectory_profile == "recorded_linear":
                 if float(target_hold) > 0:
                     controller.hold(
                         checked_target,
                         float(target_hold),
                         _stop_requested.is_set,
+                        **hold_options,
                     )
             else:
                 controller.hold(
@@ -678,6 +717,7 @@ def test_legacy_arm_targets(
                     _ARM_TEST_SETTLE_SECONDS + max(1.0, float(target_hold)),
                     _stop_requested.is_set,
                     on_tick=capture_settled_sample,
+                    **hold_options,
                 )
             if pose_provider is not None and trajectory_profile != "recorded_linear":
                 calibration_readings.append({
@@ -698,6 +738,11 @@ def test_legacy_arm_targets(
             target_results.append({
                 "target_index": min(target_index, len(checked_targets) - 1),
                 "target_rad": list(checked_target),
+                **(
+                    {"waist_yaw_rad": checked_waist_yaw}
+                    if checked_waist_yaw is not None
+                    else {}
+                ),
                 "movement_duration_seconds": round(movement_duration, 3),
                 "sample_count": target_sample_count,
                 "p95_error_rad_by_joint": target_errors,
@@ -732,6 +777,11 @@ def test_legacy_arm_targets(
             )
             for joint_name in ARM_JOINT_NAMES
         }
+        if any(target is not None for target in checked_waist_targets):
+            errors_by_joint[WAIST_YAW_JOINT_NAME] = max(
+                target_result["p95_error_rad_by_joint"].get(WAIST_YAW_JOINT_NAME, 0.0)
+                for target_result in target_results
+            )
         passed_threshold = all(target_result["passed_threshold"] for target_result in target_results)
         candidate_label = candidate_id or "target sequence"
         timestamp = datetime.now(timezone.utc)
@@ -750,6 +800,7 @@ def test_legacy_arm_targets(
                 "catalog_id": catalog_id,
                 "tested_at": tested_at.isoformat(),
                 "requested_targets_rad": [list(target) for target in checked_targets],
+                "requested_waist_yaw_rad_by_target": checked_waist_targets,
                 "requested_transition_seconds": transition_seconds,
                 "requested_trajectory_profile": trajectory_profile,
                 "requested_hold_seconds_by_target": planned_holds[:len(checked_targets)],
@@ -788,6 +839,7 @@ def test_legacy_arm_targets(
             "joint_names": list(ARM_JOINT_NAMES),
             "target_rad": list(checked_targets[0]) if len(checked_targets) == 1 else None,
             "targets_rad": [list(target) for target in checked_targets],
+            "waist_yaw_rad_by_target": checked_waist_targets,
             "ending_behavior": "release_in_final",
             "movement_duration_seconds": round(sum(movement_durations), 3),
             "sample_count": total_sample_count,
@@ -962,6 +1014,7 @@ def execute_approved_arm_workspace(
         target: tuple[float, ...],
         planned_duration: float | None = None,
         stop_callback: Callable[[], bool] | None = None,
+        waist_yaw_rad: float | None = None,
     ) -> float:
         should_stop = stop_callback or command_stopped
         trajectory_profile = workspace.get("trajectory_profile", "smoothstep")
@@ -971,15 +1024,28 @@ def execute_approved_arm_workspace(
             if trajectory_profile != "smoothstep"
             else {}
         )
-        if not return_to_default and speed_rad_s == DEFAULT_JOINT_SPEED_RAD_PER_SECOND:
+        if (
+            waist_yaw_rad is None
+            and not return_to_default
+            and speed_rad_s == DEFAULT_JOINT_SPEED_RAD_PER_SECOND
+        ):
             return controller.move_to(
                 target,
                 should_stop,
                 duration_seconds=max(CONTROL_PERIOD_SECONDS, float(planned_duration or 0.0)),
                 **move_options,
             )
+        if waist_yaw_rad is not None:
+            move_options["waist_yaw_rad"] = waist_yaw_rad
         current = controller.measured_arm_positions()
-        delta = max(abs(end - start) for start, end in zip(current, target))
+        delta = max(
+            max(abs(end - start) for start, end in zip(current, target)),
+            (
+                abs(waist_yaw_rad - controller.measured_waist_yaw())
+                if waist_yaw_rad is not None
+                else 0.0
+            ),
+        )
         duration = max(
             CONTROL_PERIOD_SECONDS,
             delta * peak_speed_multiplier / float(speed_rad_s),
@@ -987,7 +1053,12 @@ def execute_approved_arm_workspace(
         )
         if duration > 3600:
             raise HTTPException(status_code=400, detail="Arm transition would exceed 3600 seconds at the selected speed.")
-        return controller.move_to(target, should_stop, duration_seconds=duration, **move_options)
+        return controller.move_to(
+            target,
+            should_stop,
+            duration_seconds=duration,
+            **move_options,
+        )
 
     try:
         transitions = workspace.get("transitions")
@@ -996,6 +1067,7 @@ def execute_approved_arm_workspace(
             cycle_completed = True
             for index, keyframe in enumerate(workspace["keyframes"]):
                 target = validate_arm_target(keyframe["target_rad"])
+                waist_yaw_rad = validate_waist_yaw_target(keyframe.get("waist_yaw_rad"))
                 transition_seconds = (
                     transitions[index]["duration_seconds"]
                     if isinstance(transitions, list)
@@ -1004,7 +1076,11 @@ def execute_approved_arm_workspace(
                 if command_stopped():
                     cycle_completed = False
                     break
-                movement_seconds += move_at_speed(target, float(transition_seconds))
+                movement_seconds += move_at_speed(
+                    target,
+                    float(transition_seconds),
+                    waist_yaw_rad=waist_yaw_rad,
+                )
                 if command_stopped():
                     cycle_completed = False
                     break
@@ -1018,9 +1094,29 @@ def execute_approved_arm_workspace(
                         if command_stopped():
                             cycle_completed = False
                             break
-                        controller.hold(target, min(0.05, target_hold_seconds or 0.05), command_stopped)
+                        hold_options = (
+                            {"waist_yaw_rad": waist_yaw_rad}
+                            if waist_yaw_rad is not None
+                            else {}
+                        )
+                        controller.hold(
+                            target,
+                            min(0.05, target_hold_seconds or 0.05),
+                            command_stopped,
+                            **hold_options,
+                        )
                 elif target_hold_seconds > 0:
-                    controller.hold(target, target_hold_seconds, command_stopped)
+                    hold_options = (
+                        {"waist_yaw_rad": waist_yaw_rad}
+                        if waist_yaw_rad is not None
+                        else {}
+                    )
+                    controller.hold(
+                        target,
+                        target_hold_seconds,
+                        command_stopped,
+                        **hold_options,
+                    )
                 if not cycle_completed:
                     break
             if cycle_completed:
@@ -1037,10 +1133,16 @@ def execute_approved_arm_workspace(
         timed_out = timed_completion_requested()
         if return_to_default and not stop_requested():
             default_target = validate_arm_target(DEFAULT_ARM_POSE_RAD)
+            default_waist_yaw = (
+                0.0
+                if any(frame.get("waist_yaw_rad") is not None for frame in workspace["keyframes"])
+                else None
+            )
             movement_seconds += move_at_speed(
                 default_target,
                 workspace.get("return_transition_seconds"),
                 stop_requested,
+                waist_yaw_rad=default_waist_yaw,
             )
     except Exception as error:
         if (
@@ -1054,11 +1156,28 @@ def execute_approved_arm_workspace(
             if return_to_default:
                 try:
                     return_start = controller.measured_arm_positions()
+                    return_waist_yaw = (
+                        0.0
+                        if any(frame.get("waist_yaw_rad") is not None for frame in workspace["keyframes"])
+                        else None
+                    )
                     return_delta = max(
-                        abs(end - start)
-                        for start, end in zip(return_start, DEFAULT_ARM_POSE_RAD)
+                        max(
+                            abs(end - start)
+                            for start, end in zip(return_start, DEFAULT_ARM_POSE_RAD)
+                        ),
+                        (
+                            abs(return_waist_yaw - controller.measured_waist_yaw())
+                            if return_waist_yaw is not None
+                            else 0.0
+                        ),
                     )
                     configured_return = workspace.get("return_transition_seconds")
+                    return_options = (
+                        {"waist_yaw_rad": return_waist_yaw}
+                        if return_waist_yaw is not None
+                        else {}
+                    )
                     movement_seconds += controller.move_to(
                         DEFAULT_ARM_POSE_RAD,
                         stop_requested,
@@ -1072,6 +1191,7 @@ def execute_approved_arm_workspace(
                                 else 0.0
                             ) * DEFAULT_JOINT_SPEED_RAD_PER_SECOND / float(speed_rad_s),
                         ),
+                        **return_options,
                     )
                 except Exception as return_error:
                     operation_error = return_error

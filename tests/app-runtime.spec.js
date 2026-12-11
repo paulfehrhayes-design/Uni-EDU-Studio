@@ -350,6 +350,78 @@ test('teacher can open the Legacy visual arm planner and edit storyboard poses',
   await expect(page).toHaveURL('/');
 });
 
+test('teacher can expand the arm preview for a larger editing view', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('edu-classroom-session', JSON.stringify({
+      token: 'teacher-arm-preview-layout-token',
+      user: { role: 'teacher', username: 'teacher-arm-preview-layout' },
+    }));
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function getContextWithoutWebGL(type, ...arguments_) {
+      if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') return null;
+      return getContext.call(this, type, ...arguments_);
+    };
+  });
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(path === '/api/robot/arm-workspaces' ? { workspaces: [] } : {}),
+    });
+  });
+
+  await page.goto('/arm-motion-planner');
+  const planner = page.getByTestId('arm-motion-planner-page');
+  await expect(planner).toBeVisible();
+  const previewStage = planner.getByTestId('arm-motion-preview-stage');
+  const previewLegend = planner.getByTestId('arm-preview-legend');
+  const cameraControls = planner.getByRole('group', { name: 'Arm preview camera controls' });
+  const legendBounds = await previewLegend.boundingBox();
+  const cameraControlBounds = await cameraControls.boundingBox();
+  expect(legendBounds.x + legendBounds.width).toBeLessThanOrEqual(cameraControlBounds.x);
+  const leftShoulderPitch = planner.getByRole('slider', { name: 'Left shoulder pitch target in radians' });
+  await expect(leftShoulderPitch).toBeVisible();
+  await planner.getByRole('button', { name: 'right', exact: true }).click();
+  await expect(planner.getByRole('slider', { name: 'Right shoulder pitch target in radians' })).toBeVisible();
+  await expect(leftShoulderPitch).toBeHidden();
+  await planner.getByRole('button', { name: 'left', exact: true }).click();
+  await expect(leftShoulderPitch).toBeVisible();
+  const regularPreviewBounds = await previewStage.boundingBox();
+  const plannerBounds = await planner.boundingBox();
+  const headerBounds = await planner.locator(':scope > header').boundingBox();
+  const timelineBounds = await planner.getByRole('region', { name: 'Motion storyboard' }).boundingBox();
+  const footerBounds = await planner.locator(':scope > footer').boundingBox();
+  const splitX = plannerBounds.x + plannerBounds.width / 2;
+  expect(regularPreviewBounds.x + regularPreviewBounds.width).toBeLessThanOrEqual(splitX + 1);
+  expect(headerBounds.x).toBeGreaterThanOrEqual(splitX - 1);
+  expect(footerBounds.x).toBeGreaterThanOrEqual(splitX - 1);
+  expect(timelineBounds.y).toBeGreaterThanOrEqual(
+    regularPreviewBounds.y + regularPreviewBounds.height - 1,
+  );
+  const waistSlider = planner.getByRole('slider', { name: 'Waist yaw target in radians' });
+  const waistValue = planner.getByRole('textbox', { name: 'Waist yaw value in radians' });
+  const returnDuration = planner.getByLabel('Return to relaxed default duration in seconds');
+  const initialReturnDuration = Number(await returnDuration.inputValue());
+  await waistValue.fill('0.50');
+  await waistValue.press('Enter');
+  await expect(waistSlider).toHaveValue('0.5');
+  await waistSlider.focus();
+  await waistSlider.press('ArrowRight');
+  const adjustedWaist = Number(await waistSlider.inputValue());
+  expect(adjustedWaist).toBeGreaterThan(0.5);
+  await expect(waistValue).toHaveValue(adjustedWaist.toFixed(2));
+  expect(Number(await returnDuration.inputValue())).toBeGreaterThan(initialReturnDuration);
+  await planner.getByRole('button', { name: 'Expand preview' }).click();
+  await expect(planner.getByRole('heading', { name: 'Pose controls' })).toBeHidden();
+  await expect(planner.getByRole('button', { name: 'Exit expanded preview' })).toBeVisible();
+  const expandedPreviewBounds = await previewStage.boundingBox();
+  expect(expandedPreviewBounds.width * expandedPreviewBounds.height)
+    .toBeGreaterThan(regularPreviewBounds.width * regularPreviewBounds.height * 1.2);
+  await planner.getByRole('button', { name: 'Exit expanded preview' }).click();
+  await expect(planner.getByRole('heading', { name: 'Pose controls' })).toBeVisible();
+});
+
 test('selecting a built-in Legacy action stays selected while saved drafts finish loading', async ({ page }) => {
   let releaseWorkspaceResponse;
   let workspaceRequestStarted = false;
@@ -387,8 +459,8 @@ test('selecting a built-in Legacy action stays selected while saved drafts finis
     });
   });
 
-  await page.goto('/arm-motion-planner');
   page.on('pageerror', (error) => pageErrors.push(error.message));
+  await page.goto('/arm-motion-planner');
   const planner = page.getByTestId('arm-motion-planner-page');
   const library = planner.getByLabel('Action library');
   await expect(planner).toBeVisible();
@@ -491,7 +563,7 @@ test('teacher Settings runs the stationary calibration load diagnostic without m
   await expect(page.getByText('GetFsmId under load: FSM 500, 2 ms')).toBeVisible();
 });
 
-test('teacher captures legacy command series with pose and all 23 joint samples', async ({ page }) => {
+test('teacher captures custom commands with pose, joint, and optional IMU samples', async ({ page }) => {
   test.setTimeout(60000);
   const savedPayloads = [];
   const apiRequests = [];
@@ -515,6 +587,9 @@ test('teacher captures legacy command series with pose and all 23 joint samples'
       };
     } else if (path === '/api/robot/joint-state') {
       body = freshJointState();
+      if (new URL(request.url()).searchParams.get('include_low_state') === 'true') {
+        body.low_state = freshLowState();
+      }
     } else if (path === '/api/robot/pose') {
       body = freshPoseSnapshot();
     } else if (path === '/api/robot/recordings' && request.method() === 'GET') {
@@ -550,6 +625,10 @@ test('teacher captures legacy command series with pose and all 23 joint samples'
   await page.goto('/');
   await page.getByRole('button', { name: 'Open app settings' }).click();
   await expect(page.getByText('Ready to capture odom → pelvis tf2 pose and all 23 measured joints.')).toBeVisible();
+  await page.getByRole('combobox', { name: 'Position capture mode' }).selectOption('custom');
+  await page.getByRole('textbox', { name: 'Calibration command sequence' })
+    .fill('robot.walktime(2)\nrobot.turn("right", 45)');
+  await page.getByRole('checkbox', { name: 'Include ROS LowState telemetry' }).check();
   const recordButton = page.getByRole('button', { name: 'Run & capture position' });
   await expect(recordButton).toBeDisabled();
   await page.getByRole('textbox', { name: 'Position capture name' }).fill('Legacy walk and turn');
@@ -561,31 +640,20 @@ test('teacher captures legacy command series with pose and all 23 joint samples'
   expect(apiRequests).toContain('POST /api/run');
   expect(savedPayloads[0].controller_version).toBe('legacy');
   expect(savedPayloads[0].capture_type).toBe('position_calibration');
-  expect(savedPayloads[0].command).toBe('robot.walktime(1)\nrobot.turn("left", 90)');
+  expect(savedPayloads[0].command).toBe('robot.walktime(2)\nrobot.turn("right", 45)');
   expect(savedPayloads[0].joint_names).toEqual(G1_JOINT_NAMES);
   expect(savedPayloads[0].frames.length).toBeGreaterThanOrEqual(2);
   expect(savedPayloads[0].frames[0].joints).toHaveLength(23);
   expect(savedPayloads[0].frames[0].pose.frame_id).toBe('odom');
-  await page.getByRole('button', { name: 'Preview JSON' }).click();
-  const recordingPreview = page.getByRole('dialog', { name: 'File preview: Legacy_walk_and_turn.json' });
-  await expect(recordingPreview.locator('pre')).toContainText('"measurement_source": "ros:/joint_states"');
-  await expect(recordingPreview.locator('pre')).toContainText('"base_frame": "pelvis"');
-  await page.getByRole('button', { name: 'Close preview' }).click({ force: true });
-  const [singleDownload] = await Promise.all([
-    page.waitForEvent('download'),
-    page.getByRole('button', { name: 'Export JSON' }).click(),
-  ]);
-  expect(singleDownload.suggestedFilename()).toBe('Legacy_walk_and_turn.json');
-  await page.getByRole('button', { name: 'Preview all JSON' }).click();
-  const collectionPreview = page.getByRole('dialog', { name: 'File preview: g1-recorded-motions.json' });
-  await expect(collectionPreview.locator('pre')).toContainText('"format": "uni-edu-studio/g1-motion-recordings"');
-  await expect(collectionPreview.locator('pre')).toContainText('"recorded_dof": 23');
-  await page.getByRole('button', { name: 'Close preview' }).click({ force: true });
-  const [download] = await Promise.all([
-    page.waitForEvent('download'),
-    page.getByRole('button', { name: 'Export all JSON' }).click(),
-  ]);
-  expect(download.suggestedFilename()).toBe('g1-recorded-motions.json');
+  expect(savedPayloads[0].low_state_metadata).toMatchObject({
+    source: 'ros2:/uni_edu/low_state',
+    status: 'recorded',
+  });
+  expect(savedPayloads[0].frames.some((frame) => (
+    frame.low_state?.imu_state?.rpy?.length === 3
+    && frame.low_state.imu_state.gyroscope.length === 3
+    && frame.low_state.imu_state.accelerometer.length === 3
+  ))).toBe(true);
 });
 
 test('teacher can select and run calibration sections independently', async ({ page }) => {

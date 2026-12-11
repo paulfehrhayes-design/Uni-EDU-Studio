@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import { buildLegacyArmMotionWorkspaces } from './legacyArmMotionMappings.js';
-import { G1_ARM_JOINT_NAMES, validateArmMotionWorkspace } from './g1ArmTrajectory.js';
-import { G1_ARM_ELBOW_CLEARANCE_RANGE_RAD } from './g1ArmKinematics.js';
+import {
+  G1_ARM_JOINT_NAMES,
+  getArmMotionSafetyDiagnostics,
+  validateArmMotionWorkspace,
+} from './g1ArmTrajectory.js';
 
 const collection = JSON.parse(fs.readFileSync(
   new URL('../../g1-recorded-motions.json', import.meta.url),
@@ -31,13 +34,14 @@ test('maps each Legacy capture and creates a flipped draft without changing reco
     clapRecording.frames[4].time_s - clapRecording.frames[3].time_s,
   );
   const rightElbowIndex = clapRecording.joint_names.indexOf('right_elbow_joint');
-  assert.equal(clap.keyframes[9].target_rad[8], G1_ARM_ELBOW_CLEARANCE_RANGE_RAD[0]);
-  assert.equal(clapRecording.frames[9].positions_rad[rightElbowIndex], 0.22);
-  assert.ok(clap.catalog_source.safety_adjustments.elbow_keyframes > 0);
-  assert.throws(
-    () => validateArmMotionWorkspace(clap),
-    /self-collision and clearance check/,
+  const waistYawIndex = clapRecording.joint_names.indexOf('waist_yaw_joint');
+  assert.equal(clap.keyframes[9].target_rad[8], clapRecording.frames[9].positions_rad[rightElbowIndex]);
+  assert.equal(clap.keyframes[9].waist_yaw_rad, clapRecording.frames[9].positions_rad[waistYawIndex]);
+  assert.equal(
+    flippedClap.keyframes[9].waist_yaw_rad,
+    -clapRecording.frames[9].positions_rad[waistYawIndex],
   );
+  assert.doesNotThrow(() => validateArmMotionWorkspace(clap));
   assert.deepEqual(
     flippedClap.keyframes[4].target_rad,
     [
@@ -77,4 +81,20 @@ test('rejects unsupported recorded-motion collections with a clear error', () =>
     () => buildLegacyArmMotionWorkspaces({ ...collection, robot_model: 'unsupported' }),
     /supported Legacy G1/,
   );
+});
+
+test('reports every unsafe Legacy frame and the joints involved', () => {
+  const xray = buildLegacyArmMotionWorkspaces(collection)
+    .find((workspace) => workspace.name === 'X-ray then Release Legacy');
+  const diagnostics = getArmMotionSafetyDiagnostics(xray);
+  const firstUnsafeFrame = diagnostics[12];
+
+  assert.deepEqual(
+    firstUnsafeFrame.poseCollisionJointIndexes.map((index) => G1_ARM_JOINT_NAMES[index]),
+    ['left_wrist_roll_joint', 'right_shoulder_yaw_joint', 'right_elbow_joint'],
+  );
+  assert.ok(firstUnsafeFrame.transitionCollisionJointIndexes.length > 0);
+  assert.ok(diagnostics.slice(12).some(({ poseCollisionJointIndexes }) => (
+    poseCollisionJointIndexes.length > 0
+  )));
 });

@@ -15,10 +15,14 @@ try:
         G1ArmSdkController,
         G1ArmSdkError,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
+        WAIST_YAW_JOINT_LIMITS,
+        WAIST_YAW_JOINT_NAME,
+        WAIST_YAW_MOTOR_INDEX,
         create_unitree_g1_arm_sdk,
         is_arm_target_collision_free,
         validate_arm_target,
         validate_arm_transition_collision_free,
+        validate_waist_yaw_target,
     )
 except ImportError:
     from g1_arm_sdk import (
@@ -30,10 +34,14 @@ except ImportError:
         G1ArmSdkController,
         G1ArmSdkError,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
+        WAIST_YAW_JOINT_LIMITS,
+        WAIST_YAW_JOINT_NAME,
+        WAIST_YAW_MOTOR_INDEX,
         create_unitree_g1_arm_sdk,
         is_arm_target_collision_free,
         validate_arm_target,
         validate_arm_transition_collision_free,
+        validate_waist_yaw_target,
     )
 
 
@@ -106,7 +114,9 @@ class G1ArmSdkTests(unittest.TestCase):
         with self.assertRaisesRegex(G1ArmSdkError, "between"):
             validate_arm_target(target)
         target = [0.0, 0.0, 0.0, -0.9, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0]
-        with self.assertRaisesRegex(G1ArmSdkError, "self-collision"):
+        self.assertEqual(validate_arm_target(target), tuple(target))
+        target[3] = ARM_JOINT_LIMITS[3][0] - 0.1
+        with self.assertRaisesRegex(G1ArmSdkError, "between"):
             validate_arm_target(target)
 
     def test_self_collision_guard_rejects_body_intersection_and_keeps_default_clear(self):
@@ -118,18 +128,28 @@ class G1ArmSdkTests(unittest.TestCase):
 
     def test_self_collision_guard_rejects_paths_between_safe_endpoint_poses(self):
         from_target = [
-            0.8349225622905807, 0.8612893787439557, -1.043680551849345, 0.6674618576008682, 1.8071769827805184,
-            1.00521565493214, -1.104688732782382, -0.19674352474834533, 0.7929403376275612, 0.16837002746003904,
+            -2.6387624205835163, -0.16749841105891394, -2.567105369204655, -0.2859221752244049, 0.6076342563331125,
+            0.6918672302784401, -0.5308308464521543, -1.0842750067776068, -0.8441541478503496, -0.011344014201313257,
         ]
         to_target = [
-            -0.0463577180796908, 0.32466801507888343, -0.6929878416684884, 0.2947975628657371, 0.9332957954055283,
-            -0.7912186634806155, -0.8966441667998074, 1.167165174795178, 0.7384714788306846, 0.5239724809010093,
+            1.503431018451229, -0.26484359332593166, 0.5955426988005637, -0.636460356770549, -0.1646409305557608,
+            -1.4100507802190259, 0.39235709491185844, -0.21459447645116603, -0.961234364756383, 0.2916788547672331,
         ]
 
         self.assertTrue(is_arm_target_collision_free(from_target))
         self.assertTrue(is_arm_target_collision_free(to_target))
         with self.assertRaisesRegex(G1ArmSdkError, "transition passes through"):
             validate_arm_transition_collision_free(from_target, to_target)
+
+    def test_intentional_legacy_hand_contact_is_not_treated_as_an_arm_collision(self):
+        clap_pose = [
+            -0.06531402468681335, 0.022782012820243835, -0.3835311532020569,
+            -0.4140309989452362, -0.8966357707977295,
+            -0.12307799607515335, -0.04254399985074997, 0.46806788444519043,
+            -0.5127930045127869, -1.5092933177947998,
+        ]
+
+        self.assertTrue(is_arm_target_collision_free(clap_pose, 0.0009776083752512932))
 
     def test_arm_sdk_limits_match_the_bundled_g1_23dof_urdf(self):
         urdf_path = Path(__file__).resolve().parent.parent / "g1_23dof.urdf.txt"
@@ -148,6 +168,37 @@ class G1ArmSdkTests(unittest.TestCase):
             tuple(urdf_limits[name] for name in ARM_JOINT_NAMES),
             ARM_JOINT_LIMITS,
         )
+        waist_joint = next(
+            joint for joint in root.findall("joint")
+            if joint.attrib.get("name") == WAIST_YAW_JOINT_NAME
+        )
+        self.assertEqual(
+            (
+                float(waist_joint.find("limit").attrib["lower"]),
+                float(waist_joint.find("limit").attrib["upper"]),
+            ),
+            WAIST_YAW_JOINT_LIMITS,
+        )
+
+    def test_waist_yaw_target_is_validated_and_published_with_arm_motion(self):
+        controller, publisher = self.make_controller()
+        target = [0.0, 0.0, 0.0, 0.87, 0.0, 0.0, 0.0, 0.0, 0.87, 0.0]
+        self.assertEqual(validate_waist_yaw_target(0.4), 0.4)
+        with self.assertRaisesRegex(G1ArmSdkError, "between"):
+            validate_waist_yaw_target(WAIST_YAW_JOINT_LIMITS[1] + 0.1)
+
+        controller.move_to(target, waist_yaw_rad=0.4)
+
+        waist_commands = [
+            message.motor_cmd[WAIST_YAW_MOTOR_INDEX]
+            for message in publisher.messages
+        ]
+        self.assertEqual(waist_commands[-1].q, 0.4)
+        self.assertEqual(waist_commands[-1].kp, 60.0)
+        self.assertTrue(all(
+            abs(current.q - previous.q) <= MAX_JOINT_SPEED_RAD_PER_SECOND * CONTROL_PERIOD_SECONDS + 1e-6
+            for previous, current in zip(waist_commands, waist_commands[1:])
+        ))
 
     def test_publishes_only_arm_motors_and_uses_enable_weight_sentinel(self):
         controller, publisher = self.make_controller()

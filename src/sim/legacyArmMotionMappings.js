@@ -7,7 +7,6 @@ import {
   G1_ARM_JOINT_NAMES,
 } from './g1ArmTrajectory.js';
 import {
-  G1_ARM_ELBOW_CLEARANCE_RANGE_RAD,
   mirrorG1ArmTargetAcrossBody,
 } from './g1ArmKinematics.js';
 
@@ -23,7 +22,7 @@ function getRecordingAction(recording) {
   return actions.length === 1 ? actions[0] : null;
 }
 
-function getArmTargets(recording, jointIndexes) {
+function getArmTargets(recording, jointIndexes, waistJointIndex) {
   const frames = recording.frames;
   if (!Array.isArray(frames) || frames.length < 2 || frames.length > ARM_MAX_KEYFRAMES) {
     throw new Error('Each Legacy recording must contain 2 to 128 samples.');
@@ -36,6 +35,7 @@ function getArmTargets(recording, jointIndexes) {
       || frame.time_s <= previousTime
       || !Array.isArray(frame.positions_rad)
       || jointIndexes.some((jointIndex) => !Number.isFinite(frame.positions_rad[jointIndex]))
+      || (waistJointIndex >= 0 && !Number.isFinite(frame.positions_rad[waistJointIndex]))
     ) {
       throw new Error(`Recorded sample ${frameIndex + 1} has invalid time or arm positions.`);
     }
@@ -46,6 +46,9 @@ function getArmTargets(recording, jointIndexes) {
     return {
       time: frame.time_s,
       target: jointIndexes.map((jointIndex) => frame.positions_rad[jointIndex]),
+      ...(waistJointIndex >= 0
+        ? { waist_yaw_rad: frame.positions_rad[waistJointIndex] }
+        : {}),
     };
   });
 }
@@ -57,45 +60,40 @@ function makeWorkspace(recording, targets, motionType, flipped, sourceIndex) {
     ? [targets.reduce((farthest, sample) => {
       const sampleDelta = Math.max(...sample.target.map(
         (position, index) => Math.abs(position - targets[0].target[index]),
-      ));
+      ), Math.abs((sample.waist_yaw_rad ?? 0) - (targets[0].waist_yaw_rad ?? 0)));
       const farthestDelta = Math.max(...farthest.target.map(
         (position, index) => Math.abs(position - targets[0].target[index]),
-      ));
+      ), Math.abs((farthest.waist_yaw_rad ?? 0) - (targets[0].waist_yaw_rad ?? 0)));
       return sampleDelta > farthestDelta ? sample : farthest;
     })]
     : targets;
-  let adjustedElbowKeyframeCount = 0;
   const keyframes = keyframeSamples.map((sample, index) => {
     const target = flipped ? mirrorG1ArmTargetAcrossBody(sample.target) : [...sample.target];
-    const [minimumElbow, maximumElbow] = G1_ARM_ELBOW_CLEARANCE_RANGE_RAD;
-    let adjustedElbow = false;
-    for (const jointIndex of [3, 8]) {
-      const bounded = Math.min(maximumElbow, Math.max(minimumElbow, target[jointIndex]));
-      if (bounded !== target[jointIndex]) {
-        target[jointIndex] = bounded;
-        adjustedElbow = true;
-      }
-    }
-    if (adjustedElbow) adjustedElbowKeyframeCount += 1;
+    const waistYaw = Number.isFinite(sample.waist_yaw_rad)
+      ? sample.waist_yaw_rad * (flipped ? -1 : 1)
+      : undefined;
     return {
       id: `keyframe-${sourceIndex}-${direction}-${index + 1}`,
       target_rad: target,
+      ...(waistYaw === undefined ? {} : { waist_yaw_rad: waistYaw }),
       hold_seconds: 0,
     };
   });
   const transitions = keyframes.map((frame, index) => {
     const from = index === 0 ? DEFAULT_ARM_POSE_RAD : keyframes[index - 1].target_rad;
+    const fromWaistYaw = index === 0 ? 0 : keyframes[index - 1].waist_yaw_rad ?? 0;
+    const toWaistYaw = frame.waist_yaw_rad ?? 0;
     const sourceDuration = motionType === 'pose'
       ? keyframeSamples[index].time
       : keyframeSamples[index].time - (keyframeSamples[index - 1]?.time ?? 0);
     const maximumDelta = Math.max(...frame.target_rad.map(
       (position, jointIndex) => Math.abs(position - from[jointIndex]),
-    ));
+    ), Math.abs(toWaistYaw - fromWaistYaw));
     const duration = motionType === 'pose'
       ? Math.max(ARM_CONTROL_PERIOD_SECONDS, sourceDuration, maximumDelta / 30)
       : index === 0
         ? Math.max(ARM_CONTROL_PERIOD_SECONDS, maximumDelta / 30)
-        : sourceDuration;
+        : Math.max(sourceDuration, maximumDelta / 30);
     return {
       id: `transition-${sourceIndex}-${direction}-${index + 1}`,
       from_keyframe_id: index === 0 ? null : keyframes[index - 1].id,
@@ -106,7 +104,7 @@ function makeWorkspace(recording, targets, motionType, flipped, sourceIndex) {
   const lastTarget = keyframes.at(-1).target_rad;
   const returnDelta = Math.max(...lastTarget.map(
     (position, index) => Math.abs(position - DEFAULT_ARM_POSE_RAD[index]),
-  ));
+  ), Math.abs(keyframes.at(-1).waist_yaw_rad ?? 0));
   return {
     schema_version: ARM_TRAJECTORY_SCHEMA_VERSION,
     id: `legacy-${createId(recording.name)}-${direction}`,
@@ -114,14 +112,6 @@ function makeWorkspace(recording, targets, motionType, flipped, sourceIndex) {
     catalog_source: {
       id: `legacy-${createId(recording.name)}-${direction}`,
       label: `Legacy recording · ${recording.name}${flipped ? ' · flipped' : ''}`,
-      ...(adjustedElbowKeyframeCount > 0
-        ? {
-          safety_adjustments: {
-            elbow_keyframes: adjustedElbowKeyframeCount,
-            elbow_range_rad: [...G1_ARM_ELBOW_CLEARANCE_RANGE_RAD],
-          },
-        }
-        : {}),
     },
     trajectory_profile: 'recorded_linear',
     motion_type: motionType,
@@ -174,7 +164,11 @@ export function buildLegacyArmMotionWorkspaces(collection) {
     if (jointIndexes.some((jointIndex) => jointIndex < 0)) {
       throw new Error(`Legacy recording "${recording.name}" is missing a G1 arm joint.`);
     }
-    const targets = getArmTargets(recording, jointIndexes);
+    const targets = getArmTargets(
+      recording,
+      jointIndexes,
+      recording.joint_names.indexOf('waist_yaw_joint'),
+    );
     const action = getRecordingAction(recording);
     const motionType = action && holdPresets.has(action) ? 'pose' : 'gesture';
     workspaces.push(

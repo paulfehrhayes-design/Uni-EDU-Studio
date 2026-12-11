@@ -1,5 +1,7 @@
-import { G1_ARM_JOINT_LIMITS } from './g1ArmJointLimits.js';
+import { G1_ARM_JOINT_LIMITS, G1_WAIST_YAW_LIMITS } from './g1ArmJointLimits.js';
 import {
+  getG1ArmTargetCollisionJointIndexes,
+  getG1ArmTransitionCollisionJointIndexes,
   isG1ArmTargetCollisionFree,
   isG1ArmTransitionCollisionFree,
 } from './g1ArmKinematics.js';
@@ -55,13 +57,45 @@ function isValidTarget(target) {
   return hasValidJointPositions(target) && isG1ArmTargetCollisionFree(target);
 }
 
-export function minimumArmTransitionSeconds(from, to, profile = 'recorded_linear') {
-  if (!isValidTarget(from) || !isValidTarget(to)) {
+function maximumMotionDelta(from, to, fromWaistYawRad = 0, toWaistYawRad = 0) {
+  return Math.max(
+    ...from.map((position, index) => Math.abs(to[index] - position)),
+    Math.abs(toWaistYawRad - fromWaistYawRad),
+  );
+}
+
+function waistYawIsValid(value) {
+  return Number.isFinite(value)
+    && value >= G1_WAIST_YAW_LIMITS[0]
+    && value <= G1_WAIST_YAW_LIMITS[1];
+}
+
+function workspaceUsesWaist(workspace) {
+  return workspace.keyframes.some((frame) => Number.isFinite(frame.waist_yaw_rad));
+}
+
+export function maximumArmMotionDelta(from, to, fromWaistYawRad = 0, toWaistYawRad = 0) {
+  if (!hasValidJointPositions(from) || !hasValidJointPositions(to)
+      || !waistYawIsValid(fromWaistYawRad) || !waistYawIsValid(toWaistYawRad)) {
+    throw new Error('Both poses must contain valid arm and waist joint angles.');
+  }
+  return maximumMotionDelta(from, to, fromWaistYawRad, toWaistYawRad);
+}
+
+export function minimumArmTransitionSeconds(
+  from,
+  to,
+  profile = 'recorded_linear',
+  fromWaistYawRad = 0,
+  toWaistYawRad = 0,
+) {
+  if (!hasValidJointPositions(from) || !hasValidJointPositions(to)) {
     throw new Error('Both arm poses must contain ten joint angles within the G1 limits.');
   }
-  const maximumJointDelta = Math.max(...from.map((position, index) => (
-    Math.abs(to[index] - position)
-  )));
+  if (!waistYawIsValid(fromWaistYawRad) || !waistYawIsValid(toWaistYawRad)) {
+    throw new Error('Waist yaw must be within the G1 joint limits.');
+  }
+  const maximumJointDelta = maximumMotionDelta(from, to, fromWaistYawRad, toWaistYawRad);
   const speedMultiplier = peakSpeedMultiplier(profile);
   return Math.max(
     ARM_CONTROL_PERIOD_SECONDS,
@@ -76,21 +110,34 @@ export function maximumArmJointDelta(from, to) {
   return Math.max(...from.map((position, index) => Math.abs(to[index] - position)));
 }
 
-export function defaultArmTransitionSeconds(from, to, profile = 'recorded_linear') {
+export function defaultArmTransitionSeconds(
+  from,
+  to,
+  profile = 'recorded_linear',
+  fromWaistYawRad = 0,
+  toWaistYawRad = 0,
+) {
   return Math.max(
     ARM_CONTROL_PERIOD_SECONDS,
-    (maximumArmJointDelta(from, to) * peakSpeedMultiplier(profile))
+    (maximumArmMotionDelta(from, to, fromWaistYawRad, toWaistYawRad) * peakSpeedMultiplier(profile))
       / ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
   );
 }
 
-export function armTransitionDurationForSpeed(from, to, speed, profile = 'recorded_linear') {
+export function armTransitionDurationForSpeed(
+  from,
+  to,
+  speed,
+  profile = 'recorded_linear',
+  fromWaistYawRad = 0,
+  toWaistYawRad = 0,
+) {
   if (!Number.isFinite(speed) || speed <= 0 || speed > ARM_MAX_JOINT_SPEED_RAD_PER_SECOND) {
     throw new Error(`Arm transition speed must be above 0 and no greater than ${ARM_MAX_JOINT_SPEED_RAD_PER_SECOND} rad/s.`);
   }
   const duration = Math.max(
     ARM_CONTROL_PERIOD_SECONDS,
-    (maximumArmJointDelta(from, to) * peakSpeedMultiplier(profile)) / speed,
+    (maximumArmMotionDelta(from, to, fromWaistYawRad, toWaistYawRad) * peakSpeedMultiplier(profile)) / speed,
   );
   if (duration > 3600) {
     throw new Error('That speed would require a transition longer than 3600 seconds.');
@@ -98,11 +145,18 @@ export function armTransitionDurationForSpeed(from, to, speed, profile = 'record
   return duration;
 }
 
-export function armTransitionSpeedForDuration(from, to, duration, profile = 'recorded_linear') {
+export function armTransitionSpeedForDuration(
+  from,
+  to,
+  duration,
+  profile = 'recorded_linear',
+  fromWaistYawRad = 0,
+  toWaistYawRad = 0,
+) {
   if (!Number.isFinite(duration) || duration <= 0) {
     throw new Error('Arm transition duration must be positive.');
   }
-  const maximumJointDelta = maximumArmJointDelta(from, to);
+  const maximumJointDelta = maximumArmMotionDelta(from, to, fromWaistYawRad, toWaistYawRad);
   return maximumJointDelta === 0
     ? 0
     : Math.min(
@@ -118,6 +172,10 @@ export function retimeArmTransitionAtConstantSpeed(
   nextFrom,
   nextTo,
   profile = 'recorded_linear',
+  previousFromWaistYawRad = 0,
+  previousToWaistYawRad = 0,
+  nextFromWaistYawRad = 0,
+  nextToWaistYawRad = 0,
 ) {
   if (!isValidTarget(previousFrom) || !isValidTarget(previousTo)
       || !isValidTarget(nextFrom) || !isValidTarget(nextTo)) {
@@ -128,12 +186,16 @@ export function retimeArmTransitionAtConstantSpeed(
     previousTo,
     previousDuration,
     profile,
+    previousFromWaistYawRad,
+    previousToWaistYawRad,
   );
   return armTransitionDurationForSpeed(
     nextFrom,
     nextTo,
     previousSpeed || ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
     profile,
+    nextFromWaistYawRad,
+    nextToWaistYawRad,
   );
 }
 
@@ -168,11 +230,14 @@ export function getArmMotionTimeline(workspace) {
     };
   });
   const lastTarget = workspace.keyframes.at(-1)?.target_rad || DEFAULT_ARM_POSE_RAD;
+  const lastWaistYawRad = workspace.keyframes.at(-1)?.waist_yaw_rad ?? 0;
+  const hasWaist = workspaceUsesWaist(workspace);
   const returnDuration = workspace.return_transition_seconds
     ?? defaultArmTransitionSeconds(
       lastTarget,
       DEFAULT_ARM_POSE_RAD,
       workspace.trajectory_profile || 'smoothstep',
+      hasWaist ? lastWaistYawRad : 0,
     );
   const returnTransition = {
     start_time_seconds: time,
@@ -190,6 +255,7 @@ export function getArmMotionTimeline(workspace) {
 
 export function getArmMotionFrameAtTime(workspace, time) {
   const timeline = getArmMotionTimeline(workspace);
+  const hasWaist = workspaceUsesWaist(workspace);
   const playbackTime = Math.max(0, Math.min(time, timeline.duration_seconds));
   if (playbackTime > timeline.authored_duration_seconds) {
     const last = workspace.keyframes.at(-1);
@@ -205,6 +271,10 @@ export function getArmMotionFrameAtTime(workspace, time) {
         position + (DEFAULT_ARM_POSE_RAD[index] - position) * amount
       )),
       keyframe_id: null,
+      ...(hasWaist ? {
+        waist_yaw_rad: last.waist_yaw_rad
+          + (0 - last.waist_yaw_rad) * amount,
+      } : {}),
       transition_id: null,
       kind: 'return',
       is_keyframe: false,
@@ -217,6 +287,10 @@ export function getArmMotionFrameAtTime(workspace, time) {
       const previousTarget = index > 0
         ? workspace.keyframes[index - 1].target_rad
         : DEFAULT_ARM_POSE_RAD;
+      const previousWaistYawRad = index > 0
+        ? workspace.keyframes[index - 1].waist_yaw_rad ?? 0
+        : 0;
+      const frameWaistYawRad = frame.waist_yaw_rad ?? 0;
       const duration = transition.duration_seconds;
       const progress = duration > 0
         ? Math.max(0, Math.min(1, (playbackTime - transition.start_time_seconds) / duration))
@@ -228,6 +302,10 @@ export function getArmMotionFrameAtTime(workspace, time) {
         joints_rad: previousTarget.map((position, jointIndex) => (
           position + (frame.target_rad[jointIndex] - position) * amount
         )),
+        ...(hasWaist ? {
+          waist_yaw_rad: previousWaistYawRad
+            + (frameWaistYawRad - previousWaistYawRad) * amount,
+        } : {}),
         keyframe_id: frame.id,
         transition_id: transition.id,
         kind: 'transition',
@@ -238,6 +316,7 @@ export function getArmMotionFrameAtTime(workspace, time) {
       return {
         time: playbackTime,
         joints_rad: [...frame.target_rad],
+        ...(hasWaist ? { waist_yaw_rad: frame.waist_yaw_rad ?? 0 } : {}),
         keyframe_id: frame.id,
         kind: 'hold',
         hold_start_time_seconds: timeline.keyframes[index].arrival_time_seconds,
@@ -248,6 +327,7 @@ export function getArmMotionFrameAtTime(workspace, time) {
   return {
     time: playbackTime,
     joints_rad: [...last.target_rad],
+    ...(hasWaist ? { waist_yaw_rad: last.waist_yaw_rad ?? 0 } : {}),
     keyframe_id: last.id,
     kind: 'keyframe',
     is_keyframe: true,
@@ -280,6 +360,7 @@ export function createArmMotionWorkspace(
     return {
       id: `keyframe-${globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${index}`}`,
       target_rad: [...target],
+      waist_yaw_rad: 0,
       hold_seconds: holdSecondsByTarget[index] ?? 1,
     };
   });
@@ -328,7 +409,13 @@ export function normalizeArmMotionWorkspace(workspace) {
     const durations = keyframes.map((frame, index) => {
       const duration = Math.max(
         workspace.keyframes[index].transition_seconds,
-        minimumArmTransitionSeconds(previousTarget, frame.target_rad, trajectoryProfile),
+        minimumArmTransitionSeconds(
+          previousTarget,
+          frame.target_rad,
+          trajectoryProfile,
+          index > 0 ? keyframes[index - 1].waist_yaw_rad ?? 0 : 0,
+          frame.waist_yaw_rad ?? 0,
+        ),
       );
       previousTarget = frame.target_rad;
       return duration;
@@ -341,7 +428,13 @@ export function normalizeArmMotionWorkspace(workspace) {
       transitions = transitions.map((transition, index) => {
         const duration = Math.max(
           transition.duration_seconds,
-          minimumArmTransitionSeconds(previousTarget, keyframes[index].target_rad, trajectoryProfile),
+          minimumArmTransitionSeconds(
+            previousTarget,
+            keyframes[index].target_rad,
+            trajectoryProfile,
+            index > 0 ? keyframes[index - 1].waist_yaw_rad ?? 0 : 0,
+            keyframes[index].waist_yaw_rad ?? 0,
+          ),
         );
         previousTarget = keyframes[index].target_rad;
         return { ...transition, duration_seconds: duration };
@@ -368,6 +461,7 @@ export function normalizeArmMotionWorkspace(workspace) {
         keyframes.at(-1).target_rad,
         DEFAULT_ARM_POSE_RAD,
         trajectoryProfile,
+        workspaceUsesWaist({ keyframes }) ? keyframes.at(-1).waist_yaw_rad ?? 0 : 0,
       ),
       Number.isFinite(workspace.return_transition_seconds)
         ? workspace.return_transition_seconds
@@ -375,6 +469,7 @@ export function normalizeArmMotionWorkspace(workspace) {
           keyframes.at(-1).target_rad,
           DEFAULT_ARM_POSE_RAD,
           trajectoryProfile,
+          workspaceUsesWaist({ keyframes }) ? keyframes.at(-1).waist_yaw_rad ?? 0 : 0,
         ),
     ),
     keyframes,
@@ -406,6 +501,7 @@ export function validateArmMotionWorkspace(workspace) {
     throw new Error('Arm motion requires one incoming transition for every pose.');
   }
   let previousTarget = DEFAULT_ARM_POSE_RAD;
+  let previousWaistYawRad = 0;
   let previousFrameId = null;
   const keyframeIds = new Set();
   const transitionIds = new Set();
@@ -414,10 +510,19 @@ export function validateArmMotionWorkspace(workspace) {
         || !hasValidJointPositions(frame.target_rad)) {
       throw new Error(`Keyframe ${index + 1} has invalid joint values.`);
     }
-    if (!isG1ArmTargetCollisionFree(frame.target_rad)) {
+    if (frame.waist_yaw_rad !== undefined && !waistYawIsValid(frame.waist_yaw_rad)) {
+      throw new Error(`Keyframe ${index + 1} waist yaw is outside the G1 joint limits.`);
+    }
+    const waistYawRad = frame.waist_yaw_rad ?? 0;
+    if (!isG1ArmTargetCollisionFree(frame.target_rad, waistYawRad)) {
       throw new Error(`Keyframe ${index + 1} fails the arm self-collision and clearance check.`);
     }
-    if (!isG1ArmTransitionCollisionFree(previousTarget, frame.target_rad)) {
+    if (!isG1ArmTransitionCollisionFree(
+      previousTarget,
+      frame.target_rad,
+      previousWaistYawRad,
+      waistYawRad,
+    )) {
       throw new Error(`Keyframe ${index + 1} transition passes through a self-collision.`);
     }
     keyframeIds.add(frame.id);
@@ -436,27 +541,45 @@ export function validateArmMotionWorkspace(workspace) {
         || transition.duration_seconds < 0 || transition.duration_seconds > 3600) {
       throw new Error(`Transition ${index + 1} duration must be between 0 and 3600 seconds.`);
     }
-    const minimum = minimumArmTransitionSeconds(previousTarget, frame.target_rad, trajectoryProfile);
+    const minimum = minimumArmTransitionSeconds(
+      previousTarget,
+      frame.target_rad,
+      trajectoryProfile,
+      previousWaistYawRad,
+      waistYawRad,
+    );
     if (transition.duration_seconds + 1e-9 < minimum) {
       throw new Error(`Transition ${index + 1} is too short; minimum is ${minimum.toFixed(2)} seconds.`);
     }
     previousTarget = frame.target_rad;
+    previousWaistYawRad = waistYawRad;
     previousFrameId = frame.id;
   }
   const isGesture = motionType === 'gesture';
+  const firstWaistYawRad = workspace.keyframes[0].waist_yaw_rad ?? 0;
   if (isGesture && !isG1ArmTransitionCollisionFree(
     previousTarget,
     workspace.keyframes[0].target_rad,
+    previousWaistYawRad,
+    firstWaistYawRad,
   )) {
     throw new Error('The gesture repeat transition passes through a self-collision.');
   }
-  if (!isG1ArmTransitionCollisionFree(previousTarget, DEFAULT_ARM_POSE_RAD)) {
+  const returnWaistYawRad = workspaceUsesWaist(workspace) ? 0 : previousWaistYawRad;
+  if (!isG1ArmTransitionCollisionFree(
+    previousTarget,
+    DEFAULT_ARM_POSE_RAD,
+    previousWaistYawRad,
+    returnWaistYawRad,
+  )) {
     throw new Error('The return transition passes through a self-collision.');
   }
   const returnTransitionMinimum = minimumArmTransitionSeconds(
     previousTarget,
     DEFAULT_ARM_POSE_RAD,
     trajectoryProfile,
+    previousWaistYawRad,
+    returnWaistYawRad,
   );
   if (!Number.isFinite(workspace.return_transition_seconds)
       || workspace.return_transition_seconds < returnTransitionMinimum
@@ -472,14 +595,98 @@ export function validateArmMotionWorkspace(workspace) {
   return workspace;
 }
 
+export function getArmMotionSafetyDiagnostics(workspace) {
+  const keyframes = Array.isArray(workspace?.keyframes) ? workspace.keyframes : [];
+  const motionType = workspace?.motion_type
+    || (keyframes.length === 1 ? 'pose' : 'gesture');
+  const diagnostics = keyframes.map((frame, index) => {
+    const target = frame?.target_rad;
+    const invalidJointIndexes = Array.from({ length: G1_ARM_JOINT_NAMES.length }, (_, jointIndex) => {
+      const position = target?.[jointIndex];
+      const [minimum, maximum] = G1_ARM_JOINT_LIMITS[jointIndex];
+      return !Array.isArray(target)
+        || target.length !== G1_ARM_JOINT_NAMES.length
+        || !Number.isFinite(position)
+        || position < minimum
+        || position > maximum
+        ? jointIndex
+        : -1;
+    }).filter((jointIndex) => jointIndex >= 0);
+    const waistYawRad = frame?.waist_yaw_rad ?? 0;
+    if (frame?.waist_yaw_rad !== undefined && !waistYawIsValid(frame.waist_yaw_rad)) {
+      invalidJointIndexes.push(10);
+    }
+    const previousTarget = index > 0
+      ? keyframes[index - 1]?.target_rad
+      : DEFAULT_ARM_POSE_RAD;
+    const previousWaistYawRad = index > 0 ? keyframes[index - 1]?.waist_yaw_rad ?? 0 : 0;
+    const canCheckTarget = Array.isArray(target)
+      && target.length === G1_ARM_JOINT_NAMES.length
+      && target.every(Number.isFinite);
+    const canCheckTransition = canCheckTarget
+      && Array.isArray(previousTarget)
+      && previousTarget.length === G1_ARM_JOINT_NAMES.length
+      && previousTarget.every(Number.isFinite);
+    return {
+      index,
+      invalidJointIndexes,
+      poseCollisionJointIndexes: canCheckTarget
+        ? getG1ArmTargetCollisionJointIndexes(target, waistYawRad)
+        : [],
+      transitionCollisionJointIndexes: canCheckTransition
+        ? getG1ArmTransitionCollisionJointIndexes(
+          previousTarget,
+          target,
+          previousWaistYawRad,
+          waistYawRad,
+        )
+        : [],
+      repeatCollisionJointIndexes: [],
+      returnCollisionJointIndexes: [],
+    };
+  });
+  const canCheckGesture = motionType === 'gesture'
+    && keyframes.length >= 2
+    && diagnostics.every(({ invalidJointIndexes }) => invalidJointIndexes.length === 0);
+  if (canCheckGesture) {
+    const repeatCollisionJointIndexes = getG1ArmTransitionCollisionJointIndexes(
+      keyframes.at(-1).target_rad,
+      keyframes[0].target_rad,
+      keyframes.at(-1).waist_yaw_rad ?? 0,
+      keyframes[0].waist_yaw_rad ?? 0,
+    );
+    if (repeatCollisionJointIndexes.length) {
+      diagnostics[0].repeatCollisionJointIndexes = repeatCollisionJointIndexes;
+      diagnostics.at(-1).repeatCollisionJointIndexes = repeatCollisionJointIndexes;
+    }
+  }
+  const lastTarget = keyframes.at(-1)?.target_rad;
+  if (
+    keyframes.length
+    && diagnostics.at(-1).invalidJointIndexes.length === 0
+    && Array.isArray(lastTarget)
+    && lastTarget.every(Number.isFinite)
+  ) {
+    diagnostics.at(-1).returnCollisionJointIndexes = getG1ArmTransitionCollisionJointIndexes(
+      lastTarget,
+      DEFAULT_ARM_POSE_RAD,
+      keyframes.at(-1).waist_yaw_rad ?? 0,
+      workspaceUsesWaist({ keyframes }) ? 0 : keyframes.at(-1).waist_yaw_rad ?? 0,
+    );
+  }
+  return diagnostics;
+}
+
 export function buildArmMotionFrames(workspace, { allowUnsafePreview = false } = {}) {
   if (!allowUnsafePreview) validateArmMotionWorkspace(workspace);
   const frames = [];
   let time = 0;
   let previousTarget = [...DEFAULT_ARM_POSE_RAD];
+  let previousWaistYawRad = 0;
   const samplesPerSecond = workspace.preview_sample_hz;
 
-  const appendTransition = (target, duration, keyframeId, transitionId, kind) => {
+  const hasWaist = workspaceUsesWaist(workspace);
+  const appendTransition = (target, targetWaistYawRad, duration, keyframeId, transitionId, kind) => {
     const steps = Math.max(1, Math.ceil(duration * samplesPerSecond));
     for (let step = 1; step <= steps; step += 1) {
       const progress = step / steps;
@@ -489,6 +696,10 @@ export function buildArmMotionFrames(workspace, { allowUnsafePreview = false } =
         joints_rad: previousTarget.map((position, index) => (
           position + (target[index] - position) * amount
         )),
+        ...(hasWaist ? {
+          waist_yaw_rad: previousWaistYawRad
+            + (targetWaistYawRad - previousWaistYawRad) * amount,
+        } : {}),
         keyframe_id: keyframeId,
         transition_id: transitionId,
         kind,
@@ -498,12 +709,14 @@ export function buildArmMotionFrames(workspace, { allowUnsafePreview = false } =
     }
     time += duration;
     previousTarget = [...target];
+    previousWaistYawRad = targetWaistYawRad;
   };
 
   workspace.keyframes.forEach((keyframe, index) => {
     const transition = workspace.transitions[index];
     appendTransition(
       keyframe.target_rad,
+      keyframe.waist_yaw_rad ?? 0,
       transition.duration_seconds,
       keyframe.id,
       transition.id,
@@ -513,6 +726,7 @@ export function buildArmMotionFrames(workspace, { allowUnsafePreview = false } =
       frames.push({
         time: Number((time + keyframe.hold_seconds).toFixed(4)),
         joints_rad: [...keyframe.target_rad],
+        ...(hasWaist ? { waist_yaw_rad: keyframe.waist_yaw_rad ?? 0 } : {}),
         keyframe_id: keyframe.id,
         kind: 'hold',
         hold_start_time_seconds: time,
@@ -523,6 +737,7 @@ export function buildArmMotionFrames(workspace, { allowUnsafePreview = false } =
 
   const returnTransition = getArmMotionTimeline(workspace).return_transition;
   const lastTarget = workspace.keyframes.at(-1).target_rad;
+  const lastWaistYawRad = workspace.keyframes.at(-1).waist_yaw_rad ?? 0;
   const steps = Math.max(1, Math.ceil(
     returnTransition.duration_seconds * samplesPerSecond,
   ));
@@ -537,6 +752,7 @@ export function buildArmMotionFrames(workspace, { allowUnsafePreview = false } =
       joints_rad: lastTarget.map((position, index) => (
         position + (DEFAULT_ARM_POSE_RAD[index] - position) * amount
       )),
+      ...(hasWaist ? { waist_yaw_rad: lastWaistYawRad * (1 - amount) } : {}),
       keyframe_id: null,
       transition_id: null,
       kind: 'return',
@@ -561,7 +777,13 @@ export function promoteArmMotionFrame(workspace, frame) {
   const trajectoryProfile = workspace.trajectory_profile || 'smoothstep';
   let targetDuration = Math.max(
     ARM_CONTROL_PERIOD_SECONDS,
-    minimumArmTransitionSeconds(DEFAULT_ARM_POSE_RAD, frame.joints_rad, trajectoryProfile),
+    minimumArmTransitionSeconds(
+      DEFAULT_ARM_POSE_RAD,
+      frame.joints_rad,
+      trajectoryProfile,
+      0,
+      frame.waist_yaw_rad ?? 0,
+    ),
   );
 
   if (frame.kind === 'hold' && targetIndex >= 0) {
@@ -587,12 +809,14 @@ export function promoteArmMotionFrame(workspace, frame) {
       keyframes.splice(insertAt, 0, {
         id: `keyframe-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
         target_rad: [...frame.joints_rad],
+        ...(Number.isFinite(frame.waist_yaw_rad) ? { waist_yaw_rad: frame.waist_yaw_rad } : {}),
         hold_seconds: remaining,
       });
     } else {
       keyframes.push({
         id: `keyframe-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
         target_rad: [...frame.joints_rad],
+        ...(Number.isFinite(frame.waist_yaw_rad) ? { waist_yaw_rad: frame.waist_yaw_rad } : {}),
         hold_seconds: remaining,
       });
     }
@@ -611,12 +835,16 @@ export function promoteArmMotionFrame(workspace, frame) {
       previous.target_rad,
       frame.joints_rad,
       trajectoryProfile,
+      previous.waist_yaw_rad ?? 0,
+      frame.waist_yaw_rad ?? 0,
     );
     const minimumOutgoing = destination
       ? minimumArmTransitionSeconds(
         frame.joints_rad,
         destination.target_rad,
         trajectoryProfile,
+        frame.waist_yaw_rad ?? 0,
+        destination.waist_yaw_rad ?? 0,
       )
       : 0;
     const originalDuration = durations[insertAt] ?? 0;
@@ -637,6 +865,7 @@ export function promoteArmMotionFrame(workspace, frame) {
     const newFrame = {
       id: `keyframe-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`,
       target_rad: [...frame.joints_rad],
+      ...(Number.isFinite(frame.waist_yaw_rad) ? { waist_yaw_rad: frame.waist_yaw_rad } : {}),
       hold_seconds: 1,
     };
     keyframes.splice(insertAt, 0, newFrame);
@@ -666,11 +895,15 @@ export function createRobotTrajectoryTargets(workspace) {
   const trajectoryProfile = workspace.trajectory_profile || 'smoothstep';
   const targets = [];
   let previousTarget = [...DEFAULT_ARM_POSE_RAD];
+  let previousWaistYawRad = 0;
+  const hasWaist = workspaceUsesWaist(workspace);
   for (const [index, keyframe] of workspace.keyframes.entries()) {
     const minimum = minimumArmTransitionSeconds(
       previousTarget,
       keyframe.target_rad,
       trajectoryProfile,
+      previousWaistYawRad,
+      keyframe.waist_yaw_rad ?? 0,
     );
     const transition = workspace.transitions[index];
     if (transition.duration_seconds + 1e-9 < minimum) {
@@ -678,6 +911,7 @@ export function createRobotTrajectoryTargets(workspace) {
     }
     targets.push({
       target_rad: [...keyframe.target_rad],
+      ...(hasWaist ? { waist_yaw_rad: keyframe.waist_yaw_rad ?? 0 } : {}),
       transition_seconds: transition.duration_seconds,
       hold_seconds: keyframe.hold_seconds,
       trajectory_profile: trajectoryProfile,
@@ -685,15 +919,19 @@ export function createRobotTrajectoryTargets(workspace) {
       transition_id: transition.id,
     });
     previousTarget = keyframe.target_rad;
+    previousWaistYawRad = keyframe.waist_yaw_rad ?? 0;
   }
   if ((workspace.motion_type || (workspace.keyframes.length === 1 ? 'pose' : 'gesture')) === 'gesture') {
     const firstKeyframe = workspace.keyframes[0];
     targets.push({
       target_rad: [...firstKeyframe.target_rad],
+      ...(hasWaist ? { waist_yaw_rad: firstKeyframe.waist_yaw_rad ?? 0 } : {}),
       transition_seconds: defaultArmTransitionSeconds(
         previousTarget,
         firstKeyframe.target_rad,
         trajectoryProfile,
+        previousWaistYawRad,
+        firstKeyframe.waist_yaw_rad ?? 0,
       ),
       hold_seconds: 0,
       keyframe_id: firstKeyframe.id,
@@ -703,6 +941,7 @@ export function createRobotTrajectoryTargets(workspace) {
   }
   targets.push({
     target_rad: [...DEFAULT_ARM_POSE_RAD],
+    ...(hasWaist ? { waist_yaw_rad: 0 } : {}),
     transition_seconds: workspace.return_transition_seconds,
     trajectory_profile: trajectoryProfile,
     hold_seconds: 0,

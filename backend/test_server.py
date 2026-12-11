@@ -3734,6 +3734,21 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
             server._validate_arm_workspace(workspace)
         self.assertIn("too short", raised.exception.detail)
 
+    def test_workspace_validates_waist_yaw_limits_and_transition_timing(self):
+        workspace = self.workspace()
+        workspace["keyframes"][0]["waist_yaw_rad"] = 0.6
+        workspace["keyframes"][0]["transition_seconds"] = 0.04
+        server._validate_arm_workspace(workspace)
+
+        workspace["keyframes"][0]["transition_seconds"] = 0.01
+        with self.assertRaisesRegex(HTTPException, "too short"):
+            server._validate_arm_workspace(workspace)
+
+        workspace["keyframes"][0]["transition_seconds"] = 0.04
+        workspace["keyframes"][0]["waist_yaw_rad"] = 3.0
+        with self.assertRaisesRegex(HTTPException, "Waist yaw"):
+            server._validate_arm_workspace(workspace)
+
     def test_workspace_validation_rejects_body_intersection_and_colliding_transition(self):
         workspace = self.workspace()
         workspace["keyframes"][0]["target_rad"] = [

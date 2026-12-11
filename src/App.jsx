@@ -34,7 +34,7 @@ import {
   ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
   ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
   DEFAULT_ARM_POSE_RAD,
-  maximumArmJointDelta,
+  maximumArmMotionDelta,
 } from './sim/g1ArmTrajectory.js';
 import { createRobotConnection } from './robot/RobotConnection';
 import TeacherPositionRecorder from './components/TeacherPositionRecorder.jsx';
@@ -3426,22 +3426,31 @@ export default function App() {
         const name = motion.name.replaceAll('%', ' percent ');
         const motionType = workspace.motion_type || (workspace.keyframes.length === 1 ? 'pose' : 'gesture');
         let previousTarget = DEFAULT_ARM_POSE_RAD;
+        let previousWaistYawRad = 0;
         const transitionMinimumSpeed = workspace.keyframes.reduce((minimum, frame) => {
           const nextMinimum = Math.max(
             minimum,
-            maximumArmJointDelta(previousTarget, frame.target_rad) / 3600,
+            maximumArmMotionDelta(
+              previousTarget,
+              frame.target_rad,
+              previousWaistYawRad,
+              frame.waist_yaw_rad ?? 0,
+            ) / 3600,
           );
           previousTarget = frame.target_rad;
+          previousWaistYawRad = frame.waist_yaw_rad ?? 0;
           return nextMinimum;
         }, 0);
         const minimumSpeed = Math.max(
           0.000001,
           transitionMinimumSpeed,
-          maximumArmJointDelta(previousTarget, DEFAULT_ARM_POSE_RAD) / 3600,
+          maximumArmMotionDelta(previousTarget, DEFAULT_ARM_POSE_RAD, previousWaistYawRad, 0) / 3600,
           ...(motionType === 'gesture'
-            ? [maximumArmJointDelta(
+            ? [maximumArmMotionDelta(
               workspace.keyframes.at(-1).target_rad,
               workspace.keyframes[0].target_rad,
+              workspace.keyframes.at(-1).waist_yaw_rad ?? 0,
+              workspace.keyframes[0].waist_yaw_rad ?? 0,
             ) / 3600]
             : []),
         );
