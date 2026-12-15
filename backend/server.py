@@ -39,6 +39,7 @@ try:
         DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
         G1ArmSdkError,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
+        WAIST_YAW_MAX_SPEED_RAD_PER_SECOND,
         validate_arm_target,
         validate_arm_target_collision_free,
         validate_arm_transition_collision_free,
@@ -50,6 +51,7 @@ try:
         connect_robot,
         execute_robot_program,
         execute_approved_arm_workspace,
+        execute_teacher_arm_demo,
         DEFAULT_LOCOMOTION_HEADING_CORRECTION_MODE,
         LOCOMOTION_HEADING_CORRECTION_MODES,
         navigation_set_velocity,
@@ -99,6 +101,7 @@ except ImportError:
         DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
         G1ArmSdkError,
         MAX_JOINT_SPEED_RAD_PER_SECOND,
+        WAIST_YAW_MAX_SPEED_RAD_PER_SECOND,
         validate_arm_target,
         validate_arm_target_collision_free,
         validate_arm_transition_collision_free,
@@ -110,6 +113,7 @@ except ImportError:
         connect_robot,
         execute_robot_program,
         execute_approved_arm_workspace,
+        execute_teacher_arm_demo,
         DEFAULT_LOCOMOTION_HEADING_CORRECTION_MODE,
         LOCOMOTION_HEADING_CORRECTION_MODES,
         navigation_set_velocity,
@@ -299,6 +303,13 @@ class LegacyArmTargetTestRequest(BaseModel):
     transition_seconds: Optional[List[float]] = Field(default=None, min_length=1, max_length=130)
     hold_seconds_by_target: Optional[List[float]] = Field(default=None, min_length=1, max_length=130)
     workspace: Optional[dict] = None
+    include_gesture_repeat: bool = False
+    confirm_robot_stationary: bool
+    confirm_arm_area_clear: bool
+
+
+class TeacherArmDemoRequest(BaseModel):
+    workspace: dict
     confirm_robot_stationary: bool
     confirm_arm_area_clear: bool
 
@@ -314,6 +325,7 @@ class ArmWorkspaceExportRequest(BaseModel):
 
 class ArmMotionApprovalRequest(BaseModel):
     teacher_observation_confirmed: bool
+    accept_sensor_accuracy_differences: bool = False
     observation_notes: str = Field(default="", max_length=1000)
 
 
@@ -2648,6 +2660,7 @@ def list_shared_starter_motions(*, published_only: bool = False) -> list[dict]:
                     "catalog_source": workspace.get("catalog_source"),
                     "keyframes": workspace["keyframes"],
                     "transitions": workspace.get("transitions"),
+                    "return_samples": workspace.get("return_samples", []),
                     "return_transition_seconds": workspace.get("return_transition_seconds"),
                     "ending": workspace["ending"],
                 }
@@ -4452,9 +4465,12 @@ def _normalize_arm_workspace_type(workspace: dict) -> None:
         workspace["motion_type"] = "pose" if isinstance(keyframes, list) and len(keyframes) == 1 else "gesture"
     keyframes = workspace.get("keyframes")
     if isinstance(keyframes, list) and keyframes:
-        final_target = keyframes[-1].get("target_rad") if isinstance(keyframes[-1], dict) else None
+        return_samples = workspace.get("return_samples")
+        final_sample = return_samples[-1] if isinstance(return_samples, list) and return_samples else None
+        final_pose = final_sample if isinstance(final_sample, dict) else keyframes[-1]
+        final_target = final_pose.get("target_rad") if isinstance(final_pose, dict) else None
         if isinstance(final_target, (list, tuple)) and len(final_target) == len(DEFAULT_ARM_POSE_RAD):
-            final_waist_yaw = keyframes[-1].get("waist_yaw_rad", 0) if isinstance(keyframes[-1], dict) else 0
+            final_waist_yaw = final_pose.get("waist_yaw_rad", 0) if isinstance(final_pose, dict) else 0
             waist_delta = abs(float(final_waist_yaw)) if isinstance(final_waist_yaw, (int, float)) else 0.0
             arm_delta = max(
                 abs(float(value) - default_value)
@@ -4462,11 +4478,13 @@ def _normalize_arm_workspace_type(workspace: dict) -> None:
             )
             minimum = max(
                 CONTROL_PERIOD_SECONDS,
-                max(arm_delta, waist_delta) / MAX_JOINT_SPEED_RAD_PER_SECOND,
+                arm_delta / MAX_JOINT_SPEED_RAD_PER_SECOND,
+                waist_delta / WAIST_YAW_MAX_SPEED_RAD_PER_SECOND,
             )
             default_duration = max(
                 CONTROL_PERIOD_SECONDS,
-                max(arm_delta, waist_delta) * peak_speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+                arm_delta * peak_speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+                waist_delta * peak_speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
             )
             current = workspace.get("return_transition_seconds")
             if current is None:
@@ -4509,12 +4527,22 @@ def _validate_arm_workspace(workspace: dict) -> None:
         raise HTTPException(status_code=400, detail="A pose must contain exactly one target position.")
     if motion_type == "gesture" and len(keyframes) < 2:
         raise HTTPException(status_code=400, detail="A gesture must contain at least two target positions.")
+    return_samples = workspace.get("return_samples", [])
+    if not isinstance(return_samples, list) or len(return_samples) > 128:
+        raise HTTPException(status_code=400, detail="Arm recorded return must contain no more than 128 samples.")
+    if len(keyframes) + len(return_samples) + 1 > 130:
+        raise HTTPException(status_code=400, detail="Arm motion exceeds the 130-target physical test limit.")
+    return_source = (
+        return_samples[-1]
+        if return_samples and isinstance(return_samples[-1], dict)
+        else keyframes[-1]
+    )
     return_duration = workspace.get("return_transition_seconds")
     if return_duration is None:
-        final_target = keyframes[-1].get("target_rad")
+        final_target = return_source.get("target_rad")
         try:
             final_target = validate_arm_target(final_target)
-            final_waist_yaw = validate_waist_yaw_target(keyframes[-1].get("waist_yaw_rad")) or 0.0
+            final_waist_yaw = validate_waist_yaw_target(return_source.get("waist_yaw_rad")) or 0.0
         except Exception as error:
             raise HTTPException(status_code=400, detail=f"Arm return target: {error}") from error
         return_duration = max(
@@ -4598,19 +4626,18 @@ def _validate_arm_workspace(workspace: dict) -> None:
             or not math.isfinite(float(hold)) or not 0 <= float(hold) <= 3600
         ):
             raise HTTPException(status_code=400, detail=f"Arm keyframe {index + 1} hold duration is invalid.")
-        maximum_delta = max(
-            max(
-                abs(target[joint_index] - previous_target[joint_index])
-                for joint_index in range(len(ARM_JOINT_NAMES))
-            ),
-            abs((waist_yaw or 0.0) - previous_waist_yaw),
+        maximum_arm_delta = max(
+            abs(target[joint_index] - previous_target[joint_index])
+            for joint_index in range(len(ARM_JOINT_NAMES))
         )
+        waist_delta = abs((waist_yaw or 0.0) - previous_waist_yaw)
         minimum = (
             max(
                 CONTROL_PERIOD_SECONDS,
-                maximum_delta * peak_speed_multiplier / MAX_JOINT_SPEED_RAD_PER_SECOND,
+                maximum_arm_delta * peak_speed_multiplier / MAX_JOINT_SPEED_RAD_PER_SECOND,
+                waist_delta * peak_speed_multiplier / WAIST_YAW_MAX_SPEED_RAD_PER_SECOND,
             )
-            if maximum_delta > 0
+            if maximum_arm_delta > 0 or waist_delta > 0
             else 0.0
         )
         if float(transition) + 1e-9 < minimum:
@@ -4633,9 +4660,76 @@ def _validate_arm_workspace(workspace: dict) -> None:
                 status_code=400,
                 detail=f"Arm gesture repeat transition: {error}",
             ) from error
+    seen_return_ids = set()
+    for index, sample in enumerate(return_samples):
+        if not isinstance(sample, dict):
+            raise HTTPException(status_code=400, detail=f"Arm recorded return sample {index + 1} is invalid.")
+        sample_id = sample.get("id")
+        if (
+            not isinstance(sample_id, str)
+            or not sample_id
+            or sample_id in seen_ids
+            or sample_id in seen_transition_ids
+            or sample_id in seen_return_ids
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Arm recorded return sample {index + 1} ID is invalid or duplicated.",
+            )
+        try:
+            sample_waist_yaw = validate_waist_yaw_target(sample.get("waist_yaw_rad"))
+            sample_target = validate_arm_target_collision_free(
+                sample.get("target_rad"),
+                sample_waist_yaw,
+            )
+            validate_arm_transition_collision_free(
+                previous_target,
+                sample_target,
+                previous_waist_yaw,
+                sample_waist_yaw,
+            )
+        except Exception as error:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Arm recorded return sample {index + 1}: {error}",
+            ) from error
+        transition = sample.get("transition_seconds")
+        if (
+            isinstance(transition, bool)
+            or not isinstance(transition, (int, float))
+            or not math.isfinite(float(transition))
+            or not 0 < float(transition) <= 3600
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Arm recorded return sample {index + 1} transition duration is invalid.",
+            )
+        maximum_arm_delta = max(
+            abs(sample_target[joint_index] - previous_target[joint_index])
+            for joint_index in range(len(ARM_JOINT_NAMES))
+        )
+        waist_delta = abs((sample_waist_yaw or 0.0) - previous_waist_yaw)
+        minimum = (
+            max(
+                CONTROL_PERIOD_SECONDS,
+                maximum_arm_delta * peak_speed_multiplier / MAX_JOINT_SPEED_RAD_PER_SECOND,
+                waist_delta * peak_speed_multiplier / WAIST_YAW_MAX_SPEED_RAD_PER_SECOND,
+            )
+            if maximum_arm_delta > 0 or waist_delta > 0
+            else 0.0
+        )
+        if float(transition) + 1e-9 < minimum:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Arm recorded return sample {index + 1} is too short; minimum is {minimum:.2f} seconds.",
+            )
+        seen_return_ids.add(sample_id)
+        previous_target = sample_target
+        previous_waist_yaw = sample_waist_yaw or 0.0
     return_waist_yaw = (
         0.0
         if any(frame.get("waist_yaw_rad") is not None for frame in keyframes)
+        or any(sample.get("waist_yaw_rad") is not None for sample in return_samples)
         else previous_waist_yaw
     )
     try:
@@ -4647,16 +4741,15 @@ def _validate_arm_workspace(workspace: dict) -> None:
         )
     except Exception as error:
         raise HTTPException(status_code=400, detail=f"Arm return transition: {error}") from error
-    return_delta = max(
-        max(
-            abs(previous_target[joint_index] - default_value)
-            for joint_index, default_value in enumerate(DEFAULT_ARM_POSE_RAD)
-        ),
-        abs(previous_waist_yaw - return_waist_yaw),
+    return_arm_delta = max(
+        abs(previous_target[joint_index] - default_value)
+        for joint_index, default_value in enumerate(DEFAULT_ARM_POSE_RAD)
     )
+    return_waist_delta = abs(previous_waist_yaw - return_waist_yaw)
     return_minimum = max(
         CONTROL_PERIOD_SECONDS,
-        return_delta * peak_speed_multiplier / MAX_JOINT_SPEED_RAD_PER_SECOND,
+        return_arm_delta * peak_speed_multiplier / MAX_JOINT_SPEED_RAD_PER_SECOND,
+        return_waist_delta * peak_speed_multiplier / WAIST_YAW_MAX_SPEED_RAD_PER_SECOND,
     )
     if float(return_duration) + 1e-9 < return_minimum:
         raise HTTPException(
@@ -4680,13 +4773,23 @@ def _validate_arm_workspace(workspace: dict) -> None:
         raise HTTPException(status_code=400, detail="Passing arm test evidence must meet the measured threshold.")
     if lifecycle["test_status"] == "failed" and evidence.get("passed_threshold") is not False:
         raise HTTPException(status_code=400, detail="Failed arm test evidence must record a threshold failure.")
-    if lifecycle["approved"] and lifecycle["test_status"] != "passed":
-        raise HTTPException(status_code=400, detail="Arm workspace approval requires a passed physical test.")
+    teacher_review = lifecycle.get("teacher_review")
+    accepted_sensor_differences = (
+        lifecycle["test_status"] == "failed"
+        and evidence.get("passed_threshold") is False
+        and isinstance(teacher_review, dict)
+        and teacher_review.get("accepted_sensor_accuracy_differences") is True
+    )
+    if lifecycle["approved"] and lifecycle["test_status"] != "passed" and not accepted_sensor_differences:
+        raise HTTPException(
+            status_code=400,
+            detail="Arm workspace approval requires a passing test or explicit teacher acceptance of sensor differences.",
+        )
     if lifecycle["approved"] and (
-        not isinstance(lifecycle.get("teacher_review"), dict)
-        or lifecycle["teacher_review"].get("observed") is not True
-        or not isinstance(lifecycle["teacher_review"].get("reviewed_at"), str)
-        or not lifecycle["teacher_review"]["reviewed_at"]
+        not isinstance(teacher_review, dict)
+        or teacher_review.get("observed") is not True
+        or not isinstance(teacher_review.get("reviewed_at"), str)
+        or not teacher_review["reviewed_at"]
     ):
         raise HTTPException(status_code=400, detail="Arm workspace approval requires a recorded teacher observation.")
     published_command = lifecycle.get("published_command")
@@ -4729,6 +4832,16 @@ def _arm_workspace_motion_signature(workspace: dict) -> tuple:
         ),
         poses,
         tuple(transition_durations),
+        tuple(
+            (
+                sample.get("id"),
+                tuple(sample.get("target_rad", [])),
+                sample.get("waist_yaw_rad"),
+                sample.get("transition_seconds"),
+            )
+            for sample in workspace.get("return_samples", [])
+            if isinstance(sample, dict)
+        ),
         workspace.get("ending"),
         workspace.get("return_transition_seconds"),
         workspace.get("catalog_source"),
@@ -4775,8 +4888,17 @@ def _store_arm_workspace(
                 or stage["test_evidence"].get("passed_threshold") is not True
             ):
                 raise HTTPException(status_code=400, detail="Imported passing status requires passing test evidence.")
-            if stage.get("approved") and stage.get("test_status") != "passed":
-                raise HTTPException(status_code=400, detail="Imported approval requires a passed physical test.")
+            if stage.get("approved") and stage.get("test_status") != "passed" and not (
+                stage.get("test_status") == "failed"
+                and isinstance(stage.get("test_evidence"), dict)
+                and stage["test_evidence"].get("passed_threshold") is False
+                and isinstance(stage.get("teacher_review"), dict)
+                and stage["teacher_review"].get("accepted_sensor_accuracy_differences") is True
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Imported approval requires a passing test or explicit teacher acceptance of sensor differences.",
+                )
         elif test_result:
             workspace["lifecycle"] = {
                 "test_status": stage.get("test_status", "failed"),
@@ -4799,9 +4921,8 @@ def _store_arm_workspace(
                 "published_command": None,
             }
         trajectory_unchanged = stored is not None and (
-            stored.get("keyframes") == workspace.get("keyframes")
-            and stored.get("ending") == workspace.get("ending")
-            and stored.get("catalog_source") == workspace.get("catalog_source")
+            _arm_workspace_motion_signature(stored)
+            == _arm_workspace_motion_signature(workspace)
         )
         old_published_id = (stored or {}).get("lifecycle", {}).get("published_command")
         if old_published_id and (not trajectory_unchanged or test_result):
@@ -4853,6 +4974,61 @@ def save_legacy_arm_workspace(workspace_id: str, workspace: dict, user: dict = D
     if workspace.get("id") != workspace_id:
         raise HTTPException(status_code=400, detail="Arm workspace path and payload IDs do not match.")
     return _store_arm_workspace(workspace, user["username"])
+
+
+@app.delete("/api/robot/arm-workspaces/{workspace_id}")
+def delete_legacy_arm_workspace(workspace_id: str, user: dict = Depends(auth_required)):
+    _require_teacher(user)
+    conn = get_db_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """
+            SELECT workspace_json FROM legacy_arm_workspaces
+            WHERE username = ? AND workspace_id = ?
+            """,
+            (user["username"], workspace_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Arm workspace was not found.")
+
+        workspace = json.loads(row["workspace_json"])
+        published_id = (workspace.get("lifecycle") or {}).get("published_command")
+        deleted_published_id = None
+        if isinstance(published_id, str):
+            expected_code = f"robot.arm_motion({json.dumps(workspace_id)})"
+            deleted_motion = conn.execute(
+                """
+                DELETE FROM starter_motions
+                WHERE motion_id = ?
+                    AND controller_version = 'legacy'
+                    AND created_by = ?
+                    AND code = ?
+                """,
+                (published_id, user["username"], expected_code),
+            )
+            if deleted_motion.rowcount:
+                deleted_published_id = published_id
+
+        conn.execute(
+            "DELETE FROM legacy_arm_test_evidence WHERE workspace_id = ? AND username = ?",
+            (workspace_id, user["username"]),
+        )
+        conn.execute(
+            "DELETE FROM legacy_arm_workspaces WHERE username = ? AND workspace_id = ?",
+            (user["username"], workspace_id),
+        )
+        conn.commit()
+        return {
+            "status": "deleted",
+            "id": workspace_id,
+            "published_motion_id": deleted_published_id,
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _arm_workspace_export_hash(workspaces: list[dict]) -> str:
@@ -4999,12 +5175,23 @@ def approve_legacy_arm_workspace(
             raise HTTPException(status_code=404, detail="Arm workspace was not found.")
         workspace = json.loads(row["workspace_json"])
         lifecycle = workspace.get("lifecycle", {})
-        if (
-            lifecycle.get("test_status") != "passed"
-            or not isinstance(lifecycle.get("test_evidence"), dict)
-            or lifecycle["test_evidence"].get("passed_threshold") is not True
-        ):
-            raise HTTPException(status_code=409, detail="A successful physical test is required before teacher approval.")
+        test_evidence = lifecycle.get("test_evidence")
+        if not isinstance(test_evidence, dict):
+            raise HTTPException(status_code=409, detail="Physical test evidence is required before teacher approval.")
+        passed_threshold = (
+            lifecycle.get("test_status") == "passed"
+            and test_evidence.get("passed_threshold") is True
+        )
+        accepted_sensor_differences = (
+            lifecycle.get("test_status") == "failed"
+            and test_evidence.get("passed_threshold") is False
+            and request.accept_sensor_accuracy_differences is True
+        )
+        if not passed_threshold and not accepted_sensor_differences:
+            raise HTTPException(
+                status_code=409,
+                detail="A passing test or explicit teacher acceptance of sensor differences is required before approval.",
+            )
         evidence_id = lifecycle["test_evidence"].get("evidence_id")
         evidence = conn.execute(
             """
@@ -5021,6 +5208,7 @@ def approve_legacy_arm_workspace(
             "reviewed_at": datetime.now(timezone.utc).isoformat(),
             "reviewed_by": user["username"],
             "notes": request.observation_notes.strip(),
+            "accepted_sensor_accuracy_differences": accepted_sensor_differences,
         }
     finally:
         conn.close()
@@ -5087,6 +5275,27 @@ def get_legacy_arm_workspace_evidence(
     return json.loads(row["evidence_json"])
 
 
+def _arm_workspace_is_approved_for_publish(lifecycle: dict) -> bool:
+    evidence = lifecycle.get("test_evidence")
+    teacher_review = lifecycle.get("teacher_review")
+    if (
+        lifecycle.get("approved") is not True
+        or not isinstance(evidence, dict)
+        or not isinstance(teacher_review, dict)
+        or teacher_review.get("observed") is not True
+    ):
+        return False
+    if lifecycle.get("test_status") == "passed":
+        return evidence.get("passed_threshold") is True
+    return (
+        lifecycle.get("test_status") == "failed"
+        and evidence.get("passed_threshold") is False
+        and isinstance(teacher_review, dict)
+        and teacher_review.get("observed") is True
+        and teacher_review.get("accepted_sensor_accuracy_differences") is True
+    )
+
+
 def get_published_arm_workspace(workspace_id: str) -> dict:
     conn = get_db_connection()
     try:
@@ -5104,10 +5313,8 @@ def get_published_arm_workspace(workspace_id: str) -> dict:
     workspace = json.loads(workspace_row["workspace_json"])
     lifecycle = workspace.get("lifecycle", {})
     if (
-        lifecycle.get("approved") is not True
+        not _arm_workspace_is_approved_for_publish(lifecycle)
         or not lifecycle.get("published_command")
-        or lifecycle.get("test_status") != "passed"
-        or lifecycle.get("test_evidence", {}).get("passed_threshold") is not True
         or not isinstance(lifecycle.get("test_evidence", {}).get("evidence_id"), str)
     ):
         raise HTTPException(status_code=409, detail="This arm motion is not currently approved and published.")
@@ -5147,12 +5354,11 @@ def publish_legacy_arm_workspace(workspace_id: str, user: dict = Depends(auth_re
         raise HTTPException(status_code=404, detail="Arm workspace was not found.")
     workspace = json.loads(row["workspace_json"])
     lifecycle = workspace.get("lifecycle", {})
-    if (
-        lifecycle.get("approved") is not True
-        or lifecycle.get("test_status") != "passed"
-        or lifecycle.get("test_evidence", {}).get("passed_threshold") is not True
-    ):
-        raise HTTPException(status_code=409, detail="A successful physical test and teacher approval are required before publishing.")
+    if not _arm_workspace_is_approved_for_publish(lifecycle):
+        raise HTTPException(
+            status_code=409,
+            detail="A passing physical test or explicit teacher acceptance of sensor differences is required before publishing.",
+        )
     code = f"robot.arm_motion({json.dumps(workspace_id)})"
     existing_id = lifecycle.get("published_command")
     if existing_id:
@@ -5207,6 +5413,40 @@ def publish_legacy_arm_workspace(workspace_id: str, user: dict = Depends(auth_re
     return {"workspace": saved, "motion": published_motion}
 
 
+@app.post("/api/robot/arm-demo-run")
+def run_teacher_arm_demo(
+    request: TeacherArmDemoRequest,
+    user: dict = Depends(auth_required),
+):
+    _require_teacher(user)
+    if not request.confirm_robot_stationary or not request.confirm_arm_area_clear:
+        raise HTTPException(
+            status_code=400,
+            detail="Confirm the robot is standing still and the full arm movement area is clear before running the demo.",
+        )
+    if not _MOTION_START_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another robot operation is active.")
+    try:
+        ensure_sdk_motion_available()
+        status = robot_status()
+        if not status.get("sdkAvailable"):
+            raise HTTPException(status_code=409, detail="Connect the Legacy SDK before running the arm demo.")
+        if status.get("running"):
+            raise HTTPException(status_code=409, detail="Finish the active robot operation before running the arm demo.")
+        workspace = request.workspace
+        _normalize_arm_workspace_type(workspace)
+        _normalize_arm_workspace_ending(workspace)
+        _validate_arm_workspace(workspace)
+        clear_robot_stop_request()
+        result = execute_teacher_arm_demo(workspace)
+        return {**result, "message": "Live arm demo completed. The arms returned to rest; nothing was saved."}
+    finally:
+        try:
+            stop_low_state_subscriber()
+        finally:
+            _MOTION_START_LOCK.release()
+
+
 @app.post("/api/robot/arm-target-test")
 def run_legacy_arm_target_test(
     request: LegacyArmTargetTestRequest,
@@ -5225,6 +5465,8 @@ def run_legacy_arm_target_test(
             raise HTTPException(status_code=400, detail="Provide one transition duration for each arm target.")
         if request.hold_seconds_by_target is not None and len(request.hold_seconds_by_target) != len(targets):
             raise HTTPException(status_code=400, detail="Provide one hold duration for each arm target.")
+        if request.include_gesture_repeat and request.workspace is None:
+            raise HTTPException(status_code=400, detail="Gesture repeat testing requires a saved arm workspace.")
         if request.workspace is None:
             previous_target = DEFAULT_ARM_POSE_RAD
             previous_waist_yaw = 0.0
@@ -5274,21 +5516,26 @@ def run_legacy_arm_target_test(
                 else [frame["transition_seconds"] for frame in trajectory["keyframes"]]
             )
             expected_holds = [frame["hold_seconds"] for frame in trajectory["keyframes"]]
+            return_samples = trajectory.get("return_samples", [])
             controls_waist = any(
                 frame.get("waist_yaw_rad") is not None
                 for frame in trajectory["keyframes"]
-            )
+            ) or any(sample.get("waist_yaw_rad") is not None for sample in return_samples)
             expected_waist_targets = (
                 [float(frame.get("waist_yaw_rad") or 0.0) for frame in trajectory["keyframes"]]
                 if controls_waist
                 else None
             )
-            final_target = trajectory["keyframes"][-1]["target_rad"]
-            final_waist_yaw = float(trajectory["keyframes"][-1].get("waist_yaw_rad") or 0.0)
+            authored_final_target = trajectory["keyframes"][-1]["target_rad"]
+            authored_final_waist_yaw = float(trajectory["keyframes"][-1].get("waist_yaw_rad") or 0.0)
             speed_multiplier = (
                 1.5 if trajectory.get("trajectory_profile", "smoothstep") == "smoothstep" else 1.0
             )
-            if trajectory.get("motion_type") == "gesture":
+            if request.include_gesture_repeat:
+                if trajectory.get("motion_type") != "gesture":
+                    raise HTTPException(status_code=400, detail="Only gestures can include a repeat-cycle test.")
+                if len(trajectory["keyframes"]) + len(return_samples) + 2 > 130:
+                    raise HTTPException(status_code=400, detail="Gesture repeat exceeds the 130-target physical test limit.")
                 first_target = trajectory["keyframes"][0]["target_rad"]
                 first_waist_yaw = float(trajectory["keyframes"][0].get("waist_yaw_rad") or 0.0)
                 wrap_duration = max(
@@ -5296,9 +5543,9 @@ def run_legacy_arm_target_test(
                     max(
                         max(
                             abs(float(value) - float(first_value))
-                            for value, first_value in zip(final_target, first_target)
+                            for value, first_value in zip(authored_final_target, first_target)
                         ),
-                        abs(first_waist_yaw - final_waist_yaw),
+                        abs(first_waist_yaw - authored_final_waist_yaw),
                     ) * speed_multiplier / DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
                 )
                 expected_targets.append(first_target)
@@ -5306,6 +5553,15 @@ def run_legacy_arm_target_test(
                 expected_holds.append(0)
                 if expected_waist_targets is not None:
                     expected_waist_targets.append(first_waist_yaw)
+            for sample in return_samples:
+                expected_targets.append(sample["target_rad"])
+                expected_transitions.append(sample["transition_seconds"])
+                expected_holds.append(0)
+                if expected_waist_targets is not None:
+                    expected_waist_targets.append(float(sample.get("waist_yaw_rad") or 0.0))
+            final_return_source = return_samples[-1] if return_samples else trajectory["keyframes"][-1]
+            final_target = final_return_source["target_rad"]
+            final_waist_yaw = float(final_return_source.get("waist_yaw_rad") or 0.0)
             return_transition = trajectory.get("return_transition_seconds")
             if return_transition is None:
                 return_transition = max(
@@ -5422,7 +5678,10 @@ def run_legacy_arm_target_test(
                     "ending_behavior": result.get("ending_behavior"),
                     "threshold_rad": result.get("threshold_rad"),
                     "passed_threshold": result.get("passed_threshold") is True,
-                    "gesture_cycle_tested": trajectory.get("motion_type") == "gesture",
+                    "gesture_cycle_tested": (
+                        request.include_gesture_repeat
+                        and trajectory.get("motion_type") == "gesture"
+                    ),
                     "sample_count": result.get("sample_count"),
                     "p95_error_rad_by_joint": result.get("p95_error_rad_by_joint"),
                     "target_results": result.get("target_results"),

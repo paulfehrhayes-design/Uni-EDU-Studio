@@ -225,7 +225,7 @@ test('published poses and gestures parse with bounded speed and duration options
     assert.equal(
       parseG1Program(
         `with robot.concurrent():\n    robot.${method}("gesture-id", 3)\n    robot.walktime(1)`,
-      )[0].actions[0].method,
+      )[0].branches[0][0].method,
       method,
     );
   }
@@ -237,7 +237,7 @@ test('published poses and gestures parse with bounded speed and duration options
       'with robot.concurrent():\n'
         + '    robot.pose_while("pose-id")\n'
         + '    robot.walktime(1)',
-    )[0].actions[0].method,
+    )[0].branches[0][0].method,
     'pose_while',
   );
 });
@@ -579,14 +579,21 @@ test('G1 parser reads multiple student IDE lines and nested repeat blocks', () =
   assert.equal(nodes[2].code, 'robot.stand()');
 });
 
-test('Legacy concurrent blocks allow one arm and one locomotion command and round-trip', () => {
+test('Legacy concurrent blocks accept distinct arm and locomotion sequences', () => {
   const code = 'with robot.concurrent():\n'
-    + '    robot.shared_motion("sm_0123456789abcdef")\n'
-    + '    robot.walktime(1.5)';
+    + '    with robot.sequence():\n'
+    + '        robot.shared_motion("sm_0123456789abcdef")\n'
+    + '        robot.wait(1)\n'
+    + '    with robot.sequence():\n'
+    + '        robot.walktime(1.5)\n'
+    + '        robot.turn("left", 90)';
   const nodes = parseG1Program(code);
 
   assert.equal(nodes[0].type, 'concurrent');
-  assert.deepEqual(nodes[0].actions.map(({ method }) => method), ['shared_motion', 'walktime']);
+  assert.deepEqual(
+    nodes[0].branches.map((branch) => branch.map(({ method }) => method)),
+    [['shared_motion', 'wait'], ['walktime', 'turn']],
+  );
   assert.equal(formatG1Program(nodes), code);
   assert.throws(() => flattenG1Commands(nodes), /cannot be flattened without losing their timing/);
   assert.equal(getG1BlocklyConcurrentBlock().type, 'g1_concurrent_action');
@@ -670,7 +677,7 @@ test('simulation expands the same bounded IDE loop syntax', () => {
   assert.ok(Math.abs(finalFrame.x - 2 * G1_NOMINAL_STEP_METERS) < 1e-9);
 });
 
-test('legacy held gestures allow other actions but reject overlapping gestures', () => {
+test('legacy held gestures allow non-arm actions and explicit early release', () => {
   assert.throws(() => parseG1Program(
     'robot.arm_action("hands up")\n'
     + 'robot.walk(2)\n'
@@ -682,14 +689,24 @@ test('legacy held gestures allow other actions but reject overlapping gestures',
     + '    robot.walktime(3)\n'
     + 'robot.arm_action("reject")',
   ), /gesture is still active/);
-  assert.throws(() => parseG1Program(
+  assert.doesNotThrow(() => parseG1Program(
     'robot.arm_action("hands up")\n'
-    + 'robot.arm_action("release arm")',
-  ), /cannot run during that 20-second hold/);
+    + 'robot.say("Hello", 1)\n'
+    + 'robot.arm_action("release arm")\n'
+    + 'robot.arm_action("reject")',
+  ));
   assert.doesNotThrow(() => parseG1Program(
     'robot.arm_action("hands up")\n'
     + 'for _ in range(2):\n'
     + '    robot.wait(10)\n'
+    + 'robot.arm_action("reject")',
+  ));
+  assert.doesNotThrow(() => parseG1Program(
+    'robot.arm_action("hands up")\n'
+    + 'if robot.front_distance_m() < 1:\n'
+    + '    robot.arm_action("release arm")\n'
+    + 'else:\n'
+    + '    robot.arm_action("release arm")\n'
     + 'robot.arm_action("reject")',
   ));
   assert.doesNotThrow(() => parseG1Program(
@@ -744,6 +761,11 @@ test('legacy simulator runs non-gesture actions during the held-pose return dela
 
 test('legacy arm presets replay measured trajectories and explicit release recordings', () => {
   const frames = buildG1SimulationFrames('robot.arm_action("hands up")');
+  const earlyReleaseFrames = buildG1SimulationFrames(
+    'robot.arm_action("hands up")\n'
+    + 'robot.say("Hello", 1)\n'
+    + 'robot.arm_action("release arm")',
+  );
   const pairedFrames = buildG1SimulationFrames(
     'robot.arm_action("hands up")\n'
     + 'for _ in range(2):\n'
@@ -761,9 +783,15 @@ test('legacy arm presets replay measured trajectories and explicit release recor
     recording.command === 'robot.arm_action("hands up")'
   )).frames.at(-1).time_s;
   const pairedFinalFrame = pairedFrames.at(-1);
+  const earlyReleaseFinalFrame = earlyReleaseFrames.at(-1);
   const armJointNames = G1_MESH_ARM_JOINT_NAMES;
 
   assert.equal(finalFrame.actions.at(-1).label, 'Release Arm');
+  assert.equal(earlyReleaseFinalFrame.actions.at(-1).label, 'Arm preset: release arm');
+  assert.ok(
+    earlyReleaseFinalFrame.time < recordedActionRuntime + 20,
+    'an explicit release should end the hold without waiting for its automatic timer',
+  );
   assert.match(measuredMotionFrame.actions.at(-1).summary, /46 samples/);
   assert.ok(
     finalFrame.time >= recordedActionRuntime + 20,

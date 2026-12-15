@@ -12,6 +12,7 @@ export const G1_ARM_JOINT_LIMITS = Object.freeze([
 ]);
 
 export const G1_WAIST_YAW_LIMITS = Object.freeze([-2.618, 2.618]);
+export const G1_WAIST_YAW_MAX_SPEED_RAD_PER_SECOND = 30;
 
 export function clampG1ArmJointPosition(jointIndex, position) {
   const [minimum, maximum] = G1_ARM_JOINT_LIMITS[jointIndex] || [];

@@ -276,7 +276,7 @@ class G1RobotProgramTests(unittest.TestCase):
                     "with robot.concurrent():\n"
                     f'    robot.{method}("gesture-id", 3)\n'
                     "    robot.walktime(1)"
-                )[0]["actions"][0]["method"],
+                )[0]["branches"][0][0]["method"],
                 method,
             )
         with self.assertRaisesRegex(CommandValidationError, "between"):
@@ -290,7 +290,7 @@ class G1RobotProgramTests(unittest.TestCase):
                 'with robot.concurrent():\n'
                 '    robot.pose_while("pose-id")\n'
                 '    robot.walktime(1)'
-            )[0]["actions"][0]["method"],
+            )[0]["branches"][0][0]["method"],
             "pose_while",
         )
         with patch.object(g1_robot, "_client", object()):
@@ -340,14 +340,39 @@ class G1RobotProgramTests(unittest.TestCase):
         )
         self.assertEqual(parsed[0]["type"], "concurrent")
         self.assertEqual(
-            [action["method"] for action in parsed[0]["actions"]],
-            ["arm_motion", "walktime"],
+            [
+                [action["method"] for action in branch]
+                for branch in parsed[0]["branches"]
+            ],
+            [["arm_motion"], ["walktime"]],
+        )
+        sequenced = parse_robot_program(
+            'with robot.concurrent():\n'
+            '    with robot.sequence():\n'
+            '        robot.arm_action("clap")\n'
+            '        robot.wait(1)\n'
+            '    with robot.sequence():\n'
+            '        robot.walktime(1.5)\n'
+            '        robot.turn("left", 90)'
+        )
+        self.assertEqual(
+            [
+                [action["method"] for action in branch]
+                for branch in sequenced[0]["branches"]
+            ],
+            [["arm_action", "wait"], ["walktime", "turn"]],
         )
         for code in (
             'with robot.concurrent():\n    robot.walk(1)\n    robot.turn("left", 90)',
             'with robot.concurrent():\n    robot.arm_action("clap")\n    robot.hold_arm("hands up", 1)',
             'with robot.concurrent():\n    robot.stand()\n    robot.walk(1)',
             'with robot.concurrent():\n    robot.walk(1)\n    robot.say("Hello", 1)\n    robot.wait(1)',
+            'with robot.concurrent():\n'
+            '    with robot.sequence():\n'
+            '        robot.walk(1)\n'
+            '        robot.turn("left", 90)\n'
+            '    with robot.sequence():\n'
+            '        robot.walktime(1)',
         ):
             with self.subTest(code=code), self.assertRaises(CommandValidationError):
                 parse_robot_program(code)
@@ -435,8 +460,12 @@ class G1RobotProgramTests(unittest.TestCase):
                     patch.object(g1_robot, "_move", side_effect=fake_move):
                 result = g1_robot.execute_robot_program(
                     'with robot.concurrent():\n'
-                    '    robot.arm_motion("arm-motion-id")\n'
-                    '    robot.walktime(0.1)',
+                        '    with robot.sequence():\n'
+                        '        robot.arm_motion("arm-motion-id")\n'
+                        '        robot.wait(1)\n'
+                        '    with robot.sequence():\n'
+                        '        robot.walktime(0.1)\n'
+                        '        robot.wait(1)',
                     arm_motion_provider=lambda workspace_id: {
                         "id": workspace_id,
                         "keyframes": [{
@@ -447,7 +476,7 @@ class G1RobotProgramTests(unittest.TestCase):
                         "ending": {"behavior": "release"},
                     },
                 )
-            self.assertEqual(result["commandsExecuted"], 2)
+            self.assertEqual(result["commandsExecuted"], 4)
             self.assertTrue(arm_started.is_set())
             self.assertTrue(locomotion_started.is_set())
         finally:
@@ -1547,11 +1576,16 @@ class G1RobotProgramTests(unittest.TestCase):
                 'robot.walk(2)\n'
                 'robot.arm_action("reject")'
             )
-        with self.assertRaisesRegex(CommandValidationError, "cannot run during that 20-second hold"):
-            parse_robot_program(
-                'robot.arm_action("hands up")\n'
-                'robot.arm_action("release arm")'
-            )
+        released_early = parse_robot_program(
+            'robot.arm_action("hands up")\n'
+            'robot.say("Hello", 1)\n'
+            'robot.arm_action("release arm")\n'
+            'robot.arm_action("reject")'
+        )
+        self.assertEqual(
+            [command["action"] for command in released_early if command["method"] == "arm_action"],
+            ["hands up", "release arm", "reject"],
+        )
         self.assertEqual(
             [command["action"] for command in parse_robot_program(
                 'robot.arm_action("hands up")\n'
@@ -1591,7 +1625,7 @@ class G1RobotProgramTests(unittest.TestCase):
             )[-1]["action"],
             "reject",
         )
-        with self.assertRaisesRegex(CommandValidationError, "cannot run during that 20-second hold"):
+        self.assertEqual(
             parse_robot_program(
                 'robot.arm_action("hands up")\n'
                 'if robot.front_distance_m() < 1:\n'
@@ -1599,7 +1633,9 @@ class G1RobotProgramTests(unittest.TestCase):
                 'else:\n'
                 '    robot.arm_action("release arm")\n'
                 'robot.arm_action("reject")'
-            )
+            )[-1]["action"],
+            "reject",
+        )
 
     def test_timed_arm_pose_uses_only_static_presets_and_is_bounded(self):
         self.assertEqual(
@@ -2589,6 +2625,7 @@ class G1RobotProgramTests(unittest.TestCase):
                     'robot.arm_action("hands up")\n'
                     'robot.getvolume()\n'
                     'robot.say("Hello, G1", 1)\n'
+                    'robot.arm_action("release arm")\n'
                     'robot.setvolume(35)\n'
                     'robot.led(1, 2, 3)\n'
                     'robot.playstop("example")'
@@ -2614,7 +2651,7 @@ class G1RobotProgramTests(unittest.TestCase):
             ],
         )
         self.assertEqual(arm_client.actions, [15, 99])
-        self.assertEqual(result["commandsExecuted"], 8)
+        self.assertEqual(result["commandsExecuted"], 9)
 
     def test_other_commands_run_while_held_arm_gesture_waits_to_return_down(self):
         command_order = []

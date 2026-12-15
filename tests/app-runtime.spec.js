@@ -350,6 +350,94 @@ test('teacher can open the Legacy visual arm planner and edit storyboard poses',
   await expect(page).toHaveURL('/');
 });
 
+test('teacher live arm demo keeps pose editing transient and the simulator primary', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('edu-classroom-session', JSON.stringify({
+      token: 'teacher-live-arm-demo-token',
+      user: { role: 'teacher', username: 'teacher-live-arm-demo' },
+    }));
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function getContextWithoutWebGL(type, ...arguments_) {
+      if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') return null;
+      return getContext.call(this, type, ...arguments_);
+    };
+  });
+  await page.route('**/api/**', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+  });
+
+  await page.goto('/teacher-arm-demo');
+  const demo = page.getByTestId('teacher-arm-demo-page');
+  await expect(demo.getByRole('heading', { name: 'Live arm demo' })).toBeVisible();
+  await expect(demo.getByTestId('teacher-arm-demo-viewport')).toBeVisible();
+  await expect(demo.getByRole('button', { name: 'Pose 1', exact: true })).toBeVisible();
+  await expect(demo.getByRole('button', { name: 'Run on robot' })).toBeDisabled();
+  await demo.getByRole('button', { name: 'Add pose' }).click();
+  await expect(demo.getByRole('button', { name: 'Pose 2', exact: true })).toBeVisible();
+  await expect(demo.getByRole('button', { name: 'Delete Pose 2' })).toBeEnabled();
+  await demo.getByRole('button', { name: 'Delete Pose 2' }).click();
+  await expect(demo.getByRole('button', { name: 'Pose 2', exact: true })).toHaveCount(0);
+  await expect(demo.getByRole('button', { name: 'Delete Pose 1' })).toBeDisabled();
+  await demo.getByRole('button', { name: 'Add pose' }).click();
+  await expect(demo.getByRole('button', { name: 'Pose 2', exact: true })).toBeVisible();
+  const previewOverride = demo.getByRole('checkbox', {
+    name: /Allow edits and local preview through the modeled clearance boundary only/,
+  });
+  await previewOverride.check();
+  const overriddenPose = [
+    ['Left shoulder pitch', '-1.36'],
+    ['Left shoulder roll', '-1.21'],
+    ['Left shoulder yaw', '-0.25'],
+    ['Left elbow', '0.96'],
+    ['Left wrist roll', '-1.42'],
+  ];
+  for (const [label, value] of overriddenPose) {
+    const slider = demo.getByRole('slider', { name: label });
+    await slider.evaluate((element, nextValue) => {
+      const setValue = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        'value',
+      ).set;
+      setValue.call(element, nextValue);
+      element.dispatchEvent(new Event('input', { bubbles: true }));
+    }, value);
+  }
+  const overrideDetails = demo.getByTestId('safety-override-details');
+  await expect(overrideDetails).toContainText('Pose frame 2');
+  await expect(overrideDetails).toContainText('left forearm intersects torso');
+  await expect(overrideDetails).toContainText('Left elbow');
+  await expect(overrideDetails).toContainText('robot execution remains blocked');
+  await expect(demo.getByRole('button', { name: 'Run on robot' })).toBeDisabled();
+  await expect(demo.getByRole('slider', { name: 'Left shoulder pitch' })).toBeVisible();
+  await demo.getByRole('button', { name: 'Hide joint controls' }).click();
+  await expect(demo.getByRole('slider', { name: 'Left shoulder pitch' })).toHaveCount(0);
+  await demo.getByRole('button', { name: 'Show joint controls' }).click();
+  await expect(demo.getByRole('slider', { name: 'Left shoulder pitch' })).toBeVisible();
+  await expect(demo.getByRole('button', { name: /save/i })).toHaveCount(0);
+});
+
+test('mobile live arm demo opens with the simulator unobstructed', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    localStorage.setItem('edu-classroom-session', JSON.stringify({
+      token: 'teacher-mobile-arm-demo-token',
+      user: { role: 'teacher', username: 'teacher-mobile-arm-demo' },
+    }));
+  });
+  await page.route('**/api/**', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+  });
+
+  await page.goto('/teacher-arm-demo');
+  const demo = page.getByTestId('teacher-arm-demo-page');
+  const viewport = demo.getByTestId('teacher-arm-demo-viewport');
+  await expect(demo.getByRole('heading', { name: 'Live arm demo' })).toBeVisible();
+  await expect(demo.getByRole('button', { name: 'Show joint controls' })).toBeVisible();
+  await expect(demo.getByRole('slider', { name: 'Left shoulder pitch' })).toHaveCount(0);
+  expect((await viewport.boundingBox()).width).toBe(390);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});
+
 test('teacher can expand the arm preview for a larger editing view', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('edu-classroom-session', JSON.stringify({

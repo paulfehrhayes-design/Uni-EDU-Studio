@@ -1026,7 +1026,11 @@ def filter_livox_noise_tags(points: object):
     fields = getattr(getattr(points, "dtype", None), "names", None)
     if not fields or "tag" not in fields:
         return points
-    return [point for point in points if (int(point["tag"]) & 0x0F) == 0]
+    try:
+        tags = points["tag"]
+        return points[(tags & 0x0F) == 0]
+    except (TypeError, IndexError):
+        return [point for point in points if (int(point["tag"]) & 0x0F) == 0]
 
 
 def validate_pointcloud_timestamp(

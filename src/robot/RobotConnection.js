@@ -9,7 +9,7 @@ function getPhysicalCommands(code, adapter, isSupported) {
   const containsCondition = (nodes) => nodes.some((node) => (
     node.type === 'condition'
     || (node.type === 'repeat' && containsCondition(node.body))
-    || (node.type === 'concurrent' && containsCondition(node.actions))
+    || (node.type === 'concurrent' && node.branches.some(containsCondition))
   ));
   if (adapter !== 'SDK' && containsCondition(program)) {
     throw new Error(`Conditional programs require the authenticated G1 SDK backend; ${adapter} cannot evaluate sensor or Boolean branches.`);
@@ -30,7 +30,7 @@ function getPhysicalCommands(code, adapter, isSupported) {
         continue;
       }
       if (node.type === 'concurrent') {
-        pathCommandCount += visit(node.actions);
+        pathCommandCount += node.branches.reduce((count, branch) => count + visit(branch), 0);
         continue;
       }
       if (node.type === 'boolean_assignment') continue;

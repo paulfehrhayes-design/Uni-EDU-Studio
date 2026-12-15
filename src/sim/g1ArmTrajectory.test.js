@@ -20,6 +20,7 @@ import {
   retimeArmTransitionAtConstantSpeed,
   validateArmMotionWorkspace,
 } from './g1ArmTrajectory.js';
+import { G1_WAIST_YAW_MAX_SPEED_RAD_PER_SECOND } from './g1ArmJointLimits.js';
 
 function twoPoseWorkspace() {
   const workspace = createArmMotionWorkspace('Two poses');
@@ -57,6 +58,7 @@ test('arm trajectory minimum duration follows the largest joint delta and safe s
 });
 
 test('waist yaw is interpolated, speed-limited, and included in physical trajectory targets', () => {
+  assert.equal(G1_WAIST_YAW_MAX_SPEED_RAD_PER_SECOND, 30);
   const workspace = createArmMotionWorkspace('Waist pose');
   workspace.keyframes[0].waist_yaw_rad = 0.6;
   workspace.transitions[0].duration_seconds = defaultArmTransitionSeconds(
@@ -83,7 +85,7 @@ test('waist yaw is interpolated, speed-limited, and included in physical traject
       0,
       0.6,
     ),
-    0.6 * 1.5 / ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+    0.6 * 1.5 / G1_WAIST_YAW_MAX_SPEED_RAD_PER_SECOND,
   );
   const halfway = getArmMotionFrameAtTime(
     workspace,
@@ -145,6 +147,18 @@ test('changing pose distance adjusts transition duration while preserving peak s
   assert.equal(shorterDuration, 0.5);
   assert.equal(armTransitionSpeedForDuration(from, nextTarget, longerDuration), speed);
   assert.equal(armTransitionSpeedForDuration(from, shorterTarget, shorterDuration), speed);
+
+  const tooFastPreviousDuration = retimeArmTransitionAtConstantSpeed(
+    from,
+    originalTarget,
+    ARM_CONTROL_PERIOD_SECONDS / 2,
+    from,
+    shorterTarget,
+  );
+  assert.equal(
+    tooFastPreviousDuration,
+    minimumArmTransitionSeconds(from, shorterTarget),
+  );
 });
 
 test('new arm workspaces use the default joint speed for pose transitions', () => {
@@ -196,20 +210,70 @@ test('unsafe Legacy references can be previewed without becoming valid robot tra
   assert.throws(() => createRobotTrajectoryTargets(workspace), /self-collision and clearance check/);
 });
 
-test('robot gesture test trajectory includes its repeat path and return to relaxed default', () => {
+test('gesture tests return directly to rest unless a repeat cycle is requested', () => {
   const workspace = twoPoseWorkspace();
   workspace.keyframes[1].hold_seconds = 3;
   const trajectory = createRobotTrajectoryTargets(workspace);
   assert.equal(trajectory.target_rate_hz, ARM_SDK_TARGET_RATE_HZ);
   assert.equal(trajectory.ending_behavior, 'release_in_final');
-  assert.equal(trajectory.targets.length, 4);
-  assert.equal(trajectory.targets.at(-3).keyframe_id, 'keyframe-2');
-  assert.equal(trajectory.targets.at(-3).hold_seconds, 3);
-  assert.equal(trajectory.targets.at(-2).keyframe_id, workspace.keyframes[0].id);
-  assert.equal(trajectory.targets.at(-2).kind, 'repeat');
-  assert.equal(trajectory.targets.at(-2).hold_seconds, 0);
-  assert.deepEqual(trajectory.targets.at(-1).target_rad, DEFAULT_ARM_POSE_RAD);
-  assert.equal(trajectory.targets.at(-1).kind, 'return');
+  assert.equal(trajectory.targets.length, 3);
+  assert.equal(trajectory.targets[1].keyframe_id, 'keyframe-2');
+  assert.equal(trajectory.targets[1].hold_seconds, 3);
+  assert.equal(trajectory.targets[2].kind, 'return');
+  assert.deepEqual(trajectory.targets[2].target_rad, DEFAULT_ARM_POSE_RAD);
+
+  const repeatTest = createRobotTrajectoryTargets(workspace, { includeGestureRepeat: true });
+  assert.equal(repeatTest.targets.length, 4);
+  assert.equal(repeatTest.targets.at(-2).keyframe_id, workspace.keyframes[0].id);
+  assert.equal(repeatTest.targets.at(-2).kind, 'repeat');
+  assert.deepEqual(repeatTest.targets.at(-1).target_rad, DEFAULT_ARM_POSE_RAD);
+  assert.equal(repeatTest.targets.at(-1).kind, 'return');
+});
+
+test('recorded pose-release samples are previewed, tested, and safety-validated in order', () => {
+  const workspace = twoPoseWorkspace();
+  const released = [...DEFAULT_ARM_POSE_RAD];
+  workspace.return_samples = [{
+    id: 'release-1',
+    target_rad: released,
+    transition_seconds: 0.2,
+  }];
+  workspace.return_transition_seconds = ARM_CONTROL_PERIOD_SECONDS;
+
+  const timeline = getArmMotionTimeline(workspace);
+  const releaseStart = timeline.return_transitions[0].start_time_seconds;
+  const halfway = getArmMotionFrameAtTime(workspace, releaseStart + 0.1);
+  assert.equal(halfway.kind, 'return');
+  assert.equal(halfway.transition_id, 'release-1');
+  assert.ok(halfway.joints_rad[0] < workspace.keyframes.at(-1).target_rad[0]);
+
+  const frames = buildArmMotionFrames(workspace);
+  assert.ok(frames.some((frame) => frame.kind === 'return' && frame.transition_id === 'release-1'));
+  const targets = createRobotTrajectoryTargets(workspace).targets;
+  assert.equal(targets.at(-2).transition_id, 'release-1');
+  assert.deepEqual(targets.at(-2).target_rad, released);
+  assert.equal(targets.at(-1).kind, 'return');
+
+  workspace.return_samples[0].transition_seconds = 0.001;
+  assert.throws(() => validateArmMotionWorkspace(workspace), /Recorded return sample 1 is too short/);
+  workspace.motion_type = 'gesture';
+  workspace.keyframes.push({
+    id: 'keyframe-3',
+    target_rad: [...workspace.keyframes[0].target_rad],
+    hold_seconds: 0,
+  });
+  workspace.transitions.push({
+    id: 'transition-3',
+    from_keyframe_id: workspace.keyframes[1].id,
+    to_keyframe_id: 'keyframe-3',
+    duration_seconds: 0,
+  });
+  workspace.return_samples = Array.from({ length: 128 }, (_, index) => ({
+    id: `release-${index}`,
+    target_rad: released,
+    transition_seconds: 0.1,
+  }));
+  assert.throws(() => validateArmMotionWorkspace(workspace), /130-target physical test limit/);
 });
 
 test('legacy return endings migrate to a final-pose hold and release', () => {
@@ -305,12 +369,12 @@ test('arm trajectory accepts Legacy elbow angles within model limits when collis
 
 test('arm trajectory rejects safe keyframes whose connecting path collides', () => {
   const first = [
-    -2.6387624205835163, -0.16749841105891394, -2.567105369204655, -0.2859221752244049, 0.6076342563331125,
-    0.6918672302784401, -0.5308308464521543, -1.0842750067776068, -0.8441541478503496, -0.011344014201313257,
+    -0.17891647942317634, 0.7832003372370964, -2.5735696745105088, 1.0595697944315148, 0.47518926996689537,
+    -3.059084550838359, -1.0487398433068302, 0.47218023349717253, 1.2725484295984726, 0.21968290555619818,
   ];
   const second = [
-    1.503431018451229, -0.26484359332593166, 0.5955426988005637, -0.636460356770549, -0.1646409305557608,
-    -1.4100507802190259, 0.39235709491185844, -0.21459447645116603, -0.961234364756383, 0.2916788547672331,
+    0.23076100851539527, 0.19395108373314152, 0.36345297200605264, 0.6665399100219829, -1.8034540817959437,
+    2.616664731465187, 0.08024796119467359, -1.8717916784500703, 0.9219647385308516, 1.0678073388821914,
   ];
   const workspace = createArmMotionWorkspace('Unsafe transition', { targets: [first, second] });
 

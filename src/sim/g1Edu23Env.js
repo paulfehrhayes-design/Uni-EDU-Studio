@@ -405,7 +405,9 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     if (node.type === 'command') return total + 1;
     if (node.type === 'boolean_assignment') return total;
     if (node.type === 'repeat') return total + node.times * countProgramCommands(node.body);
-    if (node.type === 'concurrent') return total + countProgramCommands(node.actions);
+    if (node.type === 'concurrent') {
+      return total + node.branches.reduce((count, branch) => count + countProgramCommands(branch), 0);
+    }
     return total + Math.max(countProgramCommands(node.then), countProgramCommands(node.else));
   }, 0);
   if (programNodes ? countProgramCommands(programNodes) === 0 : !commandMatches.length) {
@@ -1194,7 +1196,7 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
   const executeConcurrent = (node, sharedMotionStack) => {
     const summary = {
       label: 'Concurrent robot actions',
-      summary: `${node.actions[0].code} while ${node.actions[1].code}; the next command waits for both.`,
+      summary: `${node.branches.map((branch) => branch.map(({ code }) => code).join('; ')).join(' while ')}; the next command waits for both sequences.`,
     };
     actions.push(summary);
     timeline.push(summary);
@@ -1204,7 +1206,7 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
 
     const captureBranch = (action) => {
       try {
-        executeNodes([action], sharedMotionStack);
+        executeNodes(action, sharedMotionStack);
       } catch (error) {
         frames.splice(baseFrameCount);
         restoreSimulatorState(startState);
@@ -1220,33 +1222,33 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       };
     };
 
-    const poseWhileIndex = node.actions.findIndex((action) => action.method === 'pose_while');
+    const poseWhileIndex = node.branches.findIndex((branch) => branch[0]?.method === 'pose_while');
     let branches;
-    const concurrentGestureIndex = node.actions.findIndex((action) => (
-      ['gesture_while_stop', 'gesture_while_finish'].includes(action.method)
+    const concurrentGestureIndex = node.branches.findIndex((branch) => (
+      ['gesture_while_stop', 'gesture_while_finish'].includes(branch[0]?.method)
     ));
     if (poseWhileIndex >= 0) {
       const otherIndex = poseWhileIndex === 0 ? 1 : 0;
       branches = [];
-      branches[otherIndex] = captureBranch(node.actions[otherIndex]);
+      branches[otherIndex] = captureBranch(node.branches[otherIndex]);
       concurrentPoseHoldSeconds = Math.max(
         0,
         branches[otherIndex].state.elapsedSeconds - startState.elapsedSeconds,
       );
-      branches[poseWhileIndex] = captureBranch(node.actions[poseWhileIndex]);
+      branches[poseWhileIndex] = captureBranch(node.branches[poseWhileIndex]);
       concurrentPoseHoldSeconds = null;
     } else if (concurrentGestureIndex >= 0) {
       const otherIndex = concurrentGestureIndex === 0 ? 1 : 0;
       branches = [];
-      branches[otherIndex] = captureBranch(node.actions[otherIndex]);
+      branches[otherIndex] = captureBranch(node.branches[otherIndex]);
       concurrentGestureDurationSeconds = Math.max(
         0,
         branches[otherIndex].state.elapsedSeconds - startState.elapsedSeconds,
       );
-      branches[concurrentGestureIndex] = captureBranch(node.actions[concurrentGestureIndex]);
+      branches[concurrentGestureIndex] = captureBranch(node.branches[concurrentGestureIndex]);
       concurrentGestureDurationSeconds = null;
     } else {
-      branches = node.actions.map(captureBranch);
+      branches = node.branches.map(captureBranch);
     }
     const finalTime = Math.max(...branches.map((branch) => branch.state.elapsedSeconds));
     branches.forEach((branch) => {
@@ -1263,7 +1265,9 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       restoreSimulatorState(startState);
     });
 
-    const resourceSets = node.actions.map((action) => new Set(getCommandResources(action)));
+    const resourceSets = node.branches.map((branch) => new Set(
+      branch.flatMap((action) => getCommandResources(action)),
+    ));
     const locomotionIndex = resourceSets.findIndex((resources) => resources.has('locomotion'));
     const armIndex = resourceSets.findIndex((resources) => resources.has('arm'));
     const baseIndex = locomotionIndex >= 0 ? locomotionIndex : armIndex >= 0 ? armIndex : 0;

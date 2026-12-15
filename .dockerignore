@@ -2,7 +2,15 @@
 .github
 .vscode
 node_modules
-vendor
+vendor/*
+!vendor/Livox-SDK2/
+!vendor/Livox-SDK2/**
+!vendor/livox_ros_driver2/
+!vendor/livox_ros_driver2/**
+!vendor/librealsense/
+!vendor/librealsense/**
+!vendor/realsense-ros/
+!vendor/realsense-ros/**
 src
 docs
 test

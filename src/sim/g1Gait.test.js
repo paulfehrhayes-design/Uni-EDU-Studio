@@ -69,7 +69,7 @@ test('legacy walking alternates both legs, swings articulated arms, and ends neu
   assert.equal(frames.at(-1).joints.right_elbow_joint, 0);
 });
 
-test('Legacy concurrent arm and locomotion branches preview together and fork-join at the longer duration', () => {
+test('Legacy concurrent command sequences preview together and fork-join at the longer duration', () => {
   const motion = {
     id: 'sm_0123456789abcdef0123456789abcdef',
     name: 'Concurrent arm motion',
@@ -84,8 +84,12 @@ test('Legacy concurrent arm and locomotion branches preview together and fork-jo
   };
   const frames = buildLegacyG1SimulationFrames(
     'with robot.concurrent():\n'
-      + `    robot.shared_motion("${motion.id}")\n`
-      + '    robot.walktime(3)',
+      + '    with robot.sequence():\n'
+      + `        robot.shared_motion("${motion.id}")\n`
+      + '        robot.wait(1)\n'
+      + '    with robot.sequence():\n'
+      + '        robot.walktime(1.5)\n'
+      + '        robot.walktime(1.5)',
     { sharedMotions: [motion] },
   );
   const finalFrame = frames.at(-1);

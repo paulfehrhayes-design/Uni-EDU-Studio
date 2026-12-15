@@ -3713,6 +3713,94 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
         self.assertEqual(changed["lifecycle"]["test_status"], "untested")
         self.assertFalse(changed["lifecycle"]["approved"])
 
+    def test_deleting_arm_workspace_removes_its_publication_and_test_evidence(self):
+        workspace = self.workspace()
+        published_id = f"sm_{uuid.uuid4().hex}"
+        workspace["lifecycle"]["published_command"] = published_id
+        server._store_arm_workspace(workspace, "teacher", allow_stage_restore=True)
+        server.create_shared_starter_motion(
+            "Published arm action",
+            f"robot.arm_motion({json.dumps(workspace['id'])})",
+            "legacy",
+            "teacher",
+        )
+        conn = server.get_db_connection()
+        try:
+            row = conn.execute(
+                "SELECT motion_id FROM starter_motions WHERE code = ?",
+                (f"robot.arm_motion({json.dumps(workspace['id'])})",),
+            ).fetchone()
+            self.assertIsNotNone(row)
+            published_id = row["motion_id"]
+            workspace["lifecycle"]["published_command"] = published_id
+            server._store_arm_workspace(workspace, "teacher", allow_stage_restore=True)
+        finally:
+            conn.close()
+
+        result = server.delete_legacy_arm_workspace(
+            workspace["id"],
+            {"role": "teacher", "username": "teacher"},
+        )
+        self.assertEqual(result["status"], "deleted")
+        self.assertEqual(result["id"], workspace["id"])
+        self.assertEqual(result["published_motion_id"], published_id)
+        conn = server.get_db_connection()
+        try:
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM legacy_arm_workspaces WHERE username = ? AND workspace_id = ?",
+                ("teacher", workspace["id"]),
+            ).fetchone())
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM starter_motions WHERE motion_id = ?",
+                (published_id,),
+            ).fetchone())
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM legacy_arm_test_evidence WHERE username = ? AND workspace_id = ?",
+                ("teacher", workspace["id"]),
+            ).fetchone())
+        finally:
+            conn.close()
+
+    def test_arm_workspace_deletion_is_teacher_only_and_user_scoped(self):
+        with self.assertRaises(HTTPException) as raised:
+            server.delete_legacy_arm_workspace(
+                "arm-motion-test",
+                {"role": "student", "username": "student"},
+            )
+        self.assertEqual(raised.exception.status_code, 403)
+
+        with self.assertRaises(HTTPException) as raised:
+            server.delete_legacy_arm_workspace(
+                "missing-arm-motion",
+                {"role": "teacher", "username": "teacher"},
+            )
+        self.assertEqual(raised.exception.status_code, 404)
+
+    def test_teacher_arm_demo_runs_without_persisting_a_workspace(self):
+        workspace = self.workspace()
+        workspace["keyframes"][0]["transition_seconds"] = server.CONTROL_PERIOD_SECONDS
+        request = server.TeacherArmDemoRequest(
+            workspace=workspace,
+            confirm_robot_stationary=True,
+            confirm_arm_area_clear=True,
+        )
+        with patch.object(server, "ensure_sdk_motion_available"), patch.object(
+            server, "robot_status", return_value={"sdkAvailable": True, "running": False}
+        ), patch.object(server, "clear_robot_stop_request"), patch.object(
+            server,
+            "execute_teacher_arm_demo",
+            return_value={"status": "completed", "arm_control_released": True},
+        ) as execute_demo, patch.object(server, "stop_low_state_subscriber"):
+            result = server.run_teacher_arm_demo(request, {"role": "teacher", "username": "teacher"})
+
+        self.assertEqual(result["status"], "completed")
+        self.assertIn("nothing was saved", result["message"])
+        execute_demo.assert_called_once()
+        self.assertEqual(
+            server.list_legacy_arm_workspaces({"role": "teacher", "username": "teacher"})["workspaces"],
+            [],
+        )
+
     def test_workspace_migrates_legacy_return_duration_to_final_pose_hold(self):
         workspace = self.workspace()
         workspace["keyframes"][0]["hold_seconds"] = 0.5
@@ -3749,6 +3837,75 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(HTTPException, "Waist yaw"):
             server._validate_arm_workspace(workspace)
 
+    def test_recorded_return_samples_are_validated_and_invalidate_approval(self):
+        workspace = self.workspace()
+        release_target = list(server.DEFAULT_ARM_POSE_RAD)
+        release_target[0] = 0.45
+        workspace["return_samples"] = [{
+            "id": "release-1",
+            "target_rad": release_target,
+            "transition_seconds": 0.1,
+        }]
+        workspace["return_transition_seconds"] = 0.1
+        server._validate_arm_workspace(workspace)
+
+        workspace["return_samples"][0]["transition_seconds"] = 0.001
+        with self.assertRaisesRegex(HTTPException, "recorded return sample 1 is too short"):
+            server._validate_arm_workspace(workspace)
+
+        workspace["motion_type"] = "gesture"
+        workspace["keyframes"].append({
+            "id": "keyframe-2",
+            "target_rad": list(server.DEFAULT_ARM_POSE_RAD),
+            "transition_seconds": 0,
+            "hold_seconds": 0,
+        })
+        workspace["return_samples"] = [{
+            "id": f"release-{index}",
+            "target_rad": release_target,
+            "transition_seconds": 0.1,
+        } for index in range(128)]
+        with self.assertRaisesRegex(HTTPException, "130-target physical test limit"):
+            server._validate_arm_workspace(workspace)
+
+        workspace["return_samples"] = [{
+            "id": "release-1",
+            "target_rad": release_target,
+            "transition_seconds": 0.1,
+        }]
+        workspace["return_samples"][0]["transition_seconds"] = 0.1
+        server._store_arm_workspace(workspace, "teacher", allow_stage_restore=True)
+        workspace["return_samples"][0]["target_rad"][0] = 0.5
+        changed = server._store_arm_workspace(workspace, "teacher")
+        self.assertEqual(changed["lifecycle"]["test_status"], "untested")
+        self.assertFalse(changed["lifecycle"]["approved"])
+
+    def test_arm_physical_test_requires_recorded_return_samples_in_order(self):
+        workspace = self.workspace()
+        release_target = list(server.DEFAULT_ARM_POSE_RAD)
+        release_target[0] = 0.45
+        workspace["return_samples"] = [{
+            "id": "release-1",
+            "target_rad": release_target,
+            "transition_seconds": 0.1,
+        }]
+        workspace["return_transition_seconds"] = 0.1
+        request = server.LegacyArmTargetTestRequest(
+            targets_rad=[workspace["keyframes"][0]["target_rad"], list(server.DEFAULT_ARM_POSE_RAD)],
+            transition_seconds=[0, 0.1],
+            hold_seconds_by_target=[1, 0],
+            candidate_id=workspace["id"],
+            workspace=workspace,
+            confirm_robot_stationary=True,
+            confirm_arm_area_clear=True,
+        )
+        with patch.object(server, "ensure_sdk_motion_available"):
+            with self.assertRaisesRegex(HTTPException, "does not match the saved trajectory"):
+                server.run_legacy_arm_target_test(
+                    request,
+                    {"role": "teacher", "username": "teacher"},
+                )
+
     def test_workspace_validation_rejects_body_intersection_and_colliding_transition(self):
         workspace = self.workspace()
         workspace["keyframes"][0]["target_rad"] = [
@@ -3759,12 +3916,12 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
             server._validate_arm_workspace(workspace)
 
         from_target = [
-            0.8349225622905807, 0.8612893787439557, -1.043680551849345, 0.6674618576008682, 1.8071769827805184,
-            1.00521565493214, -1.104688732782382, -0.19674352474834533, 0.7929403376275612, 0.16837002746003904,
+            -2.6387624205835163, -0.16749841105891394, -2.567105369204655, -0.2859221752244049, 0.6076342563331125,
+            0.6918672302784401, -0.5308308464521543, -1.0842750067776068, -0.8441541478503496, -0.011344014201313257,
         ]
         to_target = [
-            -0.0463577180796908, 0.32466801507888343, -0.6929878416684884, 0.2947975628657371, 0.9332957954055283,
-            -0.7912186634806155, -0.8966441667998074, 1.167165174795178, 0.7384714788306846, 0.5239724809010093,
+            1.503431018451229, -0.26484359332593166, 0.5955426988005637, -0.636460356770549, -0.1646409305557608,
+            -1.4100507802190259, 0.39235709491185844, -0.21459447645116603, -0.961234364756383, 0.2916788547672331,
         ]
         workspace = self.workspace()
         workspace["motion_type"] = "gesture"
@@ -3973,7 +4130,7 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
             "Observed the whole motion.",
         )
 
-    def test_gesture_test_requires_the_repeat_transition_before_return(self):
+    def test_gesture_test_returns_to_rest_without_an_unrequested_repeat(self):
         workspace = self.workspace()
         workspace["motion_type"] = "gesture"
         first_frame = workspace["keyframes"][0]
@@ -3991,14 +4148,16 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
             targets_rad=[
                 first_frame["target_rad"],
                 second_target,
+                first_frame["target_rad"],
                 list(server.DEFAULT_ARM_POSE_RAD),
             ],
             transition_seconds=[
                 first_frame["transition_seconds"],
                 0.1,
                 workspace["return_transition_seconds"],
+                workspace["return_transition_seconds"],
             ],
-            hold_seconds_by_target=[first_frame["hold_seconds"], 0, 0],
+            hold_seconds_by_target=[first_frame["hold_seconds"], 0, 0, 0],
             candidate_id=workspace["id"],
             workspace=workspace,
             confirm_robot_stationary=True,
@@ -4012,6 +4171,57 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
                 )
         self.assertEqual(raised.exception.status_code, 400)
         self.assertIn("does not match the saved trajectory", raised.exception.detail)
+
+    def test_teacher_can_explicitly_accept_sensor_differences_and_publish(self):
+        workspace = self.workspace()
+        lifecycle = workspace["lifecycle"]
+        evidence_id = lifecycle["test_evidence"]["evidence_id"]
+        lifecycle["test_status"] = "failed"
+        lifecycle["test_evidence"]["passed_threshold"] = False
+        lifecycle["approved"] = False
+        lifecycle.pop("teacher_review", None)
+        conn = server.get_db_connection()
+        try:
+            conn.execute(
+                "UPDATE legacy_arm_test_evidence SET evidence_json = ? WHERE evidence_id = ?",
+                (json.dumps({
+                    "evidence_id": evidence_id,
+                    "workspace_id": workspace["id"],
+                    "passed_threshold": False,
+                }), evidence_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        server._store_arm_workspace(workspace, "teacher", allow_stage_restore=True)
+
+        with self.assertRaises(HTTPException) as raised:
+            server.approve_legacy_arm_workspace(
+                workspace["id"],
+                server.ArmMotionApprovalRequest(teacher_observation_confirmed=True),
+                {"role": "teacher", "username": "teacher"},
+            )
+        self.assertEqual(raised.exception.status_code, 409)
+
+        approved = server.approve_legacy_arm_workspace(
+            workspace["id"],
+            server.ArmMotionApprovalRequest(
+                teacher_observation_confirmed=True,
+                accept_sensor_accuracy_differences=True,
+                observation_notes="Observed and accepted the sensor variance.",
+            ),
+            {"role": "teacher", "username": "teacher"},
+        )
+        self.assertTrue(approved["lifecycle"]["approved"])
+        self.assertTrue(
+            approved["lifecycle"]["teacher_review"]["accepted_sensor_accuracy_differences"]
+        )
+        published = server.publish_legacy_arm_workspace(
+            workspace["id"],
+            {"role": "teacher", "username": "teacher"},
+        )
+        self.assertTrue(published["workspace"]["lifecycle"]["published_command"])
+        self.assertEqual(server.get_published_arm_workspace(workspace["id"])["id"], workspace["id"])
 
     def test_unsigned_import_cannot_restore_approval_and_signed_export_can(self):
         workspace = self.workspace()

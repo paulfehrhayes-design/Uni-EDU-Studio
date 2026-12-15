@@ -380,6 +380,18 @@ class RosLidarProviderTests(unittest.TestCase):
 
         self.assertEqual([point.x for point in filtered], [1.0, 3.0])
 
+    @unittest.skipIf(numpy is None, "NumPy is provided by the ROS runtime, not the backend test environment.")
+    def test_livox_tag_filter_vectorizes_structured_point_clouds(self):
+        points = numpy.array(
+            [(1.0, 0), (2.0, 1), (3.0, 16), (4.0, 17)],
+            dtype=[("x", "f4"), ("tag", "u1")],
+        )
+
+        filtered = ros_lidar_provider.filter_livox_noise_tags(points)
+
+        self.assertIsInstance(filtered, numpy.ndarray)
+        self.assertEqual(filtered["x"].tolist(), [1.0, 3.0])
+
     def test_joint_state_http_endpoint_requires_token_and_disables_caching(self):
         from threading import Thread
 

@@ -41,6 +41,7 @@ import TeacherPositionRecorder from './components/TeacherPositionRecorder.jsx';
 import TeacherCalibrationLoadTest from './components/TeacherCalibrationLoadTest.jsx';
 import LegacyArmTargetTester from './components/LegacyArmTargetTester.jsx';
 import ArmMotionPlanner from './components/ArmMotionPlanner.jsx';
+import TeacherArmActionCreator from './components/TeacherArmActionCreator.jsx';
 import TeacherRobotControls from './components/TeacherRobotControls.jsx';
 import SensorStreamPreview from './components/SensorStreamPreview.jsx';
 
@@ -54,6 +55,7 @@ const PLANNER_PATH_MODES = Object.freeze({
 });
 
 const ARM_MOTION_PLANNER_PATH = '/arm-motion-planner';
+const TEACHER_ARM_DEMO_PATH = '/teacher-arm-demo';
 
 const PLANNER_MODE_LABELS = Object.freeze({
   manual: 'Normal path',
@@ -1199,10 +1201,22 @@ export default function App() {
     setAppPath(ARM_MOTION_PLANNER_PATH);
   }, []);
 
+  const openTeacherArmDemo = useCallback(() => {
+    armPlannerReturnPathRef.current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    window.history.pushState({}, '', TEACHER_ARM_DEMO_PATH);
+    setAppPath(TEACHER_ARM_DEMO_PATH);
+  }, []);
+
   const closeArmMotionPlanner = useCallback(() => {
     const returnPath = armPlannerReturnPathRef.current || '/';
     window.history.pushState({}, '', returnPath);
     setArmPlannerWorkspace(null);
+    setAppPath(window.location.pathname);
+  }, []);
+
+  const closeTeacherArmDemo = useCallback(() => {
+    const returnPath = armPlannerReturnPathRef.current || '/';
+    window.history.pushState({}, '', returnPath);
     setAppPath(window.location.pathname);
   }, []);
 
@@ -3706,7 +3720,9 @@ export default function App() {
     [...allBlocks, ...commandBlocks].forEach(blockDef => {
       if (blockDef.type === 'g1_concurrent_action') {
         pythonGenerator.forBlock[blockDef.type] = (block, generator) => (
-          `with robot.concurrent():\n${generator.statementToCode(block, 'DO')}${generator.statementToCode(block, 'WHILE')}`
+          `with robot.concurrent():\n`
+          + `    with robot.sequence():\n${generator.statementToCode(block, 'DO')}`
+          + `    with robot.sequence():\n${generator.statementToCode(block, 'WHILE')}`
         );
         return;
       }
@@ -4597,8 +4613,8 @@ export default function App() {
           else if (parentConnection) parentConnection.connect(block.previousConnection);
           if (node.type === 'repeat') createBlocks(node.body, block.getInput('DO').connection);
           if (node.type === 'concurrent') {
-            createBlocks([node.actions[0]], block.getInput('DO').connection);
-            createBlocks([node.actions[1]], block.getInput('WHILE').connection);
+            createBlocks(node.branches[0], block.getInput('DO').connection);
+            createBlocks(node.branches[1], block.getInput('WHILE').connection);
           }
           if (node.type === 'condition') {
             createBlocks(node.then, block.getInput('DO0').connection);
@@ -5163,6 +5179,31 @@ export default function App() {
     );
   }
 
+  if (appPath === TEACHER_ARM_DEMO_PATH) {
+    if (currentUser.role !== 'teacher') {
+      return (
+        <main className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
+          <section className="max-w-md rounded-xl border border-slate-200 bg-white p-6 text-center shadow-sm">
+            <h1 className="text-lg font-bold text-slate-900">Teacher access required</h1>
+            <p className="mt-2 text-sm text-slate-600">The live arm demo is only available to teachers.</p>
+            <button type="button" onClick={closeTeacherArmDemo} className="mt-4 rounded-md bg-slate-800 px-4 py-2 text-sm font-semibold text-white">
+              Return to Uni-EDU Studio
+            </button>
+          </section>
+        </main>
+      );
+    }
+
+    return (
+      <TeacherArmActionCreator
+        apiFetch={apiFetch}
+        connected={isRobotConnected}
+        blocked={isOtherRobotOperationActive}
+        onClose={closeTeacherArmDemo}
+      />
+    );
+  }
+
   if (appPath === ARM_MOTION_PLANNER_PATH) {
     if (currentUser.role !== 'teacher') {
       return (
@@ -5444,6 +5485,13 @@ export default function App() {
                 selectedRecordingId={recordedMotionPreview?.id}
                 blockedByOtherMotion={isOtherRobotOperationActive}
               />
+                <button
+                  type="button"
+                  onClick={openTeacherArmDemo}
+                  className="mb-3 w-full rounded-md border border-emerald-500 bg-emerald-950 px-3 py-2 text-left text-xs font-semibold text-emerald-100 hover:bg-emerald-900"
+                >
+                  Open live arm demo
+                </button>
                 <LegacyArmTargetTester
                   apiFetch={apiFetch}
                   connected={isRobotConnected}

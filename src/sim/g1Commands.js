@@ -168,7 +168,7 @@ const commandGroups = [
       'arm_action',
       'Run arm preset',
       'Gestures',
-      'Run the selected arm preset. Presets that finish raised hold for their recorded action runtime plus 20 seconds, then request Release Arm. Locomotion may continue during the preset. Stop cannot cancel an arm preset after acceptance; keep the area clear.',
+      'Run the selected arm preset. Presets that finish raised hold for their recorded action runtime plus 20 seconds, then request Release Arm unless you request it earlier. Other commands may run during the hold, but another arm action requires release or hold expiry. Stop cannot cancel an arm preset after acceptance; keep the area clear.',
       [choiceArgument('ACTION', 'arm preset', ARM_PRESETS, 'hands up')],
     ),
     command(
@@ -476,21 +476,26 @@ function advanceArmActionFlow(nodes, initialStates = [{ explicitHold: null, auto
   let states = initialStates;
   for (const node of nodes) {
     if (node.type === 'concurrent') {
-      const armAction = node.actions.find((action) => (
+      const armBranchIndex = node.branches.findIndex((branch) => branch.some((action) => (
         action.type === 'command' && [
           'arm_action', 'hold_arm', 'arm_motion', 'pose', 'gesture', 'gesture_for',
           'gesture_for_finish', 'gesture_while_stop', 'gesture_while_finish', 'pose_while',
         ].includes(action.method)
-      ));
+      )));
+      const armBranch = armBranchIndex >= 0 ? node.branches[armBranchIndex] : null;
+      const branchDuration = (branch) => branch.reduce(
+        (duration, action) => duration + estimatedLegacyCommandDuration(action),
+        0,
+      );
+      const armDuration = armBranch ? branchDuration(armBranch) : 0;
       const otherDuration = Math.max(
         0,
-        ...node.actions
-          .filter((action) => action !== armAction)
-          .map(estimatedLegacyCommandDuration),
+        ...node.branches
+          .filter((_, index) => index !== armBranchIndex)
+          .map(branchDuration),
       );
-      const armDuration = armAction ? estimatedLegacyCommandDuration(armAction) : 0;
-      const result = armAction
-        ? advanceArmActionFlow([armAction], states)
+      const result = armBranch
+        ? advanceArmActionFlow(armBranch, states)
         : { states, conflict: null };
       if (result.conflict) return result;
       const elapsedAfterArm = Math.max(0, Math.max(armDuration, otherDuration) - armDuration);
@@ -535,20 +540,6 @@ function advanceArmActionFlow(nodes, initialStates = [{ explicitHold: null, auto
       }
       const preset = node.values[0];
       if (node.method === 'arm_action' && preset === 'release arm') {
-        if (state.explicitHold) {
-          nextStates.push({ explicitHold: null, autoHoldRemaining: 0, heldGesture: null });
-          continue;
-        }
-        if (state.autoHoldRemaining > 0) {
-          return {
-            states,
-            conflict: {
-              previousAction: state.heldGesture,
-              nextAction: preset,
-              remaining: state.autoHoldRemaining,
-            },
-          };
-        }
         nextStates.push({ explicitHold: null, autoHoldRemaining: 0, heldGesture: null });
         continue;
       }
@@ -597,7 +588,7 @@ function validateLegacyArmActionFlow(nodes) {
   if (!conflict) return;
   if (!conflict.explicit) {
     throw new Error(
-      `Cannot submit or run this Legacy sequence: the ${conflict.previousAction} gesture is still active for about ${conflict.remaining.toFixed(1)} more seconds. The arm action "${conflict.nextAction}" cannot run during that 20-second hold. Add a wait until the gesture returns to its default position, or move "${conflict.nextAction}" after it.`,
+      `Cannot submit or run this Legacy sequence: the ${conflict.previousAction} gesture is still active for about ${conflict.remaining.toFixed(1)} more seconds. The arm action "${conflict.nextAction}" cannot run during that 20-second hold. Wait for the gesture to return to its default position or request robot.arm_action("release arm") before "${conflict.nextAction}".`,
     );
   }
   throw new Error(
@@ -639,28 +630,44 @@ const LEGACY_ARM_METHODS = new Set([
 ]);
 const LEGACY_POSTURE_METHODS = new Set(['stand', 'squat_to_stand', 'lie_to_stand', 'stand_to_squat']);
 
-function validateConcurrentActions(actions, lineNumber) {
-  const resources = actions.map(({ method }) => (
+function validateConcurrentActions(branches, lineNumber) {
+  const resources = branches.map((branch) => new Set(branch.map(({ method }) => (
     LEGACY_LOCOMOTION_METHODS.has(method)
       ? 'locomotion'
-      : LEGACY_ARM_METHODS.has(method)
+      : LEGACY_ARM_METHODS.has(method) || method === 'shared_motion'
         ? 'arm'
         : LEGACY_POSTURE_METHODS.has(method)
           ? 'posture'
-          : method === 'shared_motion' ? 'unknown' : 'other'
-  ));
-  if (resources.includes('posture')) {
+          : 'other'
+  ))));
+  if (resources.some((branchResources) => branchResources.has('posture'))) {
     throw new Error(`Concurrent actions on line ${lineNumber} cannot include posture commands.`);
   }
-  if (resources.filter((resource) => resource === 'arm').length > 1) {
+  if (resources.some((branchResources) => (
+    branchResources.has('arm') && branchResources.has('locomotion')
+  ))) {
+    throw new Error(`A concurrent sequence on line ${lineNumber} cannot mix arm and locomotion commands.`);
+  }
+  if (resources.filter((branchResources) => branchResources.has('arm')).length > 1) {
     throw new Error(`Concurrent actions on line ${lineNumber} cannot run two arm commands at once.`);
   }
-  if (resources.filter((resource) => resource === 'locomotion').length > 1) {
+  if (resources.filter((branchResources) => branchResources.has('locomotion')).length > 1) {
     throw new Error(`Concurrent actions on line ${lineNumber} cannot run two locomotion commands at once.`);
   }
-  if (!resources.some((resource) => ['arm', 'locomotion', 'unknown'].includes(resource))) {
+  if (!resources.some((branchResources) => (
+    branchResources.has('arm') || branchResources.has('locomotion')
+  ))) {
     throw new Error(`Concurrent actions on line ${lineNumber} must include an arm or locomotion command.`);
   }
+  branches.forEach((branch) => {
+    if (branch.some((action) => ['pose_while', 'gesture_while_stop', 'gesture_while_finish'].includes(action.method))
+      && branch.length !== 1) {
+      throw new Error(`Concurrent hold commands on line ${lineNumber} must be the only command in their sequence.`);
+    }
+    if (!branch.length || branch.some((node) => node.type !== 'command')) {
+      throw new Error(`Each concurrent sequence on line ${lineNumber} must contain simple robot commands.`);
+    }
+  });
 }
 
 function parseLines(lines, startIndex, indentLevel, depth, booleanVariables = new Set()) {
@@ -742,16 +749,51 @@ function parseLines(lines, startIndex, indentLevel, depth, booleanVariables = ne
     if (text === 'with robot.concurrent():') {
       const bodyStart = nextProgramLine(lines, index + 1);
       if (bodyStart >= lines.length || lines[bodyStart].indent <= indentLevel) {
-        throw new Error(`Concurrent action on line ${lineNumber} needs one action in each slot.`);
+        throw new Error(`Concurrent action on line ${lineNumber} needs a sequence in each slot.`);
       }
-      const [actions, nextIndex] = parseLines(
-        lines, bodyStart, lines[bodyStart].indent, depth + 1, new Set(booleanVariables),
-      );
-      if (actions.length !== 2 || actions.some((node) => node.type !== 'command')) {
-        throw new Error(`Concurrent action on line ${lineNumber} must contain exactly two simple robot commands.`);
+      let branches;
+      let nextIndex;
+      if (lines[bodyStart].text === 'with robot.sequence():') {
+        const branchIndent = lines[bodyStart].indent;
+        branches = [];
+        let branchStart = bodyStart;
+        while (
+          branchStart < lines.length
+          && lines[branchStart].indent === branchIndent
+          && lines[branchStart].text === 'with robot.sequence():'
+        ) {
+          const sequenceStart = nextProgramLine(lines, branchStart + 1);
+          if (sequenceStart >= lines.length || lines[sequenceStart].indent <= branchIndent) {
+            throw new Error(`Concurrent sequence on line ${lines[branchStart].lineNumber} has no commands.`);
+          }
+          const [sequence, sequenceEnd] = parseLines(
+            lines,
+            sequenceStart,
+            lines[sequenceStart].indent,
+            depth + 2,
+            new Set(booleanVariables),
+          );
+          branches.push(sequence);
+          branchStart = nextProgramLine(lines, sequenceEnd);
+        }
+        if (branches.length !== 2) {
+          throw new Error(`Concurrent action on line ${lineNumber} must contain exactly two sequences.`);
+        }
+        nextIndex = branchStart;
+      } else {
+        const [actions, parsedEnd] = parseLines(
+          lines, bodyStart, lines[bodyStart].indent, depth + 1, new Set(booleanVariables),
+        );
+        if (actions.length !== 2 || actions.some((node) => node.type !== 'command')) {
+          throw new Error(
+            `Concurrent action on line ${lineNumber} must use two robot commands or two explicit robot.sequence() blocks.`,
+          );
+        }
+        branches = actions.map((action) => [action]);
+        nextIndex = parsedEnd;
       }
-      validateConcurrentActions(actions, lineNumber);
-      nodes.push({ type: 'concurrent', actions });
+      validateConcurrentActions(branches, lineNumber);
+      nodes.push({ type: 'concurrent', branches });
       index = nextIndex;
       continue;
     }
@@ -796,7 +838,9 @@ export function parseG1Program(code = '') {
       if (['gesture_while_stop', 'gesture_while_finish'].includes(node.method) && !inConcurrent) {
         throw new Error(`robot.${node.method} must be used inside with robot.concurrent().`);
       }
-      if (node.type === 'concurrent') validatePoseWhile(node.actions, true);
+      if (node.type === 'concurrent') {
+        node.branches.forEach((branch) => validatePoseWhile(branch, true));
+      }
       if (node.type === 'repeat') validatePoseWhile(node.body);
       if (node.type === 'condition') {
         validatePoseWhile(node.then);
@@ -809,7 +853,9 @@ export function parseG1Program(code = '') {
     if (node.type === 'command') return total + 1;
     if (node.type === 'boolean_assignment') return total;
     if (node.type === 'repeat') return total + node.times * commandCount(node.body);
-    if (node.type === 'concurrent') return total + commandCount(node.actions);
+    if (node.type === 'concurrent') {
+      return total + node.branches.reduce((count, branch) => count + commandCount(branch), 0);
+    }
     return total + Math.max(commandCount(node.then), commandCount(node.else));
   }, 0);
   if (commandCount(normalized) > 400) {
@@ -846,8 +892,9 @@ export function formatG1Program(nodes, indent = 0) {
       return `${padding}for _ in range(${node.times}):\n${formatG1Program(node.body, indent + 4)}`;
     }
     if (node.type === 'concurrent') {
-      return `${padding}with robot.concurrent():\n${node.actions
-        .map((action) => `${' '.repeat(indent + 4)}${action.code}`)
+      const sequenceIndent = ' '.repeat(indent + 4);
+      return `${padding}with robot.concurrent():\n${node.branches
+        .map((branch) => `${sequenceIndent}with robot.sequence():\n${formatG1Program(branch, indent + 8)}`)
         .join('\n')}`;
     }
     const thenBody = formatG1Program(node.then, indent + 4);
@@ -870,7 +917,7 @@ export function getG1BlocklyConcurrentBlock() {
     previousStatement: null,
     nextStatement: null,
     colour: 210,
-    tooltip: 'Start one arm or locomotion command alongside another. The next block starts when both commands finish.',
+    tooltip: 'Run each command sequence at the same time. The next block starts when both sequences finish.',
   };
 }
 

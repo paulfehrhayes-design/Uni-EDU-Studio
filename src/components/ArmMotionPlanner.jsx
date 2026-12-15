@@ -14,6 +14,7 @@ import {
   DEFAULT_ARM_POSE_RAD,
   G1_ARM_JOINT_NAMES,
   maximumArmMotionDelta,
+  minimumArmTransitionSeconds,
   buildArmMotionFrames,
   createArmMotionWorkspace,
   createRobotTrajectoryTargets,
@@ -32,6 +33,7 @@ import {
   clampG1ArmJointPosition,
   G1_ARM_JOINT_LIMITS,
   G1_WAIST_YAW_LIMITS,
+  G1_WAIST_YAW_MAX_SPEED_RAD_PER_SECOND,
   roundG1ArmJointPosition,
 } from '../sim/g1ArmJointLimits.js';
 import {
@@ -67,11 +69,17 @@ function peakSpeedMultiplier(profile) {
 }
 
 function minimumTransitionSeconds(from, to, profile, fromWaistYawRad = 0, toWaistYawRad = 0) {
-  return Math.max(
-    ARM_CONTROL_PERIOD_SECONDS,
-    (getMaximumJointDelta(from, to, fromWaistYawRad, toWaistYawRad) * peakSpeedMultiplier(profile))
-      / ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
+  return minimumArmTransitionSeconds(
+    from,
+    to,
+    profile,
+    fromWaistYawRad,
+    toWaistYawRad,
   );
+}
+
+function formatMinimumDuration(seconds) {
+  return (Math.ceil(seconds * 1000 - 1e-9) / 1000).toFixed(3);
 }
 
 function transitionSpeedForDuration(from, to, duration, profile, fromWaistYawRad = 0, toWaistYawRad = 0) {
@@ -117,6 +125,11 @@ function diagnosticJointIndexes(diagnostic) {
     ...diagnostic.repeatCollisionJointIndexes,
     ...diagnostic.returnCollisionJointIndexes,
   ])];
+}
+
+function jointDisplayName(jointName) {
+  const index = G1_ARM_JOINT_NAMES.indexOf(jointName);
+  return JOINT_LABELS[index] || (jointName === 'waist_yaw_joint' ? 'Waist yaw' : jointName);
 }
 
 function describeFrameDiagnostics(diagnostic) {
@@ -174,6 +187,7 @@ function workspaceContentSignature(workspace) {
     workspace.motion_type,
     workspace.keyframes.map((frame) => [frame.target_rad, frame.waist_yaw_rad, frame.hold_seconds]),
     workspace.transitions.map((transition) => transition.duration_seconds),
+    workspace.return_samples,
     workspace.return_transition_seconds,
     workspace.trajectory_profile,
     workspace.preview_sample_hz,
@@ -196,6 +210,7 @@ function updateWorkspace(setWorkspace, updater, onRejected) {
       current.motion_type,
       current.keyframes,
       current.transitions,
+      current.return_samples,
       current.return_transition_seconds,
       current.trajectory_profile,
       current.ending,
@@ -203,6 +218,7 @@ function updateWorkspace(setWorkspace, updater, onRejected) {
       updated.motion_type,
       updated.keyframes,
       updated.transitions,
+      updated.return_samples,
       updated.return_transition_seconds,
       updated.trajectory_profile,
       updated.ending,
@@ -222,6 +238,7 @@ function ensureSafeTiming(
   returnTransitionSeconds,
   previousKeyframes = keyframes,
   trajectoryProfile = 'smoothstep',
+  returnSamples = [],
 ) {
   let previous = DEFAULT_ARM_POSE_RAD;
   let previousWaistYawRad = 0;
@@ -241,7 +258,7 @@ function ensureSafeTiming(
       ? previousKeyframes[previousIndex - 1].waist_yaw_rad ?? 0
       : 0;
     const previousDuration = oldTransition?.duration_seconds;
-    const duration = Number.isInteger(previousIndex) && Number.isFinite(previousDuration)
+    const retimedDuration = Number.isInteger(previousIndex) && Number.isFinite(previousDuration)
       ? retimeTransitionAtConstantSpeed(
         previousFrom,
         previousKeyframes[previousIndex].target_rad,
@@ -261,6 +278,16 @@ function ensureSafeTiming(
         previousWaistYawRad,
         frame.waist_yaw_rad ?? 0,
       );
+    const duration = Math.max(
+      retimedDuration,
+      minimumTransitionSeconds(
+      previous,
+      frame.target_rad,
+      trajectoryProfile,
+      previousWaistYawRad,
+      frame.waist_yaw_rad ?? 0,
+      ),
+    );
     previous = frame.target_rad;
     previousWaistYawRad = frame.waist_yaw_rad ?? 0;
     return {
@@ -278,33 +305,66 @@ function ensureSafeTiming(
     delete cleanFrame.transition;
     return cleanFrame;
   });
+  let returnFromTarget = safeFrames.at(-1)?.target_rad || DEFAULT_ARM_POSE_RAD;
+  let returnFromWaistYawRad = safeFrames.at(-1)?.waist_yaw_rad ?? 0;
+  const safeReturnSamples = returnSamples.map((sample) => {
+    const transitionSeconds = Math.max(
+      sample.transition_seconds,
+      minimumTransitionSeconds(
+        returnFromTarget,
+        sample.target_rad,
+        trajectoryProfile,
+        returnFromWaistYawRad,
+        sample.waist_yaw_rad ?? 0,
+      ),
+    );
+    returnFromTarget = sample.target_rad;
+    returnFromWaistYawRad = sample.waist_yaw_rad ?? 0;
+    return { ...sample, transition_seconds: transitionSeconds };
+  });
   const lastTarget = safeFrames.at(-1)?.target_rad || DEFAULT_ARM_POSE_RAD;
   const previousLastTarget = previousKeyframes.at(-1)?.target_rad || DEFAULT_ARM_POSE_RAD;
   const previousLastWaistYawRad = previousKeyframes.at(-1)?.waist_yaw_rad ?? 0;
-  const nextLastWaistYawRad = safeFrames.at(-1)?.waist_yaw_rad ?? 0;
+  const previousReturnTarget = returnSamples.at(-1)?.target_rad || previousLastTarget;
+  const previousReturnWaistYawRad = returnSamples.at(-1)?.waist_yaw_rad
+    ?? previousLastWaistYawRad;
+  const nextReturnTarget = safeReturnSamples.at(-1)?.target_rad || lastTarget;
+  const nextReturnWaistYawRad = safeReturnSamples.at(-1)?.waist_yaw_rad
+    ?? safeFrames.at(-1)?.waist_yaw_rad
+    ?? 0;
   const previousReturnDuration = Number.isFinite(returnTransitionSeconds)
     ? returnTransitionSeconds
     : defaultTransitionSeconds(
-      previousLastTarget,
+      previousReturnTarget,
       DEFAULT_ARM_POSE_RAD,
       trajectoryProfile,
-      previousLastWaistYawRad,
+      previousReturnWaistYawRad,
       0,
     );
   return {
     keyframes: safeFrames,
     transitions: adjusted.map(({ transition }) => transition),
-    return_transition_seconds: retimeTransitionAtConstantSpeed(
-      previousLastTarget,
-      DEFAULT_ARM_POSE_RAD,
-      previousReturnDuration,
-      lastTarget,
-      DEFAULT_ARM_POSE_RAD,
-      trajectoryProfile,
-      previousLastWaistYawRad,
-      0,
-      nextLastWaistYawRad,
-      0,
+    return_samples: safeReturnSamples,
+    return_transition_seconds: Math.max(
+      retimeTransitionAtConstantSpeed(
+        previousReturnTarget,
+        DEFAULT_ARM_POSE_RAD,
+        previousReturnDuration,
+        nextReturnTarget,
+        DEFAULT_ARM_POSE_RAD,
+        trajectoryProfile,
+        previousReturnWaistYawRad,
+        0,
+        nextReturnWaistYawRad,
+        0,
+      ),
+      minimumTransitionSeconds(
+        nextReturnTarget,
+        DEFAULT_ARM_POSE_RAD,
+        trajectoryProfile,
+        nextReturnWaistYawRad,
+        0,
+      ),
     ),
     ending,
   };
@@ -348,6 +408,8 @@ export default function ArmMotionPlanner({
   const [confirmStationary, setConfirmStationary] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmObserved, setConfirmObserved] = useState(false);
+  const [confirmSensorDifferences, setConfirmSensorDifferences] = useState(false);
+  const [testGestureRepeat, setTestGestureRepeat] = useState(false);
   const [observationNotes, setObservationNotes] = useState('');
   const backupInputRef = useRef(null);
   const lastTickRef = useRef(0);
@@ -362,8 +424,11 @@ export default function ArmMotionPlanner({
   const activeArmJointIndexes = G1_ARM_JOINT_NAMES
     .map((_, index) => index)
     .filter((index) => (activeArmSide === 'left' ? index < 5 : index >= 5));
-  const returnFromTarget = workspace.keyframes.at(-1).target_rad;
-  const returnWaistYaw = workspace.keyframes.at(-1).waist_yaw_rad ?? 0;
+  const returnFromTarget = workspace.return_samples?.at(-1)?.target_rad
+    || workspace.keyframes.at(-1).target_rad;
+  const returnWaistYaw = workspace.return_samples?.at(-1)?.waist_yaw_rad
+    ?? workspace.keyframes.at(-1).waist_yaw_rad
+    ?? 0;
   const returnJointDelta = getMaximumJointDelta(returnFromTarget, DEFAULT_ARM_POSE_RAD, returnWaistYaw, 0);
   const returnTransitionSpeed = transitionSpeedForDuration(
     returnFromTarget,
@@ -382,6 +447,7 @@ export default function ArmMotionPlanner({
     motion_type: workspace.motion_type,
     keyframes: workspace.keyframes,
     transitions: workspace.transitions,
+    return_samples: workspace.return_samples,
     return_transition_seconds: workspace.return_transition_seconds,
     preview_sample_hz: workspace.preview_sample_hz,
     ending: workspace.ending,
@@ -392,6 +458,7 @@ export default function ArmMotionPlanner({
     workspace.motion_type,
     workspace.keyframes,
     workspace.transitions,
+    workspace.return_samples,
     workspace.return_transition_seconds,
     workspace.preview_sample_hz,
     workspace.ending,
@@ -412,9 +479,6 @@ export default function ArmMotionPlanner({
     () => buildArmMotionFrames(workspace, { allowUnsafePreview: isLegacyAction }),
     [workspace, isLegacyAction],
   );
-  const robotTrajectory = useMemo(() => (
-    workspaceSafetyError ? { targets: [] } : createRobotTrajectoryTargets(workspace)
-  ), [workspace, workspaceSafetyError]);
   const timeline = useMemo(() => getArmMotionTimeline(workspace), [workspace]);
   const duration = previewFrames.at(-1)?.time || 0;
   const nearestPreviewFrame = previewFrames.reduce((nearest, frame) => (
@@ -490,6 +554,8 @@ export default function ArmMotionPlanner({
     setConfirmStationary(false);
     setConfirmClear(false);
     setConfirmObserved(false);
+    setConfirmSensorDifferences(false);
+    setTestGestureRepeat(false);
     setObservationNotes('');
     setMessage(
       `${draft.name} opened as an unsaved draft. Edit until all targets and paths pass safety checks, then save before testing.`,
@@ -546,6 +612,8 @@ export default function ArmMotionPlanner({
         setConfirmStationary(false);
         setConfirmClear(false);
         setConfirmObserved(false);
+        setConfirmSensorDifferences(false);
+        setTestGestureRepeat(false);
         setObservationNotes('');
       })
       .catch((error) => {
@@ -625,6 +693,7 @@ export default function ArmMotionPlanner({
         current.return_transition_seconds,
         current.keyframes,
         current.trajectory_profile,
+        current.return_samples,
       );
       return { ...current, ...safe };
     }, setMessage);
@@ -649,6 +718,7 @@ export default function ArmMotionPlanner({
           current.return_transition_seconds,
           current.keyframes,
           current.trajectory_profile,
+          current.return_samples,
         ),
       };
     }, setMessage);
@@ -715,6 +785,7 @@ export default function ArmMotionPlanner({
           current.return_transition_seconds,
           current.keyframes,
           current.trajectory_profile,
+          current.return_samples,
         ),
       };
     }, setMessage);
@@ -803,8 +874,8 @@ export default function ArmMotionPlanner({
 
   const updateReturnTransition = (value) => {
     if (!Number.isFinite(value)) return;
-    const from = workspace.keyframes.at(-1).target_rad;
-    const fromWaistYawRad = workspace.keyframes.at(-1).waist_yaw_rad ?? 0;
+    const from = returnFromTarget;
+    const fromWaistYawRad = returnWaistYaw;
     const minimum = minimumTransitionSeconds(
       from,
       DEFAULT_ARM_POSE_RAD,
@@ -820,8 +891,8 @@ export default function ArmMotionPlanner({
 
   const updateReturnTransitionSpeed = (speed) => {
     if (!Number.isFinite(speed)) return;
-    const from = workspace.keyframes.at(-1).target_rad;
-    const fromWaistYawRad = workspace.keyframes.at(-1).waist_yaw_rad ?? 0;
+    const from = returnFromTarget;
+    const fromWaistYawRad = returnWaistYaw;
     const minimumSpeed = Math.max(
       Number.EPSILON,
       transitionSpeedForDuration(
@@ -868,6 +939,7 @@ export default function ArmMotionPlanner({
           current.return_transition_seconds,
           current.keyframes,
           current.trajectory_profile,
+          current.return_samples,
         ),
       }), setMessage);
       setSelectedId(frame.id);
@@ -916,6 +988,7 @@ export default function ArmMotionPlanner({
         current.return_transition_seconds,
         current.keyframes,
         current.trajectory_profile,
+        current.return_samples,
       ),
     }), setMessage);
   };
@@ -960,6 +1033,7 @@ export default function ArmMotionPlanner({
         current.return_transition_seconds,
         current.keyframes,
         current.trajectory_profile,
+        current.return_samples,
       ),
     }), setMessage);
     setSelectedId(newFrame.id);
@@ -980,6 +1054,7 @@ export default function ArmMotionPlanner({
           current.return_transition_seconds,
           current.keyframes,
           current.trajectory_profile,
+          current.return_samples,
         ),
       };
     }, setMessage);
@@ -1000,6 +1075,7 @@ export default function ArmMotionPlanner({
         current.return_transition_seconds,
         current.keyframes,
         current.trajectory_profile,
+        current.return_samples,
       ),
     }), setMessage);
     setSelectedId(next.id);
@@ -1043,6 +1119,45 @@ export default function ArmMotionPlanner({
     }
   };
 
+  const deleteSavedAction = async () => {
+    if (!savedWorkspace) return;
+    const publishedId = savedWorkspace.lifecycle?.published_command;
+    const details = [
+      `Delete "${savedWorkspace.name}" from your Action library?`,
+      publishedId ? 'Its published student action will also be removed.' : '',
+      hasUnsavedChanges ? 'Unsaved edits to this action will be discarded.' : '',
+    ].filter(Boolean).join('\n\n');
+    if (!window.confirm(details)) return;
+
+    setBusy(true);
+    setMessage('');
+    try {
+      const result = await apiFetch(
+        `/api/robot/arm-workspaces/${encodeURIComponent(savedWorkspace.id)}`,
+        { method: 'DELETE' },
+      );
+      setSavedWorkspaces((current) => current.filter((item) => item.id !== result.id));
+      if (result.published_motion_id) onMotionPublished?.(null, result.published_motion_id);
+      workspaceSelectionRevisionRef.current += 1;
+      const next = createArmMotionWorkspace('');
+      setWorkspace(next);
+      setSelectedId(next.keyframes[0].id);
+      setPlaybackTime(0);
+      setPlaying(false);
+      setConfirmStationary(false);
+      setConfirmClear(false);
+      setConfirmObserved(false);
+      setConfirmSensorDifferences(false);
+      setTestGestureRepeat(false);
+      setObservationNotes('');
+      setMessage(`Deleted "${savedWorkspace.name}" from your Action library.`);
+    } catch (error) {
+      setMessage(error.message || 'Could not delete this arm action.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const testTrajectory = async () => {
     if (!isWorkspaceSaved) {
       setMessage('Save this draft to your Action library before physical testing.');
@@ -1057,8 +1172,19 @@ export default function ArmMotionPlanner({
       return;
     }
     if (!canTest) return;
+    let testTargets;
+    const includeGestureRepeat = testGestureRepeat && workspace.motion_type === 'gesture';
+    try {
+      testTargets = createRobotTrajectoryTargets(workspace, {
+        includeGestureRepeat,
+      }).targets;
+    } catch (error) {
+      setMessage(`This trajectory cannot be tested: ${error.message}`);
+      return;
+    }
     setBusy(true);
     setMessage('');
+    setConfirmSensorDifferences(false);
     try {
       const previousPublishedId = savedWorkspaces.find((item) => item.id === workspace.id)
         ?.lifecycle?.published_command;
@@ -1073,16 +1199,17 @@ export default function ArmMotionPlanner({
       const result = await apiFetch('/api/robot/arm-target-test', {
         method: 'POST',
         body: JSON.stringify({
-          targets_rad: robotTrajectory.targets.map((target) => target.target_rad),
-          ...(robotTrajectory.targets.every((target) => Number.isFinite(target.waist_yaw_rad))
+          targets_rad: testTargets.map((target) => target.target_rad),
+          ...(testTargets.every((target) => Number.isFinite(target.waist_yaw_rad))
             ? {
-              waist_yaw_rad_by_target: robotTrajectory.targets.map(
+              waist_yaw_rad_by_target: testTargets.map(
                 (target) => target.waist_yaw_rad,
               ),
             }
             : {}),
-          transition_seconds: robotTrajectory.targets.map((target) => target.transition_seconds),
-          hold_seconds_by_target: robotTrajectory.targets.map((target) => target.hold_seconds),
+          transition_seconds: testTargets.map((target) => target.transition_seconds),
+          hold_seconds_by_target: testTargets.map((target) => target.hold_seconds),
+          include_gesture_repeat: includeGestureRepeat,
           candidate_id: workspace.id,
           catalog_id: workspace.catalog_source?.id || null,
           workspace,
@@ -1093,6 +1220,7 @@ export default function ArmMotionPlanner({
       });
       setWorkspace(result.workspace || workspace);
       setConfirmObserved(false);
+      setConfirmSensorDifferences(false);
       setObservationNotes('');
       setSavedWorkspaces((current) => current.map((item) => (
         item.id === workspace.id ? (result.workspace || workspace) : item
@@ -1114,6 +1242,7 @@ export default function ArmMotionPlanner({
         method: 'POST',
         body: JSON.stringify({
           teacher_observation_confirmed: confirmObserved,
+          accept_sensor_accuracy_differences: confirmSensorDifferences,
           observation_notes: observationNotes.trim(),
         }),
       });
@@ -1249,6 +1378,8 @@ export default function ArmMotionPlanner({
       setConfirmStationary(false);
       setConfirmClear(false);
       setConfirmObserved(false);
+      setConfirmSensorDifferences(false);
+      setTestGestureRepeat(false);
       setObservationNotes('');
       result.motions?.forEach((motion) => onMotionPublished?.(motion, null));
       setMessage(
@@ -1300,6 +1431,7 @@ export default function ArmMotionPlanner({
           current.return_transition_seconds,
           current.keyframes,
           current.trajectory_profile,
+          current.return_samples,
         ),
       };
     }, setMessage);
@@ -1401,6 +1533,8 @@ export default function ArmMotionPlanner({
                   setConfirmStationary(false);
                   setConfirmClear(false);
                   setConfirmObserved(false);
+                  setConfirmSensorDifferences(false);
+                  setTestGestureRepeat(false);
                   setObservationNotes('');
                   setMessage(`Opened saved draft: ${normalizedNext.name}.`);
                 } catch (error) {
@@ -1442,6 +1576,8 @@ export default function ArmMotionPlanner({
               setConfirmStationary(false);
               setConfirmClear(false);
               setConfirmObserved(false);
+              setConfirmSensorDifferences(false);
+              setTestGestureRepeat(false);
               setObservationNotes('');
               setMessage('');
             }}
@@ -1716,6 +1852,9 @@ export default function ArmMotionPlanner({
               }`}>
                 <span className="flex items-center justify-between gap-2">
                   <span>Waist yaw{diagnosticJointIndexes(safetyDiagnostics[safeSelectedIndex]).includes(10) ? ' · check' : ''}</span>
+                  <span className="text-[10px] font-normal text-slate-500">
+                    Max {G1_WAIST_YAW_MAX_SPEED_RAD_PER_SECOND} rad/s
+                  </span>
                   <input
                     type="text"
                     inputMode="decimal"
@@ -1859,11 +1998,11 @@ export default function ArmMotionPlanner({
                             workspace.trajectory_profile,
                             fromWaistYawRad,
                             toWaistYawRad,
-                          ).toFixed(2)}
+                          )}
                           max="3600" step="0.01"
                           value={numericInputValue(
                             `duration-${workspace.transitions[index].id}`,
-                            workspace.transitions[index].duration_seconds.toFixed(2),
+                            formatMinimumDuration(workspace.transitions[index].duration_seconds),
                           )}
                           onFocus={(event) => event.currentTarget.select()}
                           onChange={(event) => setNumericDraft(
@@ -1964,8 +2103,16 @@ export default function ArmMotionPlanner({
               })}
               <div className="min-w-56 rounded-lg border border-violet-200 bg-violet-50 p-2 text-xs">
                 <span className="block font-semibold text-violet-950">
-                  Pose {workspace.keyframes.length} → relaxed default
+                  {workspace.return_samples?.length
+                    ? 'Recorded release → relaxed default'
+                    : `Pose ${workspace.keyframes.length} → relaxed default`}
                 </span>
+                {workspace.return_samples?.length > 0 && (
+                  <span className="mt-1 block text-[10px] text-violet-800">
+                    Captured path: {workspace.return_samples.length} release samples, then
+                    {' '}{formatMinimumDuration(workspace.return_transition_seconds)}s final alignment.
+                  </span>
+                )}
                 <div className="mt-1 grid grid-cols-2 gap-1">
                   <label className="block text-[10px] text-slate-700">
                     Return (seconds)
@@ -1978,12 +2125,12 @@ export default function ArmMotionPlanner({
                         workspace.trajectory_profile,
                         returnWaistYaw,
                         0,
-                      ).toFixed(2)}
+                      )}
                       max="3600"
                       step="0.01"
                       value={numericInputValue(
                         'return-duration',
-                        workspace.return_transition_seconds.toFixed(2),
+                        formatMinimumDuration(workspace.return_transition_seconds),
                       )}
                       onFocus={(event) => event.currentTarget.select()}
                       onChange={(event) => setNumericDraft('return-duration', event.target.value)}
@@ -2054,6 +2201,16 @@ export default function ArmMotionPlanner({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" onClick={persist} disabled={busy || !workspaceCanBeSaved} title={workspaceSafetyError || undefined} className="inline-flex items-center gap-1 rounded bg-slate-800 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"><Save size={14} /> Save draft</button>
+              {isWorkspaceSaved && (
+                <button
+                  type="button"
+                  onClick={deleteSavedAction}
+                  disabled={busy}
+                  className="inline-flex items-center gap-1 rounded border border-rose-300 bg-white px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                >
+                  <Trash2 size={14} /> Delete action
+                </button>
+              )}
               {isWorkspaceSaved && hasUnsavedChanges && (
                 <button
                   type="button"
@@ -2068,6 +2225,8 @@ export default function ArmMotionPlanner({
                     setConfirmStationary(false);
                     setConfirmClear(false);
                     setConfirmObserved(false);
+                    setConfirmSensorDifferences(false);
+                    setTestGestureRepeat(false);
                     setObservationNotes('');
                     setMessage('Unsaved changes discarded; loaded the saved draft.');
                   }}
@@ -2080,9 +2239,13 @@ export default function ArmMotionPlanner({
             <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600">
               {hasUnsavedChanges
                 ? 'Unsaved changes'
-                : workspace.lifecycle?.test_status === 'passed'
-                ? (workspace.lifecycle.approved ? 'Teacher approved' : 'Test passed · approval required')
-                : workspace.lifecycle?.test_status === 'failed' ? 'Physical test failed' : 'Not physically tested'}
+                : workspace.lifecycle?.approved
+                  ? 'Teacher approved'
+                  : workspace.lifecycle?.test_status === 'passed'
+                    ? 'Test passed · approval required'
+                    : workspace.lifecycle?.test_status === 'failed'
+                      ? 'Physical test failed'
+                      : 'Not physically tested'}
             </span>
           </div>
           <details className="mt-2 rounded-lg border border-slate-200 px-2.5 py-2">
@@ -2145,11 +2308,69 @@ export default function ArmMotionPlanner({
               Arm area is clear; I am supervising.
             </label>
             </div>
+            {workspace.motion_type === 'gesture' && (
+              <label className="mt-2 flex items-start gap-1.5 text-[11px] text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={testGestureRepeat}
+                  onChange={(event) => setTestGestureRepeat(event.target.checked)}
+                  disabled={busy}
+                />
+                Also test one last-to-first repeat before returning to rest (optional).
+              </label>
+            )}
             <button type="button" onClick={testTrajectory} disabled={!canTest} className="mt-2 w-full rounded bg-amber-800 px-3 py-2 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40">
               {busy ? 'Working…' : 'Test full trajectory on robot'}
             </button>
-            {workspace.lifecycle?.test_status === 'passed' && (
-              <div className="mt-2 rounded border border-emerald-200 bg-emerald-50 p-2 text-[11px] text-emerald-950">
+            {['passed', 'failed'].includes(workspace.lifecycle?.test_status)
+              && workspace.lifecycle?.test_evidence && (
+              <div className={`mt-2 rounded border p-2 text-[11px] ${
+                workspace.lifecycle.test_status === 'passed'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                  : 'border-amber-300 bg-amber-50 text-amber-950'
+              }`}>
+                <h4 className="font-semibold">Measured differences from target</h4>
+                <p className="mt-1">
+                  Sensor threshold: {Number(workspace.lifecycle.test_evidence.threshold_rad).toFixed(3)} rad p95.
+                  {' '}These readings inform review; a teacher can accept a visually verified motion that exceeds it.
+                </p>
+                <ul className="mt-1 grid gap-x-3 sm:grid-cols-2">
+                  {Object.entries(
+                    workspace.lifecycle.test_evidence.p95_error_rad_by_joint || {},
+                  ).map(([jointName, error]) => (
+                    <li key={jointName}>
+                      {jointDisplayName(jointName)}:
+                      {' '}{Number(error).toFixed(3)} rad p95
+                      {Number(error) > Number(workspace.lifecycle.test_evidence.threshold_rad)
+                        ? ' · over threshold'
+                        : ' · within threshold'}
+                    </li>
+                  ))}
+                </ul>
+                <ul className="mt-1">
+                  {(workspace.lifecycle.test_evidence.target_results || []).map((target, index) => {
+                    const [jointName, error] = Object.entries(
+                      target.p95_error_rad_by_joint || {},
+                    ).reduce(
+                      (worst, current) => (
+                        Number(current[1]) > Number(worst[1]) ? current : worst
+                      ),
+                      ['', -Infinity],
+                    );
+                    return jointName ? (
+                      <li key={`${target.target_index ?? index}-${jointName}`}>
+                        Target {(target.target_index ?? index) + 1}: largest p95 difference
+                        {' '}{Number(error).toFixed(3)} rad at {jointDisplayName(jointName)}.
+                      </li>
+                    ) : null;
+                  })}
+                </ul>
+                {workspace.lifecycle.test_evidence.telemetry_quality && (
+                  <p className="mt-1">
+                    Telemetry samples: {workspace.lifecycle.test_evidence.sample_count ?? 'unavailable'}.
+                    {' '}Review the full test evidence for target-by-target readings.
+                  </p>
+                )}
                 <label className="flex items-start gap-1.5">
                   <input
                     type="checkbox"
@@ -2159,6 +2380,17 @@ export default function ArmMotionPlanner({
                   />
                   I personally observed this full physical motion; it completed as expected without collision, unexpected movement, or balance instability.
                 </label>
+                {workspace.lifecycle.test_status === 'failed' && (
+                  <label className="mt-2 flex items-start gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={confirmSensorDifferences}
+                      onChange={(event) => setConfirmSensorDifferences(event.target.checked)}
+                      disabled={busy || workspace.lifecycle?.approved}
+                    />
+                    I reviewed the sensor differences above and accept this motion based on my direct observation.
+                  </label>
+                )}
                 <label className="min-w-[220px] flex-1">
                   Teacher observation notes (optional)
                   <textarea
@@ -2174,7 +2406,12 @@ export default function ArmMotionPlanner({
                   <button
                     type="button"
                     onClick={approveTrajectory}
-                    disabled={busy || workspace.lifecycle?.test_status !== 'passed' || workspace.lifecycle?.approved || !confirmObserved}
+                    disabled={
+                      busy
+                      || workspace.lifecycle?.approved
+                      || !confirmObserved
+                      || (workspace.lifecycle?.test_status === 'failed' && !confirmSensorDifferences)
+                    }
                     className="inline-flex items-center gap-1 rounded border border-emerald-700 px-3 py-2 text-xs font-semibold text-emerald-900 disabled:opacity-40"
                   >
                     <Check size={14} /> Approve motion

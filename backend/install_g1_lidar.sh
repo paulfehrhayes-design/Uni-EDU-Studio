@@ -4,11 +4,19 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROS_WS="${G1_LIDAR_ROS_WS:-$HOME/uni-edu-lidar-ws}"
 STATE_WS="${G1_LIDAR_STATE_WS:-$HOME/uni-edu-g1-state-ws}"
+REALSENSE_WS="${G1_REALSENSE_ROS_WS:-$HOME/uni-edu-realsense-ws}"
+LIBREALSENSE_PREFIX="${G1_LIBREALSENSE_PREFIX:-$HOME/.local/uni-edu-studio/librealsense}"
+REALSENSE_BUILD_ROOT="${G1_REALSENSE_BUILD_ROOT:-$HOME/.cache/uni-edu-studio/realsense-build}"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/uni-edu-studio"
 CONFIG_FILE="$CONFIG_DIR/MID360_config.json"
 ENV_FILE="$CONFIG_DIR/lidar.env"
 INSTALL_MARKER="$CONFIG_DIR/lidar-installed"
 USER_UNIT_DIR="$HOME/.config/systemd/user"
+
+source_fingerprint() {
+  find "$1" -type f -print0 \
+    | sort -z | xargs -0 -r sha256sum | sha256sum | awk '{print $1}'
+}
 
 mkdir -p "$CONFIG_DIR"
 
@@ -470,6 +478,7 @@ if [[ "$ROS_RUNTIME" == "container" ]]; then
   fi
   sudo env DOCKER_BUILDKIT=1 docker build --pull \
     --build-arg "INSTALL_LIVOX_DRIVER=$DRIVER_REQUIRED" \
+    --build-arg "INSTALL_REALSENSE=$G1_D435I_AUTO_START" \
     --build-arg "ROS_PACKAGE_REFRESH=$ROS_PACKAGE_REFRESH" \
     -t uni-edu-lidar-humble:local \
     -f "$PROJECT_DIR/backend/ros/docker/Dockerfile" "$PROJECT_DIR"
@@ -504,7 +513,8 @@ else
     "ros-${ROS_DISTRO_REQUIRED}-rosidl-generator-dds-idl"
     "ros-${ROS_DISTRO_REQUIRED}-std-msgs"
     "ros-${ROS_DISTRO_REQUIRED}-tf2-ros"
-    python3-colcon-common-extensions git cmake build-essential
+    python3-colcon-common-extensions git cmake build-essential rsync
+    libusb-1.0-0-dev libudev-dev pkg-config
   )
   MISSING_HOST_PACKAGES=()
   for package in "${HOST_ROS_PACKAGES[@]}"; do
@@ -521,6 +531,29 @@ else
     sudo apt-get install -y "${HOST_ROS_PACKAGES[@]}"
   else
     echo "ROS packages are unchanged and installed; skipping apt update/install. Set G1_REFRESH_ROS_PACKAGES=1 to check for package updates."
+  fi
+
+  if [[ "$G1_D435I_AUTO_START" == "1" ]]; then
+    REALSENSE_SOURCE_SIGNATURE="$(
+      find "$PROJECT_DIR/vendor/librealsense" "$PROJECT_DIR/vendor/realsense-ros" \
+        -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | awk '{print $1}'
+    )"
+    REALSENSE_BUILD_MARKER="$CONFIG_DIR/realsense-${REALSENSE_SOURCE_SIGNATURE}.built"
+    if [[ ! -f "$REALSENSE_BUILD_MARKER" ||
+          ! -f "$REALSENSE_WS/install/setup.bash" ||
+          ! -d "$LIBREALSENSE_PREFIX" ]]; then
+      echo "Building vendored librealsense and the ROS 2 camera wrapper; the first build may take several minutes."
+      G1_LIDAR_ROS_DISTRO="$ROS_DISTRO_REQUIRED" \
+        G1_LIBREALSENSE_PREFIX="$LIBREALSENSE_PREFIX" \
+        G1_REALSENSE_ROS_WS="$REALSENSE_WS" \
+        G1_REALSENSE_BUILD_ROOT="$REALSENSE_BUILD_ROOT" \
+        LIBREALSENSE_SOURCE_DIR="$PROJECT_DIR/vendor/librealsense" \
+        REALSENSE_ROS_SOURCE_DIR="$PROJECT_DIR/vendor/realsense-ros" \
+        bash "$PROJECT_DIR/backend/build_realsense_sources.sh"
+      touch "$REALSENSE_BUILD_MARKER"
+    else
+      echo "Vendored librealsense and the ROS 2 camera wrapper are already built for the current source."
+    fi
   fi
 
   mkdir -p "$STATE_WS"
@@ -546,44 +579,55 @@ else
   fi
 
   if [[ "$DRIVER_REQUIRED" == "1" ]]; then
-    if [[ ! -d "$HOME/Livox-SDK2/.git" ]]; then
-      git clone --depth 1 https://github.com/Livox-SDK/Livox-SDK2.git "$HOME/Livox-SDK2"
-    fi
-    LIVOX_SDK_REVISION="$(git -C "$HOME/Livox-SDK2" rev-parse HEAD)"
+    LIVOX_SDK_SOURCE="$PROJECT_DIR/vendor/Livox-SDK2"
+    LIVOX_SDK_REVISION="$(source_fingerprint "$LIVOX_SDK_SOURCE")"
     LIVOX_SDK_MARKER="$CONFIG_DIR/livox-sdk2-${LIVOX_SDK_REVISION}.installed"
+    LIVOX_SDK_BUILD_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/uni-edu-studio/livox-sdk2/$LIVOX_SDK_REVISION"
     if [[ ! -f "$LIVOX_SDK_MARKER" ]] ||
-       ! ldconfig -p | grep -q 'liblivox_lidar_sdk_shared' ||
-       ! git -C "$HOME/Livox-SDK2" diff --quiet ||
-       [[ -n "$(git -C "$HOME/Livox-SDK2" status --porcelain --untracked-files=no)" ]]; then
-      cmake -S "$HOME/Livox-SDK2" -B "$HOME/Livox-SDK2/build"
-      cmake --build "$HOME/Livox-SDK2/build" --parallel
-      sudo cmake --install "$HOME/Livox-SDK2/build"
+       ! ldconfig -p | grep -q 'liblivox_lidar_sdk_shared'; then
+      cmake -S "$LIVOX_SDK_SOURCE" -B "$LIVOX_SDK_BUILD_DIR"
+      cmake --build "$LIVOX_SDK_BUILD_DIR" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
+      sudo cmake --install "$LIVOX_SDK_BUILD_DIR"
       sudo ldconfig
       touch "$LIVOX_SDK_MARKER"
     else
-      echo "Livox SDK2 revision $LIVOX_SDK_REVISION is already installed; skipping rebuild."
+      echo "Vendored Livox SDK2 source is already installed; skipping rebuild."
     fi
 
-    if [[ ! -d "$ROS_WS/src/livox_ros_driver2/.git" ]]; then
-      git clone --depth 1 https://github.com/Livox-SDK/livox_ros_driver2.git \
-        "$ROS_WS/src/livox_ros_driver2"
+    LIVOX_DRIVER_SOURCE="$PROJECT_DIR/vendor/livox_ros_driver2"
+    LIVOX_DRIVER_DEST="$ROS_WS/src/livox_ros_driver2"
+    LIVOX_DRIVER_REVISION="$(source_fingerprint "$LIVOX_DRIVER_SOURCE")"
+    if [[ -d "$LIVOX_DRIVER_DEST/.git" ]]; then
+      DRIVER_UNTRACKED="$(
+        git -C "$LIVOX_DRIVER_DEST" status --porcelain --untracked-files=all \
+          | grep -vE '^\?\? package\.xml$' || true
+      )"
+      if ! git -C "$LIVOX_DRIVER_DEST" diff --quiet || [[ -n "$DRIVER_UNTRACKED" ]]; then
+        echo "The existing Livox workspace has local changes; preserving it rather than replacing it with vendored source." >&2
+        exit 1
+      fi
+    elif [[ -d "$LIVOX_DRIVER_DEST" &&
+            ! -f "$ROS_WS/.uni-edu-livox-vendor-source" &&
+            -n "$(find "$LIVOX_DRIVER_DEST" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+      echo "The existing Livox package directory is not marked as installer-managed; refusing to overwrite it." >&2
+      exit 1
     fi
-    LIVOX_DRIVER_REVISION="$(git -C "$ROS_WS/src/livox_ros_driver2" rev-parse HEAD)"
+    mkdir -p "$LIVOX_DRIVER_DEST"
+    rsync -a --delete --exclude=.git "$LIVOX_DRIVER_SOURCE/" "$LIVOX_DRIVER_DEST/"
+    printf '%s\n' "$LIVOX_DRIVER_REVISION" > "$ROS_WS/.uni-edu-livox-vendor-source"
     LIVOX_DRIVER_MARKER="$ROS_WS/.uni-edu-livox-driver-${LIVOX_DRIVER_REVISION}.built"
     if [[ ! -f "$ROS_WS/install/setup.bash" ||
-          ! -f "$LIVOX_DRIVER_MARKER" ]] ||
-       ! git -C "$ROS_WS/src/livox_ros_driver2" diff --quiet ||
-       [[ -n "$(git -C "$ROS_WS/src/livox_ros_driver2" status --porcelain --untracked-files=no)" ]]; then
+          ! -f "$LIVOX_DRIVER_MARKER" ]]; then
       (
         set +u
         source "/opt/ros/$ROS_DISTRO_REQUIRED/setup.bash"
         set -u
-        cd "$ROS_WS/src/livox_ros_driver2"
-        ./build.sh humble
+        cd "$LIVOX_DRIVER_DEST"
+        bash ./build.sh humble
       )
       touch "$LIVOX_DRIVER_MARKER"
     else
-      echo "Livox ROS driver revision $LIVOX_DRIVER_REVISION is already built; skipping rebuild."
+      echo "Vendored Livox ROS driver source is already built; skipping rebuild."
     fi
   fi
 fi
@@ -687,6 +731,8 @@ G1_LIDAR_TOPIC=$G1_LIDAR_TOPIC
 G1_LIDAR_CONFIG_PATH=$CONFIG_FILE
 G1_LIDAR_ROS_WS=$ROS_WS
 G1_LIDAR_STATE_WS=$STATE_WS
+G1_REALSENSE_ROS_WS=$REALSENSE_WS
+G1_LIBREALSENSE_PREFIX=$LIBREALSENSE_PREFIX
 G1_LIDAR_ROS_DISTRO=$ROS_DISTRO_REQUIRED
 G1_LIDAR_ROS_RUNTIME=$ROS_RUNTIME
 G1_LIDAR_DRIVER_REQUIRED=$DRIVER_REQUIRED
@@ -885,6 +931,33 @@ RestartSec=3
 [Install]
 WantedBy=default.target
 EOF
+  if [[ "$G1_D435I_AUTO_START" == "1" ]]; then
+    cat > "$USER_UNIT_DIR/uni-edu-d435i.service" <<EOF
+[Unit]
+Description=Uni EDU D435i RealSense ROS 2 camera
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$PROJECT_DIR
+EnvironmentFile=$ENV_FILE
+ExecStart=$PROJECT_DIR/backend/run_realsense_camera.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+  elif [[ -f "$USER_UNIT_DIR/uni-edu-d435i.service" ]]; then
+    if systemctl --user is-active --quiet uni-edu-d435i.service; then
+      systemctl --user stop uni-edu-d435i.service
+    fi
+    if systemctl --user is-enabled --quiet uni-edu-d435i.service; then
+      systemctl --user disable uni-edu-d435i.service
+    fi
+    rm -f "$USER_UNIT_DIR/uni-edu-d435i.service"
+  fi
   systemctl --user daemon-reload
   if [[ "$DRIVER_REQUIRED" == "1" ]]; then
     systemctl --user enable uni-edu-lidar-driver.service
@@ -892,6 +965,10 @@ EOF
   fi
   systemctl --user enable uni-edu-lidar-provider.service
   systemctl --user restart uni-edu-lidar-provider.service
+  if [[ "$G1_D435I_AUTO_START" == "1" ]]; then
+    systemctl --user enable uni-edu-d435i.service
+    systemctl --user restart uni-edu-d435i.service
+  fi
 fi
 
 touch "$INSTALL_MARKER"

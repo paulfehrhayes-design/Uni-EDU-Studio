@@ -1225,6 +1225,19 @@ def execute_approved_arm_workspace(
     }
 
 
+def execute_teacher_arm_demo(workspace: dict[str, Any]) -> dict[str, Any]:
+    global _arm_sdk_controller
+    if _arm_sdk_controller is None:
+        _arm_sdk_controller = create_unitree_g1_arm_sdk(_low_state_cache.snapshot)
+    return execute_approved_arm_workspace(
+        workspace,
+        _arm_sdk_controller,
+        _stop_requested.is_set,
+        speed_rad_s=DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+        return_to_default=True,
+    )
+
+
 def _number(value: ast.AST, name: str, minimum: float, maximum: float) -> float:
     if not isinstance(value, ast.Constant) or isinstance(value.value, bool) or not isinstance(value.value, (int, float)):
         raise CommandValidationError(f"{name} must be a numeric literal.")
@@ -1519,20 +1532,30 @@ def _validate_arm_action_release_flow(nodes: list[dict[str, Any]]) -> None:
                         return states, conflict
                 continue
             if node_type == "concurrent":
+                arm_branch = next(
+                    (
+                        branch for branch in node["branches"]
+                        if any(
+                            action.get("method") in _APPROVED_ARM_MOTION_METHODS | {"arm_action", "hold_arm"}
+                            for action in branch
+                        )
+                    ),
+                    None,
+                )
                 arm_actions = [
-                    action for action in node["actions"]
+                    action for action in arm_branch or []
                     if action.get("method") in _APPROVED_ARM_MOTION_METHODS | {"arm_action", "hold_arm"}
                 ]
                 if arm_actions:
-                    arm_states, conflict = apply(arm_actions, [dict(state) for state in states])
+                    arm_states, conflict = apply(arm_branch, [dict(state) for state in states])
                     if conflict:
                         return states, conflict
-                    arm_duration = _estimated_duration(arm_actions[0])
+                    arm_duration = sum(_estimated_duration(action) for action in arm_branch)
                     other_duration = max(
                         (
-                            _estimated_duration(action)
-                            for action in node["actions"]
-                            if action is not arm_actions[0]
+                            sum(_estimated_duration(action) for action in branch)
+                            for branch in node["branches"]
+                            if branch is not arm_branch
                         ),
                         default=0.0,
                     )
@@ -1550,7 +1573,10 @@ def _validate_arm_action_release_flow(nodes: list[dict[str, Any]]) -> None:
                         for state in arm_states
                     ])
                 else:
-                    elapsed = max(_estimated_duration(action) for action in node["actions"])
+                    elapsed = max(
+                        sum(_estimated_duration(action) for action in branch)
+                        for branch in node["branches"]
+                    )
                     states = unique_states([
                         {
                             **state,
@@ -1615,24 +1641,11 @@ def _validate_arm_action_release_flow(nodes: list[dict[str, Any]]) -> None:
                     continue
                 action = node["action"]
                 if node["method"] == "arm_action" and action == "release arm":
-                    if state["explicit_hold"] is not None:
-                        next_states.append({
-                            "explicit_hold": None,
-                            "auto_hold_remaining": 0.0,
-                            "held_gesture": None,
-                        })
-                    elif state["auto_hold_remaining"] > 0:
-                        return states, {
-                            "previous_action": state["held_gesture"],
-                            "next_action": action,
-                            "remaining": state["auto_hold_remaining"],
-                        }
-                    else:
-                        next_states.append({
-                            "explicit_hold": None,
-                            "auto_hold_remaining": 0.0,
-                            "held_gesture": None,
-                        })
+                    next_states.append({
+                        "explicit_hold": None,
+                        "auto_hold_remaining": 0.0,
+                        "held_gesture": None,
+                    })
                     continue
                 if state["explicit_hold"] is not None:
                     return states, {
@@ -1685,8 +1698,8 @@ def _validate_arm_action_release_flow(nodes: list[dict[str, Any]]) -> None:
     raise CommandValidationError(
         f'Cannot submit or run this Legacy sequence: the {conflict["previous_action"]} gesture is still active '
         f'for about {conflict["remaining"]:.1f} more seconds. The arm action "{conflict["next_action"]}" cannot '
-        "run during that 20-second hold. Add a wait until the gesture returns to its default position, or move "
-        f'"{conflict["next_action"]}" after it.'
+        'run during that 20-second hold. Wait for the gesture to return to its default position or request '
+        f'robot.arm_action("release arm") before "{conflict["next_action"]}".'
     )
 
 
@@ -1700,7 +1713,10 @@ def parse_robot_program(code: str) -> list[dict[str, Any]]:
         return any(
             node.get("type") == "condition"
             or (node.get("type") == "repeat" and contains_condition(node["body"]))
-            or (node.get("type") == "concurrent" and contains_condition(node["actions"]))
+            or (
+                node.get("type") == "concurrent"
+                and any(contains_condition(branch) for branch in node["branches"])
+            )
             for node in nodes
         )
 
@@ -1818,22 +1834,58 @@ def parse_robot_program(code: str) -> list[dict[str, Any]]:
                     })
                 nodes.append(condition)
             elif isinstance(statement, ast.With):
+                context = (
+                    statement.items[0].context_expr
+                    if len(statement.items) == 1
+                    and statement.items[0].optional_vars is None
+                    else None
+                )
                 if (
-                    len(statement.items) != 1
-                    or statement.items[0].optional_vars is not None
-                    or not isinstance(statement.items[0].context_expr, ast.Call)
-                    or not isinstance(statement.items[0].context_expr.func, ast.Attribute)
-                    or not isinstance(statement.items[0].context_expr.func.value, ast.Name)
-                    or statement.items[0].context_expr.func.value.id != "robot"
-                    or statement.items[0].context_expr.func.attr != "concurrent"
-                    or statement.items[0].context_expr.args
-                    or statement.items[0].context_expr.keywords
+                    not isinstance(context, ast.Call)
+                    or not isinstance(context.func, ast.Attribute)
+                    or not isinstance(context.func.value, ast.Name)
+                    or context.func.value.id != "robot"
+                    or context.func.attr != "concurrent"
+                    or context.args
+                    or context.keywords
                 ):
                     raise CommandValidationError("Only with robot.concurrent(): blocks are supported.")
-                actions = visit(statement.body, depth + 1, set(assigned_booleans))
-                if len(actions) != 2 or any(action.get("type") is not None for action in actions):
+                explicit_sequences = all(
+                    isinstance(branch, ast.With)
+                    and len(branch.items) == 1
+                    and branch.items[0].optional_vars is None
+                    and isinstance(branch.items[0].context_expr, ast.Call)
+                    and isinstance(branch.items[0].context_expr.func, ast.Attribute)
+                    and isinstance(branch.items[0].context_expr.func.value, ast.Name)
+                    and branch.items[0].context_expr.func.value.id == "robot"
+                    and branch.items[0].context_expr.func.attr == "sequence"
+                    and not branch.items[0].context_expr.args
+                    and not branch.items[0].context_expr.keywords
+                    for branch in statement.body
+                )
+                if explicit_sequences:
+                    if len(statement.body) != 2:
+                        raise CommandValidationError(
+                            "A concurrent block must contain exactly two robot.sequence() blocks."
+                        )
+                    branches = [
+                        visit(branch.body, depth + 2, set(assigned_booleans))
+                        for branch in statement.body
+                    ]
+                else:
+                    actions = visit(statement.body, depth + 1, set(assigned_booleans))
+                    if len(actions) != 2:
+                        raise CommandValidationError(
+                            "A concurrent block must contain two commands or two robot.sequence() blocks."
+                        )
+                    branches = [[action] for action in actions]
+                if any(
+                    not branch
+                    or any(action.get("type") is not None for action in branch)
+                    for branch in branches
+                ):
                     raise CommandValidationError(
-                        "A concurrent block must contain exactly two simple robot commands."
+                        "Concurrent sequences must contain simple robot commands."
                     )
                 locomotion_methods = {
                     "walk", "backward", "slowwalk", "fastwalk",
@@ -1842,18 +1894,40 @@ def parse_robot_program(code: str) -> list[dict[str, Any]]:
                 }
                 arm_methods = _APPROVED_ARM_MOTION_METHODS | {"arm_action", "hold_arm"}
                 posture_methods = {"stand", *_POSTURE_TRANSITION_FSM_IDS}
-                methods = [action["method"] for action in actions]
-                if any(method in posture_methods for method in methods):
-                    raise CommandValidationError("Concurrent blocks cannot include posture commands.")
-                if sum(method in locomotion_methods for method in methods) > 1:
-                    raise CommandValidationError("Concurrent blocks cannot run two locomotion commands at once.")
-                if sum(method in arm_methods for method in methods) > 1:
-                    raise CommandValidationError("Concurrent blocks cannot run two arm commands at once.")
-                if not any(method in locomotion_methods | arm_methods for method in methods):
+                branch_resources = []
+                for branch in branches:
+                    methods = [action["method"] for action in branch]
+                    if any(method in posture_methods for method in methods):
+                        raise CommandValidationError("Concurrent blocks cannot include posture commands.")
+                    resources = {
+                        resource
+                        for resource, resource_methods in (
+                            ("arm", arm_methods),
+                            ("locomotion", locomotion_methods),
+                        )
+                        if any(method in resource_methods for method in methods)
+                    }
+                    if len(resources) > 1:
+                        raise CommandValidationError(
+                            "A concurrent sequence cannot mix arm and locomotion commands."
+                        )
+                    if any(
+                        method in {"pose_while", "gesture_while_stop", "gesture_while_finish"}
+                        for method in methods
+                    ) and len(branch) != 1:
+                        raise CommandValidationError(
+                            "Concurrent hold commands must be the only command in their sequence."
+                        )
+                    branch_resources.append(resources)
+                if sum("locomotion" in resources for resources in branch_resources) > 1:
+                    raise CommandValidationError("Concurrent blocks cannot run two locomotion sequences at once.")
+                if sum("arm" in resources for resources in branch_resources) > 1:
+                    raise CommandValidationError("Concurrent blocks cannot run two arm sequences at once.")
+                if not any(branch_resources):
                     raise CommandValidationError(
                         "A concurrent block must include an arm or locomotion command."
                     )
-                nodes.append({"type": "concurrent", "actions": actions})
+                nodes.append({"type": "concurrent", "branches": branches})
             else:
                 nodes.append(_validate_call(statement))
         return nodes
@@ -1872,7 +1946,8 @@ def parse_robot_program(code: str) -> list[dict[str, Any]]:
                 )
             node_type = node.get("type")
             if node_type == "concurrent":
-                validate_arm_concurrent_context(node["actions"], concurrent_branch=True)
+                for branch in node["branches"]:
+                    validate_arm_concurrent_context(branch, concurrent_branch=True)
             elif node_type == "repeat":
                 validate_arm_concurrent_context(node["body"])
             elif node_type == "condition":
@@ -1888,7 +1963,7 @@ def parse_robot_program(code: str) -> list[dict[str, Any]]:
                 continue
             if node.get("type") not in {"repeat", "condition"}:
                 count += (
-                    path_command_count(node["actions"])
+                    sum(path_command_count(branch) for branch in node["branches"])
                     if node.get("type") == "concurrent"
                     else 1
                 )
@@ -2208,7 +2283,8 @@ def _validate_safe_mode_commands(nodes: list[dict[str, Any]]) -> None:
         if node.get("type") == "repeat":
             _validate_safe_mode_commands(node["body"])
         elif node.get("type") == "concurrent":
-            _validate_safe_mode_commands(node["actions"])
+            for branch in node["branches"]:
+                _validate_safe_mode_commands(branch)
         elif node.get("type") == "condition" or node.get("variable") is not None:
             _validate_safe_mode_commands(node["then"])
             _validate_safe_mode_commands(node["else"])
@@ -2690,7 +2766,8 @@ def execute_robot_program(
                 found.extend(find_arm_motion_commands(node["then"]))
                 found.extend(find_arm_motion_commands(node["else"]))
             elif node.get("type") == "concurrent":
-                found.extend(find_arm_motion_commands(node["actions"]))
+                for branch in node["branches"]:
+                    found.extend(find_arm_motion_commands(branch))
         return found
 
     arm_motion_commands = find_arm_motion_commands(commands)
@@ -2784,7 +2861,9 @@ def execute_robot_program(
                     contains_locomotion(node["then"]) or contains_locomotion(node["else"])
                 ):
                     return True
-                if node.get("type") == "concurrent" and contains_locomotion(node["actions"]):
+                if node.get("type") == "concurrent" and any(
+                    contains_locomotion(branch) for branch in node["branches"]
+                ):
                     return True
             return False
 
@@ -3245,7 +3324,8 @@ def execute_robot_program(
                 with command_event_lock:
                     command_events.append(event)
 
-        def execute_concurrent(actions: list[dict[str, Any]]) -> None:
+        def execute_concurrent(branches: list[list[dict[str, Any]]]) -> None:
+            actions = [action for branch in branches for action in branch]
             arm_motion_action = next(
                 (action for action in actions if action.get("method") in _APPROVED_ARM_MOTION_METHODS),
                 None,
@@ -3280,28 +3360,35 @@ def execute_robot_program(
             if has_locomotion:
                 _require_locomotion_ready(keep_low_state_active=arm_motion_action is not None)
 
-            start_barrier = threading.Barrier(len(actions) + 1)
+            start_barrier = threading.Barrier(len(branches) + 1)
             branch_errors: list[Exception] = []
             branch_error_lock = threading.Lock()
 
-            def execute_branch(action: dict[str, Any]) -> None:
+            def execute_branch(branch: list[dict[str, Any]]) -> None:
                 try:
                     start_barrier.wait()
-                    execute_command(
-                        action,
-                        arm_motion_prevalidated=arm_motion_action is not None,
-                        keep_low_state_active=arm_motion_action is not None,
-                        arm_hold_release_event=(
-                            pose_hold_release_event
-                            if action.get("method") == "pose_while"
-                            else None
-                        ),
-                        gesture_peer_finished_event=(
-                            gesture_peer_finished_event
-                            if action.get("method") in {"gesture_while_stop", "gesture_while_finish"}
-                            else None
-                        ),
-                    )
+                    for index, action in enumerate(branch):
+                        if _stop_requested.is_set():
+                            raise HTTPException(
+                                status_code=409,
+                                detail="Robot program stopped by teacher.",
+                            )
+                        execute_command(
+                            action,
+                            branch[index + 1] if index + 1 < len(branch) else None,
+                            arm_motion_prevalidated=arm_motion_action is not None,
+                            keep_low_state_active=arm_motion_action is not None,
+                            arm_hold_release_event=(
+                                pose_hold_release_event
+                                if action.get("method") == "pose_while"
+                                else None
+                            ),
+                            gesture_peer_finished_event=(
+                                gesture_peer_finished_event
+                                if action.get("method") in {"gesture_while_stop", "gesture_while_finish"}
+                                else None
+                            ),
+                        )
                 except Exception as error:
                     with branch_error_lock:
                         branch_errors.append(error)
@@ -3309,18 +3396,21 @@ def execute_robot_program(
                 finally:
                     if (
                         pose_hold_release_event is not None
-                        and action.get("method") != "pose_while"
+                        and not any(action.get("method") == "pose_while" for action in branch)
                     ):
                         pose_hold_release_event.set()
                     if (
                         gesture_peer_finished_event is not None
-                        and action.get("method") not in {"gesture_while_stop", "gesture_while_finish"}
+                        and not any(
+                            action.get("method") in {"gesture_while_stop", "gesture_while_finish"}
+                            for action in branch
+                        )
                     ):
                         gesture_peer_finished_event.set()
 
             workers = [
-                threading.Thread(target=execute_branch, args=(action,), daemon=True)
-                for action in actions
+                threading.Thread(target=execute_branch, args=(branch,), daemon=True)
+                for branch in branches
             ]
             for worker in workers:
                 worker.start()
@@ -3336,7 +3426,7 @@ def execute_robot_program(
                     raise HTTPException(status_code=409, detail="Robot program stopped by teacher.")
                 node_type = node.get("type")
                 if node_type == "concurrent":
-                    execute_concurrent(node["actions"])
+                    execute_concurrent(node["branches"])
                     continue
                 if node_type is None:
                     execute_command(node, nodes[index + 1] if index + 1 < len(nodes) else None)

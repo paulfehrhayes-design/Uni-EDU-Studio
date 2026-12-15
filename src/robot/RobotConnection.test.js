@@ -111,15 +111,19 @@ test('SDK adapter requests command events only when explicitly opted in', async 
   });
 });
 
-test('SDK adapter forwards explicit concurrent arm and locomotion actions', async () => {
+test('SDK adapter forwards concurrent arm and locomotion sequences', async () => {
   const requests = [];
   const connection = new SdkRobotConnection(async (...args) => {
     requests.push(args);
     return { status: 'completed' };
   });
   const code = 'with robot.concurrent():\n'
-    + '    robot.shared_motion("sm_0123456789abcdef")\n'
-    + '    robot.walktime(1.5)';
+    + '    with robot.sequence():\n'
+    + '        robot.shared_motion("sm_0123456789abcdef")\n'
+    + '        robot.wait(1)\n'
+    + '    with robot.sequence():\n'
+    + '        robot.walktime(1.5)\n'
+    + '        robot.turn("left", 90)';
 
   await connection.run(code);
 

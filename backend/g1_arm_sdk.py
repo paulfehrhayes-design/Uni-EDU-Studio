@@ -24,6 +24,7 @@ ARM_MOTOR_INDICES = (15, 16, 17, 18, 19, 22, 23, 24, 25, 26)
 WAIST_YAW_MOTOR_INDEX = 12
 WAIST_YAW_JOINT_NAME = "waist_yaw_joint"
 WAIST_YAW_JOINT_LIMITS = (-2.618, 2.618)
+WAIST_YAW_MAX_SPEED_RAD_PER_SECOND = 30.0
 ARM_ENABLE_WEIGHT_INDEX = 29
 ARM_JOINT_LIMITS = (
     (-3.0892, 2.6704),
@@ -43,6 +44,8 @@ DEFAULT_ARM_POSE_RAD = (
     0.35, -0.18, 0.0, 0.87, 0.0,
 )
 ARM_COLLISION_CAPSULES = (
+    ("shoulder_pitch_joint", (0.0, 0.0, 0.0), (0.0, 0.038, -0.013831), 0, "shoulder-connector"),
+    ("shoulder_roll_joint", (0.0, 0.0, 0.0), (0.0, 0.0, -0.1032), 1, "upper-arm"),
     ("shoulder_yaw_joint", (0.0, 0.0, -0.08), (0.0, 0.0, 0.05), 2, "upper-arm"),
     ("elbow_joint", (-0.01, 0.0, -0.01), (0.08, 0.0, -0.01), 3, "forearm"),
     ("wrist_roll_joint", (0.02, 0.0, 0.0), (0.22, 0.0, 0.0), 4, "hand"),
@@ -51,6 +54,19 @@ ARM_COLLISION_BODY_CAPSULES = (
     ((0.0060365, 0.0, 0.124), (0.0060365, 0.0, 0.244), 0.09, True),
     ((-0.0039635, 0.0, 0.474), (-0.0039635, 0.0, 0.474), 0.06, True),
     ((0.0, 0.0, -0.08), (0.0, 0.0, -0.08), 0.07, False),
+)
+LOWER_BODY_COLLISION_CAPSULES = (
+    ("hip_roll_link", (0.02, 0.0, 0.0), (0.02, 0.0, -0.08), 0.06),
+    ("hip_yaw_link", (0.0, 0.0, -0.03), (-0.06, 0.0, -0.17), 0.055),
+    ("knee_link", (0.01, 0.0, 0.0), (0.01, 0.0, -0.15), 0.045),
+    ("knee_link", (0.01, 0.0, -0.2), (0.01, 0.0, -0.28), 0.03),
+    ("ankle_roll_link", (0.1, -0.026, -0.025), (0.05, -0.026, -0.025), 0.01),
+    ("ankle_roll_link", (-0.044, -0.018, -0.025), (0.123, -0.018, -0.025), 0.01),
+    ("ankle_roll_link", (-0.052, -0.01, -0.025), (0.13, -0.01, -0.025), 0.01),
+    ("ankle_roll_link", (-0.054, 0.0, -0.025), (0.132, 0.0, -0.025), 0.01),
+    ("ankle_roll_link", (-0.052, 0.01, -0.025), (0.13, 0.01, -0.025), 0.01),
+    ("ankle_roll_link", (-0.044, 0.018, -0.025), (0.123, 0.018, -0.025), 0.01),
+    ("ankle_roll_link", (0.1, 0.026, -0.025), (0.05, 0.026, -0.025), 0.01),
 )
 WAIST_YAW_PIVOT = (-0.0039635, 0.0, 0.044)
 
@@ -148,14 +164,14 @@ def _axis_angle_matrix(axis: tuple[float, float, float], angle: float) -> tuple:
 
 
 @lru_cache(maxsize=1)
-def _load_arm_kinematic_chains() -> dict[str, tuple[dict, ...]]:
+def _load_joint_model() -> dict[str, dict]:
     urdf_path = Path(__file__).resolve().parents[1] / "g1_23dof.urdf.txt"
     if not urdf_path.is_file():
-        raise G1ArmSdkError(f"G1 arm collision model is unavailable at {urdf_path}.")
+        raise G1ArmSdkError(f"G1 collision model is unavailable at {urdf_path}.")
     try:
         root = ET.parse(urdf_path).getroot()
     except (ET.ParseError, OSError) as error:
-        raise G1ArmSdkError(f"G1 arm collision model could not be read: {error}") from error
+        raise G1ArmSdkError(f"G1 collision model could not be read: {error}") from error
 
     joints_by_child = {}
     for element in root.findall("joint"):
@@ -177,6 +193,12 @@ def _load_arm_kinematic_chains() -> dict[str, tuple[dict, ...]]:
             "axis_xyz": axis_xyz,
         }
 
+    return joints_by_child
+
+
+@lru_cache(maxsize=1)
+def _load_arm_kinematic_chains() -> dict[str, tuple[dict, ...]]:
+    joints_by_child = _load_joint_model()
     chains = {}
     for side in ("left", "right"):
         chain = []
@@ -189,6 +211,35 @@ def _load_arm_kinematic_chains() -> dict[str, tuple[dict, ...]]:
             link = joint["parent"]
         chains[side] = tuple(reversed(chain))
     return chains
+
+
+@lru_cache(maxsize=1)
+def _load_lower_body_collision_capsules() -> tuple[tuple, ...]:
+    joints_by_child = _load_joint_model()
+    capsules = []
+    for side in ("left", "right"):
+        for suffix, local_start, local_end, radius in LOWER_BODY_COLLISION_CAPSULES:
+            link = f"{side}_{suffix}"
+            chain = []
+            while link != "pelvis":
+                joint = joints_by_child.get(link)
+                if joint is None:
+                    raise G1ArmSdkError(f"G1 collision model has no parent joint for {link}.")
+                chain.append(joint)
+                link = joint["parent"]
+
+            position = (0.0, 0.0, 0.0)
+            rotation = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+            for joint in reversed(chain):
+                translated = _rotate_vector(rotation, joint["origin_xyz"])
+                position = tuple(position[index] + translated[index] for index in range(3))
+                rotation = _matrix_multiply(rotation, _euler_xyz_matrix(*joint["origin_rpy"]))
+            start_offset = _rotate_vector(rotation, local_start)
+            end_offset = _rotate_vector(rotation, local_end)
+            start = tuple(position[index] + start_offset[index] for index in range(3))
+            end = tuple(position[index] + end_offset[index] for index in range(3))
+            capsules.append((start, end, radius, False))
+    return tuple(capsules)
 
 
 def _arm_collision_segments(
@@ -229,6 +280,8 @@ def _arm_collision_segments(
         _, local_start, local_end, joint_offset, kind = geometry
         if kind == "hand":
             local_end = (0.22, -0.02 if side == "left" else 0.02, 0.0)
+        elif joint_name == f"{side}_shoulder_pitch_joint":
+            local_end = (0.0, 0.038 if side == "left" else -0.038, -0.013831)
         start_offset = _rotate_vector(rotation, local_start)
         end_offset = _rotate_vector(rotation, local_end)
         start = tuple(position[index] + start_offset[index] for index in range(3))
@@ -276,6 +329,7 @@ def _segment_distance(start_a: tuple, end_a: tuple, start_b: tuple, end_b: tuple
 def _arm_clears_body(segments: tuple[tuple, ...], waist_yaw_rad: float = 0.0) -> bool:
     cosine = math.cos(waist_yaw_rad)
     sine = math.sin(waist_yaw_rad)
+    body_capsules = (*ARM_COLLISION_BODY_CAPSULES, *_load_lower_body_collision_capsules())
 
     def rotate_body_point(point: tuple[float, float, float]) -> tuple[float, float, float]:
         relative = tuple(point[index] - WAIST_YAW_PIVOT[index] for index in range(3))
@@ -285,8 +339,10 @@ def _arm_clears_body(segments: tuple[tuple, ...], waist_yaw_rad: float = 0.0) ->
             point[2],
         )
 
-    for start, end, radius, _, _ in segments:
-        for body_start, body_end, body_radius, rotates_with_waist in ARM_COLLISION_BODY_CAPSULES:
+    for start, end, radius, _, kind in segments:
+        for body_index, (body_start, body_end, body_radius, rotates_with_waist) in enumerate(body_capsules):
+            if kind == "shoulder-connector" and body_index == 0:
+                continue
             if rotates_with_waist:
                 body_start = rotate_body_point(body_start)
                 body_end = rotate_body_point(body_end)
@@ -296,8 +352,12 @@ def _arm_clears_body(segments: tuple[tuple, ...], waist_yaw_rad: float = 0.0) ->
 
 
 def _arm_segments_clear(segments: tuple[tuple, ...]) -> bool:
-    for first, (start_a, end_a, radius_a, _, _) in enumerate(segments):
-        for start_b, end_b, radius_b, _, _ in segments[first + 2:]:
+    for first, (start_a, end_a, radius_a, _, kind_a) in enumerate(segments):
+        for second, (start_b, end_b, radius_b, _, kind_b) in enumerate(segments[first + 1:], first + 1):
+            a_is_upper_arm = kind_a in {"upper-arm", "shoulder-connector"}
+            b_is_upper_arm = kind_b in {"upper-arm", "shoulder-connector"}
+            if second == first + 1 or (a_is_upper_arm and b_is_upper_arm):
+                continue
             if _segment_distance(start_a, end_a, start_b, end_b) <= radius_a + radius_b:
                 return False
     return True
@@ -316,10 +376,9 @@ def is_arm_target_collision_free(target: Sequence[float], waist_yaw_rad: float |
     ):
         return False
     return not any(
-        kind_left != "hand" or kind_right != "hand"
-        for start_left, end_left, radius_left, _, kind_left in arms["left"]
-        for start_right, end_right, radius_right, _, kind_right in arms["right"]
-        if _segment_distance(start_left, end_left, start_right, end_right) <= radius_left + radius_right
+        _segment_distance(start_left, end_left, start_right, end_right) <= radius_left + radius_right
+        for start_left, end_left, radius_left, _, _ in arms["left"]
+        for start_right, end_right, radius_right, _, _ in arms["right"]
     )
 
 
@@ -489,16 +548,22 @@ class G1ArmSdkController:
         if stop_requested():
             raise G1ArmSdkError("Legacy arm target test stopped by teacher.")
         peak_speed_multiplier = 1.5 if profile == "smoothstep" else 1.0
+        minimum_arm_duration = (
+            max(abs(end - start) for start, end in zip(measured, checked_target))
+            * peak_speed_multiplier
+            / self._max_joint_speed
+        )
+        minimum_waist_duration = (
+            abs(checked_waist_yaw - measured_waist_yaw)
+            * peak_speed_multiplier
+            / WAIST_YAW_MAX_SPEED_RAD_PER_SECOND
+            if checked_waist_yaw is not None and measured_waist_yaw is not None
+            else 0.0
+        )
         minimum_duration = max(
             self._control_period,
-            max(
-                max(abs(end - start) for start, end in zip(measured, checked_target)),
-                abs(checked_waist_yaw - measured_waist_yaw)
-                if checked_waist_yaw is not None and measured_waist_yaw is not None
-                else 0.0,
-            )
-            * peak_speed_multiplier
-            / self._max_joint_speed,
+            minimum_arm_duration,
+            minimum_waist_duration,
         )
         if duration_seconds is not None and (
             isinstance(duration_seconds, bool)
