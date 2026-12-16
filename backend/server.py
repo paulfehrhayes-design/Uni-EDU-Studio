@@ -194,7 +194,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 @app.middleware("http")
 async def prevent_stale_frontend_index(request, call_next):
     response = await call_next(request)
-    if request.url.path in {"/", "/index.html", "/arm-motion-planner"}:
+    if request.url.path in {"/", "/index.html", "/arm-motion-planner", "/teacher-arm-demo"}:
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
@@ -2658,6 +2658,7 @@ def list_shared_starter_motions(*, published_only: bool = False) -> list[dict]:
                         ).get("gesture_cycle_tested") is True
                     ),
                     "catalog_source": workspace.get("catalog_source"),
+                    "source_recording": workspace.get("source_recording") or workspace.get("catalog_source"),
                     "keyframes": workspace["keyframes"],
                     "transitions": workspace.get("transitions"),
                     "return_samples": workspace.get("return_samples", []),
@@ -4515,6 +4516,16 @@ def _validate_arm_workspace(workspace: dict) -> None:
         or len(catalog_source["label"]) > 160
     ):
         raise HTTPException(status_code=400, detail="Arm workspace catalog identity is invalid.")
+    source_recording = workspace.get("source_recording")
+    if source_recording is not None and (
+        not isinstance(source_recording, dict)
+        or not isinstance(source_recording.get("id"), str)
+        or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", source_recording["id"])
+        or not isinstance(source_recording.get("label"), str)
+        or not source_recording["label"]
+        or len(source_recording["label"]) > 160
+    ):
+        raise HTTPException(status_code=400, detail="Arm workspace recording provenance is invalid.")
     keyframes = workspace.get("keyframes")
     if not isinstance(keyframes, list) or not 1 <= len(keyframes) <= 128:
         raise HTTPException(status_code=400, detail="Arm workspace must contain between one and 128 keyframes.")
@@ -4844,7 +4855,7 @@ def _arm_workspace_motion_signature(workspace: dict) -> tuple:
         ),
         workspace.get("ending"),
         workspace.get("return_transition_seconds"),
-        workspace.get("catalog_source"),
+        workspace.get("catalog_source") or workspace.get("source_recording"),
         workspace.get("trajectory_profile", "smoothstep"),
     )
 
@@ -5505,8 +5516,8 @@ def run_legacy_arm_target_test(
             _validate_arm_workspace(request.workspace)
             trajectory = request.workspace
             expected_catalog_id = (
-                trajectory.get("catalog_source", {}).get("id")
-                if isinstance(trajectory.get("catalog_source"), dict)
+                (trajectory.get("catalog_source") or trajectory.get("source_recording", {})).get("id")
+                if isinstance(trajectory.get("catalog_source") or trajectory.get("source_recording"), dict)
                 else None
             )
             expected_targets = [frame["target_rad"] for frame in trajectory["keyframes"]]
@@ -5668,7 +5679,7 @@ def run_legacy_arm_target_test(
                     "schema_version": 1,
                     "evidence_id": evidence_id,
                     "workspace_id": request.workspace["id"],
-                    "catalog_identity": request.workspace.get("catalog_source"),
+                    "catalog_identity": request.workspace.get("catalog_source") or request.workspace.get("source_recording"),
                     "candidate_id": result.get("candidate_id"),
                     "catalog_id": result.get("catalog_id"),
                     "tested_at": result.get("tested_at"),
@@ -7644,6 +7655,7 @@ def find_available_port(start_port: int = 5179, max_tries: int = 20) -> int:
 # 使用绝对路径，避免从项目根目录或其他目录启动时出现空白页
 @app.get("/", include_in_schema=False)
 @app.get("/arm-motion-planner", include_in_schema=False)
+@app.get("/teacher-arm-demo", include_in_schema=False)
 def arm_motion_planner_page():
     return FileResponse(
         os.path.join(STATIC_DIR, "index.html"),

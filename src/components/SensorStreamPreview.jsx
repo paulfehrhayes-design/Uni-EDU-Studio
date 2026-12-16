@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { createPortal } from 'react-dom';
 
 const PREVIEW_INTERVAL_MS = 600;
+const MIN_CHART_RANGE = 0.1;
 
 function SensorSparkline({ title, samples, readValue, unit = '' }) {
   const values = samples.map(readValue).filter(Number.isFinite);
@@ -15,10 +16,11 @@ function SensorSparkline({ title, samples, readValue, unit = '' }) {
   }
   const minimum = Math.min(...values);
   const maximum = Math.max(...values);
-  const range = Math.max(maximum - minimum, 1e-6);
+  const range = Math.max(maximum - minimum, MIN_CHART_RANGE);
+  const center = (minimum + maximum) / 2;
   const points = values.map((value, index) => {
     const x = values.length < 2 ? 0 : (index / (values.length - 1)) * 100;
-    const y = 30 - ((value - minimum) / range) * 26;
+    const y = 17 - ((value - center) / range) * 26;
     return `${x},${y}`;
   }).join(' ');
   const latest = values[values.length - 1];
@@ -130,11 +132,15 @@ function drawCamera(canvas, frame) {
 function telemetrySamples(telemetry) {
   return {
     imu: telemetry?.imu?.samples || [],
-    odometry: (telemetry?.odometry || []).flatMap((series) =>
-      (series.frames || []).flatMap((frame) => (frame.samples || []).map((sample) => ({
-        ...sample,
-        frame_id: frame.frame_id,
-      }))),
+    odometry: (telemetry?.odometry || []).flatMap((series, seriesIndex) =>
+      (series.frames || [])
+        .filter((frame) => frame.samples?.length)
+        .map((frame) => ({
+          frame_id: frame.frame_id,
+          source: frame.samples[0].source || 'unknown',
+          seriesIndex,
+          samples: frame.samples,
+        })),
     ),
   };
 }
@@ -283,21 +289,27 @@ export default function SensorStreamPreview({ target, token, onClose }) {
                 </div>
               ) : <p className="text-xs text-slate-400">{payload?.imu?.reason || 'No fresh IMU history.'}</p>}
             </section>
-            <section>
-              <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-cyan-300">Odometry history · meters and radians</h3>
-              {odometry.length ? (
-                <div className="grid gap-2 sm:grid-cols-3">
-                  {['x', 'y', 'yaw_rad'].map((field) => (
-                    <SensorSparkline
-                      key={field}
-                      title={`${field} · ${odometry[odometry.length - 1].frame_id}`}
-                      samples={odometry}
-                      readValue={(sample) => sample[field]}
-                    />
-                  ))}
-                </div>
-              ) : <p className="text-xs text-slate-400">Waiting for fresh odometry/localization samples.</p>}
-            </section>
+            <div className="space-y-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-cyan-300">Odometry history · meters and radians</h3>
+              {odometry.length ? odometry.map((series) => (
+                <section key={`${series.seriesIndex}-${series.frame_id}`}>
+                  <h4 className="mb-2 text-xs text-slate-400">
+                    {series.frame_id} · {series.source}
+                    {odometry.length > 1 ? ` · stream ${series.seriesIndex + 1}` : ''}
+                  </h4>
+                  <div className="grid gap-2 sm:grid-cols-3">
+                    {['x', 'y', 'yaw_rad'].map((field) => (
+                      <SensorSparkline
+                        key={field}
+                        title={field}
+                        samples={series.samples}
+                        readValue={(sample) => sample[field]}
+                      />
+                    ))}
+                  </div>
+                </section>
+              )) : <p className="text-xs text-slate-400">Waiting for fresh odometry/localization samples.</p>}
+            </div>
           </div>
         )}
       </div>

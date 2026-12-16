@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
-import { buildLegacyArmMotionWorkspaces } from './legacyArmMotionMappings.js';
 import {
+  buildLegacyArmMotionWorkspaces,
+} from './legacyArmMotionMappings.js';
+import {
+  DEFAULT_ARM_POSE_RAD,
   G1_ARM_JOINT_NAMES,
+  defaultArmTransitionSeconds,
   getArmMotionSafetyDiagnostics,
   getArmMotionTimeline,
   validateArmMotionWorkspace,
@@ -45,38 +49,46 @@ test('uses manually checked Legacy recordings and action types', () => {
   const flippedClap = workspaces.find((workspace) => workspace.name === 'clap (Flipped)');
 
   assert.equal(clap.motion_type, 'gesture');
-  assert.equal(clap.trajectory_profile, 'recorded_linear');
-  assert.equal(clap.keyframes.length, 43);
+  assert.equal(clap.trajectory_profile, 'smoothstep');
+  assert.ok(clap.keyframes.length < 43);
+  assert.deepEqual(clap.return_samples, []);
+  const sourceIndexForFrame = (frame) => Number(frame.id.split('-').at(-1)) - 1;
+  const clapFrameFour = clap.keyframes.find((frame) => sourceIndexForFrame(frame) === 4);
   assert.deepEqual(
-    clap.keyframes[4].target_rad,
-    armIndexes.map((jointIndex) => clapRecording.frames[4].positions_rad[jointIndex]),
-  );
-  assert.equal(
-    clap.transitions[4].duration_seconds,
-    clapRecording.frames[4].time_s - clapRecording.frames[3].time_s,
+    clapFrameFour.target_rad,
+    armIndexes.map((jointIndex, index) => (
+      clapRecording.frames[4].positions_rad[jointIndex] + (index === 0 ? 0.01 : 0)
+    )),
   );
   const rightElbowIndex = clapRecording.joint_names.indexOf('right_elbow_joint');
   const waistYawIndex = clapRecording.joint_names.indexOf('waist_yaw_joint');
-  assert.equal(clap.keyframes[9].target_rad[8], clapRecording.frames[9].positions_rad[rightElbowIndex]);
-  assert.equal(clap.keyframes[9].waist_yaw_rad, clapRecording.frames[9].positions_rad[waistYawIndex]);
+  const clapFrameThree = clap.keyframes.find((frame) => sourceIndexForFrame(frame) === 3);
   assert.equal(
-    flippedClap.keyframes[9].waist_yaw_rad,
-    -clapRecording.frames[9].positions_rad[waistYawIndex],
+    clapFrameThree.target_rad[8],
+    clapRecording.frames[3].positions_rad[rightElbowIndex],
   );
-  assert.throws(() => validateArmMotionWorkspace(clap), /Keyframe \d+ fails the arm self-collision and clearance check/);
+  assert.equal(
+    clapFrameThree.waist_yaw_rad,
+    clapRecording.frames[3].positions_rad[waistYawIndex],
+  );
+  assert.equal(
+    flippedClap.keyframes.find((frame) => sourceIndexForFrame(frame) === 3).waist_yaw_rad,
+    -clapFrameThree.waist_yaw_rad,
+  );
+  assert.doesNotThrow(() => validateArmMotionWorkspace(clap));
   assert.deepEqual(
-    flippedClap.keyframes[4].target_rad,
+    flippedClap.keyframes.find((frame) => sourceIndexForFrame(frame) === 4).target_rad,
     [
-      clap.keyframes[4].target_rad[5],
-      -clap.keyframes[4].target_rad[6],
-      -clap.keyframes[4].target_rad[7],
-      clap.keyframes[4].target_rad[8],
-      -clap.keyframes[4].target_rad[9],
-      clap.keyframes[4].target_rad[0],
-      -clap.keyframes[4].target_rad[1],
-      -clap.keyframes[4].target_rad[2],
-      clap.keyframes[4].target_rad[3],
-      -clap.keyframes[4].target_rad[4],
+      clapFrameFour.target_rad[5],
+      -clapFrameFour.target_rad[6],
+      -clapFrameFour.target_rad[7],
+      clapFrameFour.target_rad[8],
+      -clapFrameFour.target_rad[9],
+      clapFrameFour.target_rad[0],
+      -clapFrameFour.target_rad[1],
+      -clapFrameFour.target_rad[2],
+      clapFrameFour.target_rad[3],
+      -clapFrameFour.target_rad[4],
     ],
   );
 
@@ -86,30 +98,29 @@ test('uses manually checked Legacy recordings and action types', () => {
   );
   const poseFrame = poseRecording.frames[44];
   assert.equal(pose.motion_type, 'pose');
+  assert.equal(pose.trajectory_profile, 'smoothstep');
   assert.equal(pose.keyframes.length, 1);
-  assert.equal(pose.transitions[0].duration_seconds, poseFrame.time_s);
   assert.deepEqual(
     pose.keyframes[0].target_rad,
     armIndexes.map((jointIndex) => poseFrame.positions_rad[jointIndex]),
   );
 
   const poseSources = [
-    ['hands up', 'Hands Up Then Release Arms Legacy', 44, 46, 58, 0.079, 0.074],
-    ['high five', 'High Five Then Release Legacy', 16, 46, 55, 2.227, 0.072],
-    ['hug', 'Hug then Release Legacy', 36, 51, 63, 1.136, 0.075],
-    ['reject', 'Reject then Release Legacy', 13, 39, 48, 2.137, 0.752],
-    ['right hand up', 'Right Hand Up Then Release Legacy', 41, 44, 57, 0.180, 0.078],
-    ['shake hand', 'Shake Hands and Release Legacy', 43, 47, 58, 0.256, 0.077],
-    ['x-ray', 'X-ray then Release Legacy', 16, 41, 41, 6.630, 0.500],
+    ['hands up', 'Hands Up Then Release Arms Legacy', 44, 46, 58, 0.079],
+    ['high five', 'High Five Then Release Legacy', 16, 46, 55, 2.227],
+    ['hug', 'Hug then Release Legacy', 36, 51, 63, 1.136],
+    ['reject', 'Reject then Release Legacy', 13, 39, 48, 2.137],
+    ['right hand up', 'Right Hand Up Then Release Legacy', 41, 44, 57, 0.180],
+    ['shake hand', 'Shake Hands and Release Legacy', 43, 47, 58, 0.256],
+    ['x-ray', 'X-ray then Release Legacy', 16, 41, 41, 6.630],
   ];
   for (const [
     action,
     recordingName,
     frameIndex,
-    releaseIndex,
+    releaseStartIndex,
     restIndex,
     holdSeconds,
-    firstReleaseSeconds,
   ] of poseSources) {
     const source = collection.recordings.find((item) => item.name === recordingName);
     const mapped = workspaces.find((item) => item.name === action);
@@ -118,7 +129,6 @@ test('uses manually checked Legacy recordings and action types', () => {
     const distanceFromStart = (frame) => Math.max(...indexes.map((index) => (
       Math.abs(frame.positions_rad[index] - source.frames[0].positions_rad[index])
     )));
-    assert.equal(mapped.transitions[0].duration_seconds, selected.time_s, action);
     assert.equal(
       distanceFromStart(selected),
       Math.max(...source.frames.map(distanceFromStart)),
@@ -126,39 +136,57 @@ test('uses manually checked Legacy recordings and action types', () => {
     );
     assert.deepEqual(
       mapped.keyframes[0].target_rad,
-      indexes.map((index) => selected.positions_rad[index]),
+      indexes.map((index, jointIndex) => (
+        selected.positions_rad[index]
+        + (action === 'reject' && jointIndex === 6 ? -0.06 : 0)
+        + (action === 'x-ray' && jointIndex === 1 ? 0.10 : 0)
+      )),
       action,
     );
     assert.equal(mapped.keyframes[0].hold_seconds, holdSeconds, `${action} hold`);
-    const expectedSamples = source.frames
-      .slice(releaseIndex, restIndex + 1)
-      .map((frame, offset) => ({
-        frame,
-        transitionSeconds: offset === 0
-          ? firstReleaseSeconds
-          : frame.time_s - source.frames[releaseIndex + offset - 1].time_s,
-      }));
-    assert.equal(mapped.return_samples.length, expectedSamples.length, `${action} release sample count`);
-    expectedSamples.forEach(({ frame, transitionSeconds }, index) => {
+    const expectedIncomingDuration = defaultArmTransitionSeconds(
+      DEFAULT_ARM_POSE_RAD,
+      mapped.keyframes[0].target_rad,
+      'smoothstep',
+      0,
+      mapped.keyframes[0].waist_yaw_rad ?? 0,
+    );
+    assert.equal(mapped.transitions[0].duration_seconds, expectedIncomingDuration, action);
+    const rawReturnCount = restIndex - releaseStartIndex + 1;
+    assert.ok(mapped.return_samples.length <= rawReturnCount, `${action} simplifies the captured release`);
+    assert.ok(mapped.return_samples.length > 0, `${action} retains its authored return path`);
+    let previousTarget = mapped.keyframes[0].target_rad;
+    let previousWaistYaw = mapped.keyframes[0].waist_yaw_rad ?? 0;
+    for (const sample of mapped.return_samples) {
+      const sampleIndex = Number(sample.id.split('-').at(-1)) - 1;
+      assert.ok(sampleIndex >= releaseStartIndex && sampleIndex <= restIndex);
       assert.deepEqual(
-        mapped.return_samples[index].target_rad,
-        indexes.map((jointIndex) => frame.positions_rad[jointIndex]),
-        `${action} release sample ${index + 1}`,
+        sample.target_rad,
+        indexes.map((index, jointIndex) => (
+          source.frames[sampleIndex].positions_rad[index]
+          + (action === 'reject' && jointIndex === 6 ? -0.06 : 0)
+          + (action === 'x-ray' && jointIndex === 1 ? 0.10 : 0)
+        )),
       );
       assert.equal(
-        mapped.return_samples[index].transition_seconds,
-        transitionSeconds,
-        `${action} release sample ${index + 1} timing`,
+        sample.transition_seconds,
+        defaultArmTransitionSeconds(
+          previousTarget,
+          sample.target_rad,
+          'smoothstep',
+          previousWaistYaw,
+          sample.waist_yaw_rad ?? 0,
+        ),
       );
-    });
+      previousTarget = sample.target_rad;
+      previousWaistYaw = sample.waist_yaw_rad ?? 0;
+    }
     const timeline = getArmMotionTimeline(mapped);
-    assert.equal(timeline.return_transitions.length, expectedSamples.length, `${action} preview release count`);
+    assert.equal(timeline.return_transitions.length, mapped.return_samples.length);
     assert.equal(
       timeline.return_transition.start_time_seconds,
-      selected.time_s + holdSeconds + expectedSamples.reduce(
-        (total, sample) => total + sample.transitionSeconds,
-        0,
-      ),
+      expectedIncomingDuration + holdSeconds
+        + mapped.return_samples.reduce((total, sample) => total + sample.transition_seconds, 0),
       `${action} final alignment start`,
     );
     assert.ok(
@@ -169,7 +197,7 @@ test('uses manually checked Legacy recordings and action types', () => {
   }
 });
 
-test('gesture mappings end at manually selected rest frames and exclude capture idle tails', () => {
+test('gesture mappings become reduced smooth trajectories from selected capture frames', () => {
   const workspaces = buildLegacyArmMotionWorkspaces(collection);
   const sources = [
     ['clap', 'Clap Legacy', 42],
@@ -184,42 +212,60 @@ test('gesture mappings end at manually selected rest frames and exclude capture 
     const mapped = workspaces.find((item) => item.name === action);
     const indexes = G1_ARM_JOINT_NAMES.map((jointName) => source.joint_names.indexOf(jointName));
     assert.equal(mapped.motion_type, 'gesture', action);
-    assert.equal(mapped.keyframes.length, endFrameIndex + 1, `${action} manually selected end`);
-    for (let index = 0; index <= endFrameIndex; index += 1) {
-      assert.deepEqual(
-        mapped.keyframes[index].target_rad,
-        indexes.map((jointIndex) => source.frames[index].positions_rad[jointIndex]),
-        `${action} source sample ${index}`,
-      );
-      if (index > 0) {
-        const from = source.frames[index - 1];
-        const to = source.frames[index];
-        const maximumDelta = Math.max(
-          ...indexes.map((jointIndex) => (
-            Math.abs(to.positions_rad[jointIndex] - from.positions_rad[jointIndex])
-          )),
-        );
-        const sourceInterval = to.time_s - from.time_s;
-        assert.ok(
-          Math.abs(
-            mapped.transitions[index].duration_seconds
-              - Math.max(sourceInterval, maximumDelta / 30),
-          ) < 1e-9,
-          `${action} source interval ${index}`,
-        );
-      }
-    }
-    const lastTarget = mapped.keyframes.at(-1).target_rad;
-    const initialTarget = indexes.map((jointIndex) => source.frames[0].positions_rad[jointIndex]);
+    assert.equal(mapped.trajectory_profile, 'smoothstep', `${action} authored profile`);
+    assert.ok(mapped.keyframes.length < endFrameIndex + 1, `${action} is reduced to authored keyframes`);
+    assert.deepEqual(mapped.return_samples, [], `${action} has no raw return samples`);
     assert.ok(
-      Math.max(...lastTarget.map((value, index) => (
-        Math.abs(value - initialTarget[index])
+      Math.max(...mapped.keyframes.at(-1).target_rad.map((value, index) => (
+        Math.abs(value - (
+          source.frames[0].positions_rad[indexes[index]]
+          + (action === 'clap' && index === 0 ? 0.01 : 0)
+        ))
       ))) < 0.12,
-      `${action} manually selected endpoint is relaxed`,
+      `${action} ends near the captured rest position`,
     );
-    assert.ok(
-      getArmMotionTimeline(mapped).duration_seconds < source.frames.at(-1).time_s - 0.5,
-      `${action} excludes its inactive captured tail`,
+    for (const [keyframeIndex, keyframe] of mapped.keyframes.entries()) {
+      const sourceIndex = Number(keyframe.id.split('-').at(-1)) - 1;
+      assert.ok(sourceIndex > 0 && sourceIndex <= endFrameIndex, `${action} uses only its selected motion`);
+      assert.deepEqual(
+        keyframe.target_rad,
+        indexes.map((jointIndex, index) => (
+          source.frames[sourceIndex].positions_rad[jointIndex]
+          + (action === 'clap' && index === 0 ? 0.01 : 0)
+          + (action === 'right kiss' && index === 8 ? 0.01 : 0)
+          + (action === 'two-hand kiss' && index === 8 ? 0.07 : 0)
+        )),
+        `${action} simplified source sample ${sourceIndex}`,
+      );
+      const fromTarget = keyframeIndex === 0
+        ? DEFAULT_ARM_POSE_RAD
+        : mapped.keyframes[keyframeIndex - 1].target_rad;
+      const fromWaistYaw = keyframeIndex === 0
+        ? 0
+        : mapped.keyframes[keyframeIndex - 1].waist_yaw_rad ?? 0;
+      assert.equal(
+        mapped.transitions[keyframeIndex].duration_seconds,
+        defaultArmTransitionSeconds(
+          fromTarget,
+          keyframe.target_rad,
+          'smoothstep',
+          fromWaistYaw,
+          keyframe.waist_yaw_rad ?? 0,
+        ),
+        `${action} custom transition ${keyframeIndex}`,
+      );
+      assert.equal(keyframe.hold_seconds, 0, `${action} has no extra gesture pauses`);
+    }
+    assert.equal(getArmMotionTimeline(mapped).return_transitions.length, 0);
+    assert.equal(
+      mapped.return_transition_seconds,
+      defaultArmTransitionSeconds(
+        mapped.keyframes.at(-1).target_rad,
+        DEFAULT_ARM_POSE_RAD,
+        'smoothstep',
+        mapped.keyframes.at(-1).waist_yaw_rad ?? 0,
+        0,
+      ),
     );
   }
 });
@@ -242,16 +288,23 @@ test('rejects unsupported recorded-motion collections with a clear error', () =>
   );
 });
 
-test('reports every unsafe Legacy frame and the joints involved', () => {
-  const xray = buildLegacyArmMotionWorkspaces(collection)
-    .find((workspace) => workspace.name === 'x-ray');
-  const diagnostics = getArmMotionSafetyDiagnostics(xray);
-  const firstUnsafeFrame = diagnostics[0];
-
-  assert.deepEqual(
-    firstUnsafeFrame.poseCollisionJointIndexes.map((index) => G1_ARM_JOINT_NAMES[index]),
-    ['left_wrist_roll_joint', 'right_shoulder_yaw_joint', 'right_elbow_joint'],
-  );
-  assert.ok(firstUnsafeFrame.transitionCollisionJointIndexes.length > 0);
-  assert.ok(firstUnsafeFrame.returnCollisionJointIndexes.length > 0);
+test('all recording-derived custom actions pass editor safety checks after minimal corrections', () => {
+  const workspaces = buildLegacyArmMotionWorkspaces(collection);
+  assert.equal(new Set(workspaces.map((workspace) => workspace.source_recording.id)).size, 26);
+  for (const workspace of workspaces) {
+    assert.doesNotThrow(
+      () => validateArmMotionWorkspace(workspace),
+      `${workspace.name} should be ready for physical validation`,
+    );
+    assert.ok(
+      getArmMotionSafetyDiagnostics(workspace).every((diagnostic) => (
+        diagnostic.invalidJointIndexes.length === 0
+        && diagnostic.poseCollisionJointIndexes.length === 0
+        && diagnostic.transitionCollisionJointIndexes.length === 0
+        && diagnostic.repeatCollisionJointIndexes.length === 0
+        && diagnostic.returnCollisionJointIndexes.length === 0
+      )),
+      `${workspace.name} should have no safety warnings`,
+    );
+  }
 });

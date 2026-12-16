@@ -49,6 +49,10 @@ class SensorDiscoveryTests(unittest.TestCase):
             elif command[1:4] == ["topic", "list", "-t"]:
                 self.ros_timeouts.append(("list", options.get("timeout")))
                 stdout = responses.get("topics", "")
+            elif command[1:3] == ["topic", "info"]:
+                topic = command[command.index("info") + 1]
+                topic_info = responses.get("topic_info", {})
+                stdout = topic_info.get(topic, "") if isinstance(topic_info, dict) else topic_info
             elif "echo" in command:
                 self.ros_timeouts.append(("sample", options.get("timeout")))
                 self.echo_commands.append(command)
@@ -230,6 +234,60 @@ class SensorDiscoveryTests(unittest.TestCase):
         self.assertEqual(report["connection"]["topic"], "/mid360/livox/lidar")
         self.assertEqual(report["connection"]["frame_id"], "livox_frame")
         self.assertIn("distance remains unavailable", report["connection"]["reason"])
+
+    def test_inactive_saved_topic_falls_back_to_direct_driver_on_verified_network(self):
+        config_dir = os.path.join(self.temp_dir.name, "uni-edu-studio")
+        os.makedirs(config_dir)
+        with open(os.path.join(config_dir, "lidar.env"), "w", encoding="utf-8") as output:
+            output.write(
+                "G1_LIDAR_HOST_IP=192.168.123.164\n"
+                "G1_LIDAR_DEVICE_IP=192.168.123.120\n"
+                "G1_LIDAR_TOPIC=/utlidar/cloud_livox_mid360\n"
+                "G1_DISTANCE_FRAME_ID=livox_frame\n"
+                "G1_DISTANCE_SENSOR_ID=mid360-front\n"
+            )
+
+        report = self.run_discovery(
+            {
+                "topics": "/utlidar/cloud_livox_mid360 [sensor_msgs/msg/PointCloud2]\n",
+                "headers": {},
+                "topic_info": {
+                    "/utlidar/cloud_livox_mid360": "Publisher count: 0\nSubscription count: 1\n"
+                },
+            }
+        )
+
+        self.assertEqual(report["connection"]["method"], "direct_livox")
+        self.assertTrue(report["connection"]["driver_required"])
+        self.assertEqual(report["connection"]["topic"], "/utlidar/cloud_livox_mid360")
+        self.assertEqual(report["connection"]["host_ip"], "192.168.123.164")
+
+    def test_saved_topic_with_publisher_does_not_start_a_duplicate_driver(self):
+        config_dir = os.path.join(self.temp_dir.name, "uni-edu-studio")
+        os.makedirs(config_dir)
+        with open(os.path.join(config_dir, "lidar.env"), "w", encoding="utf-8") as output:
+            output.write(
+                "G1_LIDAR_HOST_IP=192.168.123.164\n"
+                "G1_LIDAR_DEVICE_IP=192.168.123.120\n"
+                "G1_LIDAR_TOPIC=/utlidar/cloud_livox_mid360\n"
+                "G1_DISTANCE_FRAME_ID=livox_frame\n"
+            )
+
+        report = self.run_discovery(
+            {
+                "topics": "/utlidar/cloud_livox_mid360 [sensor_msgs/msg/PointCloud2]\n",
+                "headers": {},
+                "topic_info": {
+                    "/utlidar/cloud_livox_mid360": "Publisher count: 1\nSubscription count: 1\n"
+                },
+            }
+        )
+
+        self.assertEqual(
+            report["connection"]["method"], "existing_ros_pointcloud_unverified"
+        )
+        self.assertFalse(report["connection"]["driver_required"])
+        self.assertIn("starting a second driver could conflict", report["connection"]["reason"])
 
     def test_stale_pointcloud_is_not_reported_as_ready(self):
         report = self.run_discovery(

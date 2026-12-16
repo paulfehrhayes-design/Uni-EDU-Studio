@@ -280,7 +280,8 @@ test('simulation preview controls are in app Settings, not the G1 simulator', as
   await expect(objectArea.getByRole('heading', { name: /Internal Simulator/ })).toHaveCount(0);
 });
 
-test('teacher can open the Legacy visual arm planner and edit storyboard poses', async ({ page }) => {
+test('combined action editor keeps pose editing primary and exposes custom transitions in advanced settings', async ({ page }) => {
+  let savedWorkspace;
   await page.addInitScript(() => {
     localStorage.setItem('edu-classroom-session', JSON.stringify({
       token: 'teacher-arm-planner-token',
@@ -300,54 +301,68 @@ test('teacher can open the Legacy visual arm planner and edit storyboard poses',
       return;
     }
     if (path.startsWith('/api/robot/arm-workspaces/') && request.method() === 'PUT') {
+      savedWorkspace = request.postDataJSON();
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(request.postDataJSON()),
+        body: JSON.stringify(savedWorkspace),
       });
       return;
     }
     await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
   });
 
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Open robot connection' }).click();
-  await page.getByRole('button', { name: 'Close connection panel' }).click();
-  await page.getByRole('button', { name: 'Open app settings' }).click();
-  const openPlanner = page.getByRole('button', { name: 'Open selected candidate in visual planner' });
-  await openPlanner.evaluate((element) => element.click());
-  await expect(page).toHaveURL(/\/arm-motion-planner$/);
+  await page.goto('/arm-motion-planner');
   const planner = page.getByTestId('arm-motion-planner-page');
-  const plannerViewport = page.getByTestId('arm-motion-planner-viewport');
   await expect(planner).toBeVisible();
-  await expect(plannerViewport).toHaveCSS('position', 'fixed');
   await expect(planner.getByLabel('Interactive G1 upper body arm motion preview')).toBeVisible();
   await expect(planner.getByText('Drag empty space to orbit 360°')).toBeVisible();
   await expect(planner.getByRole('group', { name: 'Arm preview camera controls' })).toBeVisible();
-  await expect(planner.getByRole('button', { name: /Pan view/ })).toHaveCount(0);
   await expect(planner.getByRole('slider', { name: 'Left shoulder pitch target in radians' })).toBeVisible();
   await expect(planner.getByRole('slider', { name: 'Scrub arm motion preview' })).toBeVisible();
-  await expect(planner.getByText('End behavior')).toHaveCount(0);
-  const poseCount = planner.getByText('1/128 poses');
-  await expect(poseCount).toHaveCSS('color', 'rgb(30, 41, 59)');
-  await expect(poseCount).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+  await expect(planner.getByText('Pose · 1/128 poses')).toBeVisible();
+  await expect(planner.getByRole('button', { name: 'Advanced settings' })).toHaveAttribute('aria-expanded', 'false');
+  await expect(planner.getByTestId('transition-segment-0')).toHaveCount(0);
+  await expect(planner.getByRole('button', { name: /Mirror both arms/ })).toBeVisible();
+  await expect(planner.getByRole('button', { name: 'Run on robot' })).toBeVisible();
+  await expect(planner.getByText('Allow edits and local preview through the modeled clearance boundary only. This never enables robot execution.')).toBeVisible();
+  await expect(planner.getByText('I confirm the robot is standing still.')).toBeVisible();
+  await expect(planner.getByText('I confirm the full arm movement area is clear.')).toBeVisible();
+
   await planner.getByRole('button', { name: 'Add pose' }).click();
   await expect(planner.getByRole('button', { name: /Pose 2/ })).toBeVisible();
-  await expect(planner.getByText('Hold final pose before release (seconds)')).toBeVisible();
-  const finalHoldInput = planner.getByLabel('Hold final pose before release (seconds)');
-  await expect(finalHoldInput).toHaveCSS('background-color', 'rgb(255, 255, 255)');
-  await expect(finalHoldInput).toHaveCSS('color', 'rgb(15, 23, 42)');
-  await expect(planner.getByText(/release control in that pose/)).toBeVisible();
-  await planner.getByRole('button', { name: 'Duplicate' }).click();
-  await expect(planner.getByRole('button', { name: /Pose 3/ })).toBeVisible();
-  for (let index = 0; index < 30; index += 1) {
-    await planner.getByRole('button', { name: 'Add pose' }).click();
-  }
-  await expect(planner.getByRole('button', { name: /Pose 33/ })).toBeVisible();
-  await expect(planner.getByText('33/128 poses')).toBeVisible();
-  await planner.getByRole('button', { name: 'Return to teacher workspace' }).click();
-  await expect(planner).toHaveCount(0);
-  await expect(page).toHaveURL('/');
+  await expect(planner.getByText(/Gesture · 2\/128 poses/)).toBeVisible();
+  await expect(planner.getByTestId('transition-segment-1')).toHaveCount(0);
+  await planner.getByRole('button', { name: 'Advanced settings' }).click();
+  const transition = planner.getByTestId('transition-segment-1');
+  await expect(transition).toBeVisible();
+  const defaultTransitionWidth = (await transition.boundingBox()).width;
+  await transition.click();
+  await expect(planner.getByRole('button', { name: 'Close advanced settings' })).toBeVisible();
+  await expect(planner.getByText('Safety checks and troubleshooting')).toBeVisible();
+  await expect(planner.getByRole('heading', { name: 'Publish to student Blocks & scripts' })).toBeVisible();
+  const transitionDuration = planner.getByLabel('Transition to pose 2 duration in seconds');
+  await transitionDuration.fill('2');
+  await expect(transitionDuration).toHaveValue('2');
+  expect((await transition.boundingBox()).width).toBeGreaterThan(defaultTransitionWidth + 100);
+  await expect(planner.getByLabel('Transition to pose 2 peak joint speed in radians per second')).toBeVisible();
+  await planner.getByRole('button', { name: 'Close advanced settings' }).click();
+  await expect(planner.getByTestId('transition-segment-1')).toHaveCount(0);
+  await expect(planner.getByRole('button', { name: 'Run on robot' })).toBeVisible();
+
+  await planner.getByLabel('Action name').fill('Classroom gesture');
+  await planner.getByRole('button', { name: 'Save action' }).click();
+  await expect.poll(() => savedWorkspace).toBeTruthy();
+  expect(savedWorkspace.motion_type).toBe('gesture');
+  expect(savedWorkspace.trajectory_profile).toBe('recorded_linear');
+  expect(savedWorkspace.transitions[1].duration_seconds).toBe(2);
+  await expect(planner.getByLabel('Saved actions')).toHaveValue(savedWorkspace.id);
+
+  await planner.getByRole('button', { name: 'Advanced settings' }).click();
+  await planner.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(planner.getByText('Pose · 1/128 poses')).toBeVisible();
+  await planner.getByRole('button', { name: 'Add pose' }).click();
+  await expect(planner.getByText(/Gesture · 2\/128 poses/)).toBeVisible();
 });
 
 test('teacher live arm demo keeps pose editing transient and the simulator primary', async ({ page }) => {
@@ -416,6 +431,63 @@ test('teacher live arm demo keeps pose editing transient and the simulator prima
   await expect(demo.getByRole('button', { name: /save/i })).toHaveCount(0);
 });
 
+test('live arm demo submits the explicitly requested arm and waist pose to the robot backend', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('edu-classroom-session', JSON.stringify({
+      token: 'teacher-live-arm-run-token',
+      user: { role: 'teacher', username: 'teacher-live-arm-run' },
+    }));
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function getContextWithoutWebGL(type, ...arguments_) {
+      if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') return null;
+      return getContext.call(this, type, ...arguments_);
+    };
+  });
+  let submittedDemo;
+  await page.route('**/api/**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    let body = {};
+    if (path === '/api/robot/status') {
+      body = { sdkAvailable: true, running: false, status: 'connected' };
+    } else if (path === '/api/robot/arm-demo-run' && request.method() === 'POST') {
+      submittedDemo = request.postDataJSON();
+      body = {
+        status: 'completed',
+        arm_control_released: true,
+        message: 'Live arm demo completed. The arms returned to rest; nothing was saved.',
+      };
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(body),
+    });
+  });
+
+  await page.goto('/teacher-arm-demo');
+  const demo = page.getByTestId('teacher-arm-demo-page');
+  const waistYaw = demo.getByRole('slider', { name: 'Waist yaw' });
+  await expect(waistYaw).toBeVisible();
+  await waistYaw.evaluate((element, nextValue) => {
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setValue.call(element, nextValue);
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  }, '0.1');
+  await expect(demo.getByRole('button', { name: 'Run on robot' })).toBeDisabled();
+  await demo.getByRole('checkbox', { name: 'I confirm the robot is standing still.' }).check();
+  await demo.getByRole('checkbox', { name: 'I confirm the full arm movement area is clear.' }).check();
+  await expect(demo.getByRole('button', { name: 'Run on robot' })).toBeEnabled();
+  await demo.getByRole('button', { name: 'Run on robot' }).click();
+
+  await expect.poll(() => submittedDemo).toBeTruthy();
+  expect(submittedDemo.confirm_robot_stationary).toBe(true);
+  expect(submittedDemo.confirm_arm_area_clear).toBe(true);
+  expect(submittedDemo.workspace.keyframes[0].waist_yaw_rad).toBeCloseTo(0.1, 2);
+  expect(submittedDemo.workspace.transitions[0].duration_seconds).toBeGreaterThan(0.03);
+  await expect(demo.getByText('Live arm demo completed. The arms returned to rest; nothing was saved.')).toBeVisible();
+});
+
 test('mobile live arm demo opens with the simulator unobstructed', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript(() => {
@@ -432,10 +504,33 @@ test('mobile live arm demo opens with the simulator unobstructed', async ({ page
   const demo = page.getByTestId('teacher-arm-demo-page');
   const viewport = demo.getByTestId('teacher-arm-demo-viewport');
   await expect(demo.getByRole('heading', { name: 'Live arm demo' })).toBeVisible();
+  await expect(demo.getByText(/Preview is simulated.*Run on robot executes on the connected G1/)).toBeVisible();
+  const runButton = demo.getByRole('button', { name: 'Run on robot' });
+  await expect(runButton).toBeVisible();
+  await expect(runButton).toBeDisabled();
+  const runButtonBounds = await runButton.boundingBox();
+  expect(runButtonBounds.x).toBeGreaterThanOrEqual(0);
+  expect(runButtonBounds.x + runButtonBounds.width).toBeLessThanOrEqual(390);
   await expect(demo.getByRole('button', { name: 'Show joint controls' })).toBeVisible();
   await expect(demo.getByRole('slider', { name: 'Left shoulder pitch' })).toHaveCount(0);
   expect((await viewport.boundingBox()).width).toBe(390);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+
+  await page.setViewportSize({ width: 390, height: 560 });
+  const footer = demo.locator('footer');
+  const demoBounds = await demo.boundingBox();
+  const footerBounds = await footer.boundingBox();
+  const shortViewportBounds = await viewport.boundingBox();
+  expect(demoBounds.height).toBe(560);
+  expect(footerBounds.y + footerBounds.height).toBeLessThanOrEqual(560);
+  expect(shortViewportBounds.height).toBeGreaterThan(0);
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(560);
+
+  await page.setViewportSize({ width: 320, height: 844 });
+  const narrowRunButtonBounds = await runButton.boundingBox();
+  expect(narrowRunButtonBounds.x).toBeGreaterThanOrEqual(0);
+  expect(narrowRunButtonBounds.x + narrowRunButtonBounds.width).toBeLessThanOrEqual(320);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });
 
 test('teacher can expand the arm preview for a larger editing view', async ({ page }) => {
@@ -463,6 +558,8 @@ test('teacher can expand the arm preview for a larger editing view', async ({ pa
   const planner = page.getByTestId('arm-motion-planner-page');
   await expect(planner).toBeVisible();
   const previewStage = planner.getByTestId('arm-motion-preview-stage');
+  await expect(planner).toHaveCSS('background-color', 'rgb(16, 24, 23)');
+  await expect(planner.locator(':scope > header')).toHaveCSS('background-color', 'rgb(24, 35, 33)');
   const previewLegend = planner.getByTestId('arm-preview-legend');
   const cameraControls = planner.getByRole('group', { name: 'Arm preview camera controls' });
   const legendBounds = await previewLegend.boundingBox();
@@ -481,33 +578,34 @@ test('teacher can expand the arm preview for a larger editing view', async ({ pa
   const timelineBounds = await planner.getByRole('region', { name: 'Motion storyboard' }).boundingBox();
   const footerBounds = await planner.locator(':scope > footer').boundingBox();
   const splitX = plannerBounds.x + plannerBounds.width / 2;
-  expect(regularPreviewBounds.x + regularPreviewBounds.width).toBeLessThanOrEqual(splitX + 1);
-  expect(headerBounds.x).toBeGreaterThanOrEqual(splitX - 1);
-  expect(footerBounds.x).toBeGreaterThanOrEqual(splitX - 1);
-  expect(timelineBounds.y).toBeGreaterThanOrEqual(
-    regularPreviewBounds.y + regularPreviewBounds.height - 1,
-  );
+  expect(regularPreviewBounds.x + regularPreviewBounds.width).toBeGreaterThan(splitX);
+  expect(headerBounds.width).toBe(plannerBounds.width);
+  expect(footerBounds.width).toBe(plannerBounds.width);
+  expect(timelineBounds.y + timelineBounds.height).toBeLessThanOrEqual(regularPreviewBounds.y + 1);
   const waistSlider = planner.getByRole('slider', { name: 'Waist yaw target in radians' });
-  const waistValue = planner.getByRole('textbox', { name: 'Waist yaw value in radians' });
+  const setRangeValue = async (value) => waistSlider.evaluate((element, nextValue) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(element, nextValue);
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  }, String(value));
   const returnDuration = planner.getByLabel('Return to relaxed default duration in seconds');
+  await planner.getByRole('button', { name: 'Advanced settings' }).click();
   const initialReturnDuration = Number(await returnDuration.inputValue());
-  await waistValue.fill('0.50');
-  await waistValue.press('Enter');
-  await expect(waistSlider).toHaveValue('0.5');
+  await setRangeValue('0.50');
+  await expect.poll(async () => Number(await waistSlider.inputValue())).toBeCloseTo(0.5, 2);
   await waistSlider.focus();
   await waistSlider.press('ArrowRight');
   const adjustedWaist = Number(await waistSlider.inputValue());
   expect(adjustedWaist).toBeGreaterThan(0.5);
-  await expect(waistValue).toHaveValue(adjustedWaist.toFixed(2));
   expect(Number(await returnDuration.inputValue())).toBeGreaterThan(initialReturnDuration);
   await planner.getByRole('button', { name: 'Expand preview' }).click();
-  await expect(planner.getByRole('heading', { name: 'Pose controls' })).toBeHidden();
+  await expect(planner.getByRole('heading', { name: /Pose \d+ controls/ })).toBeHidden();
   await expect(planner.getByRole('button', { name: 'Exit expanded preview' })).toBeVisible();
   const expandedPreviewBounds = await previewStage.boundingBox();
   expect(expandedPreviewBounds.width * expandedPreviewBounds.height)
     .toBeGreaterThan(regularPreviewBounds.width * regularPreviewBounds.height * 1.2);
   await planner.getByRole('button', { name: 'Exit expanded preview' }).click();
-  await expect(planner.getByRole('heading', { name: 'Pose controls' })).toBeVisible();
+  await expect(planner.getByRole('heading', { name: /Pose \d+ controls/ })).toBeVisible();
 });
 
 test('selecting a built-in Legacy action stays selected while saved drafts finish loading', async ({ page }) => {

@@ -20,7 +20,7 @@ app = server.app
 class ServerClassroomTests(unittest.TestCase):
     def test_frontend_entry_routes_serve_the_built_page_without_browser_caching(self):
         with TestClient(server.app) as client:
-            for path in ("/", "/arm-motion-planner"):
+            for path in ("/", "/arm-motion-planner", "/teacher-arm-demo"):
                 response = client.get(path)
                 self.assertEqual(response.status_code, 200)
                 self.assertIn("no-store", response.headers["cache-control"])
@@ -2040,6 +2040,12 @@ class ServerClassroomTests(unittest.TestCase):
 
     def test_arm_motion_planner_route_serves_the_frontend_without_caching(self):
         response = TestClient(app).get('/arm-motion-planner')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('<div id="root"></div>', response.text)
+        self.assertIn('no-store', response.headers['cache-control'])
+
+    def test_teacher_arm_demo_route_serves_the_frontend_without_caching(self):
+        response = TestClient(app).get('/teacher-arm-demo')
         self.assertEqual(response.status_code, 200)
         self.assertIn('<div id="root"></div>', response.text)
         self.assertIn('no-store', response.headers['cache-control'])

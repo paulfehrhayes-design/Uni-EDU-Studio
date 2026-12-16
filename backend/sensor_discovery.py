@@ -144,6 +144,23 @@ def _read_topic_sample(
     return None, "No complete ROS topic sample arrived before the discovery timeout."
 
 
+def _read_topic_publisher_count(ros_prefix, topic_name, runner=None):
+    """Return the publisher count for a topic, or an error if ROS cannot report it."""
+    if not ROS_TOPIC_PATTERN.fullmatch(topic_name):
+        return None, "ROS topic name is invalid."
+    output, error = _run(
+        ros_prefix + ["topic", "info", topic_name, "--verbose"],
+        timeout=2.0,
+        runner=runner,
+    )
+    if error:
+        return None, "Could not inspect ROS topic publishers: {}".format(error)
+    match = re.search(r"^\s*Publisher count:\s*(\d+)\s*$", output, re.MULTILINE)
+    if match is None:
+        return None, "ROS topic info did not report a publisher count."
+    return int(match.group(1)), None
+
+
 def _read_os_release(path="/etc/os-release"):
     values = {}
     try:
@@ -564,6 +581,7 @@ def discover_sensors(
         candidate_pointclouds[0] if len(candidate_pointclouds) == 1 else None
     )
 
+    fallback_diagnostics = []
     if selected_pointcloud:
         selected = selected_pointcloud
         unitree_name = re.search(r"unitree|utlidar", selected["name"], re.IGNORECASE)
@@ -610,21 +628,59 @@ def discover_sensors(
             "driver_required": False,
             "reason": "Multiple fresh or clock-offset LiDAR PointCloud2 streams were detected; select the intended source explicitly.",
         }
-    elif saved_pointcloud and saved_sensor_frame:
-        connection = {
-            "method": "existing_ros_pointcloud_unverified",
-            "ready": False,
-            "driver_required": False,
-            "sensor_id": saved.get("G1_DISTANCE_SENSOR_ID", "mid360-front"),
-            "topic": saved_pointcloud["name"],
-            "message_type": saved_pointcloud["type"],
-            "frame_id": saved_sensor_frame,
-            "reason": (
-                "The saved LiDAR PointCloud2 topic still exists, but no complete fresh "
-                "message was received. The existing source can be reused for diagnostics; "
-                "distance remains unavailable until live data and calibration are verified."
-            ),
-        }
+    elif saved_pointcloud:
+        publisher_count = None
+        if (
+            not active_driver
+            and host_interface
+            and device_network_matches
+            and ros_prefix is not None
+        ):
+            publisher_count, publisher_error = _read_topic_publisher_count(
+                ros_prefix, saved_pointcloud["name"], runner=runner
+            )
+            if publisher_error:
+                fallback_diagnostics.append(publisher_error)
+        if publisher_count == 0:
+            connection = {
+                "method": "direct_livox",
+                "ready": False,
+                "driver_required": True,
+                "sensor_id": saved.get("G1_DISTANCE_SENSOR_ID", "mid360-front"),
+                "topic": saved_pointcloud["name"],
+                "host_interface": host_interface,
+                "host_ip": host_ip,
+                "device_ip": device_ip,
+                "reason": (
+                    "The saved ROS LiDAR topic has no publishers or fresh messages. "
+                    "The configured MID-360 network is valid, so the direct Livox "
+                    "driver will be configured instead of reusing the inactive topic."
+                ),
+            }
+        else:
+            if publisher_count is not None and publisher_count > 0:
+                reason = (
+                    "The saved LiDAR topic has a ROS publisher but no complete fresh "
+                    "message was received. Keep the existing source and inspect its "
+                    "publisher; starting a second driver could conflict with it."
+                )
+            else:
+                reason = (
+                    "The saved LiDAR PointCloud2 topic still exists, but no complete "
+                    "fresh message was received. The existing source can be reused for "
+                    "diagnostics; distance remains unavailable until live data and "
+                    "calibration are verified."
+                )
+            connection = {
+                "method": "existing_ros_pointcloud_unverified",
+                "ready": False,
+                "driver_required": False,
+                "sensor_id": saved.get("G1_DISTANCE_SENSOR_ID", "mid360-front"),
+                "topic": saved_pointcloud["name"],
+                "message_type": saved_pointcloud["type"],
+                "frame_id": saved_sensor_frame or None,
+                "reason": reason,
+            }
     elif sensor_named_topics or pointcloud_topics:
         topic = sensor_named_topics[0] if sensor_named_topics else pointcloud_topics[0]
         connection = {
@@ -679,6 +735,7 @@ def discover_sensors(
         diagnostics.append(ros_topics_error)
     diagnostics.extend(service_diagnostics)
     diagnostics.extend(process_diagnostics)
+    diagnostics.extend(fallback_diagnostics)
     diagnostics.extend(sample["error"] for sample in pointclouds if sample["error"])
     diagnostics.extend(sample["error"] for sample in auxiliary_sources if sample["error"])
 

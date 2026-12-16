@@ -61,7 +61,7 @@ export function compileLegacyApprovedMotionPrompt(prompt = '', sharedMotions = [
   const candidates = sharedMotions
     .filter((motion) => motion.controller_version === 'legacy' && motion.arm_workspace)
     .map((motion) => {
-      const source = motion.arm_workspace.catalog_source;
+      const source = motion.arm_workspace.source_recording;
       const label = `${motion.name} ${source?.label || ''}`;
       const candidateTokens = motionTokens(label);
       const matchedTokens = [...queryTokens].filter((token) => candidateTokens.has(token));

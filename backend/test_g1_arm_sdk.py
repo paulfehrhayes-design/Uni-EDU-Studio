@@ -160,7 +160,7 @@ class G1ArmSdkTests(unittest.TestCase):
 
         self.assertFalse(is_arm_target_collision_free(hand_crossing_opposite_upper_arm))
 
-    def test_hand_to_hand_contact_is_rejected_by_arm_collision_guard(self):
+    def test_intentional_hand_to_hand_contact_is_allowed_by_arm_collision_guard(self):
         hands_together = [
             -0.06531402468681335, 0.022782012820243835, -0.3835311532020569,
             -0.4140309989452362, -0.8966357707977295,
@@ -168,7 +168,7 @@ class G1ArmSdkTests(unittest.TestCase):
             -0.5127930045127869, -1.5092933177947998,
         ]
 
-        self.assertFalse(is_arm_target_collision_free(hands_together, 0.0009776083752512932))
+        self.assertTrue(is_arm_target_collision_free(hands_together, 0.0009776083752512932))
 
     def test_arm_sdk_limits_match_the_bundled_g1_23dof_urdf(self):
         urdf_path = Path(__file__).resolve().parent.parent / "g1_23dof.urdf.txt"

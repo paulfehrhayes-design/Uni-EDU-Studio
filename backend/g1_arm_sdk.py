@@ -375,10 +375,12 @@ def is_arm_target_collision_free(target: Sequence[float], waist_yaw_rad: float |
         for segments in arms.values()
     ):
         return False
+    # Rubber-hand contact is intentional in actions such as clapping.
     return not any(
         _segment_distance(start_left, end_left, start_right, end_right) <= radius_left + radius_right
-        for start_left, end_left, radius_left, _, _ in arms["left"]
-        for start_right, end_right, radius_right, _, _ in arms["right"]
+        for start_left, end_left, radius_left, _, left_kind in arms["left"]
+        for start_right, end_right, radius_right, _, right_kind in arms["right"]
+        if not (left_kind == "hand" and right_kind == "hand")
     )
 
 

@@ -45,13 +45,13 @@ test('full upper-arm capsules prevent hands from crossing into the opposite arm'
   assert.equal(isG1ArmTargetCollisionFree(handCrossingOppositeUpperArm), false);
 });
 
-test('hands cannot pass through one another', () => {
+test('intentional hand-to-hand contact is not treated as an arm collision', () => {
   const handsTogether = [
     -0.06531402468681335, 0.02278201282074997, -0.3835311532020569, -0.4140309989452362, -0.8966357707977295,
     -0.12307799607515335, -0.04254399985074997, 0.46806788444519043, -0.5127930045127869, -1.5092933177947998,
   ];
 
-  assert.equal(isG1ArmTargetCollisionFree(handsTogether), false);
+  assert.equal(isG1ArmTargetCollisionFree(handsTogether), true);
 });
 
 test('safe arm endpoints are rejected when their interpolated path crosses the body', () => {

@@ -1,16 +1,17 @@
 import {
-  ARM_CONTROL_PERIOD_SECONDS,
   ARM_MAX_KEYFRAMES,
-  ARM_TRAJECTORY_SCHEMA_VERSION,
   DEFAULT_ARM_POSE_RAD,
   G1_ARM_JOINT_NAMES,
+  createArmMotionWorkspace,
   defaultArmTransitionSeconds,
 } from './g1ArmTrajectory.js';
 import {
+  isG1ArmTransitionCollisionFree,
   mirrorG1ArmTargetAcrossBody,
 } from './g1ArmKinematics.js';
 
 export const LEGACY_ARM_RECORDING_COLLECTION_FORMAT = 'uni-edu-studio/g1-motion-recordings';
+const GESTURE_SIMPLIFICATION_TOLERANCE_RAD = 0.06;
 
 const LEGACY_ACTION_MAPPINGS = Object.freeze([
   {
@@ -19,6 +20,7 @@ const LEGACY_ACTION_MAPPINGS = Object.freeze([
     command: 'robot.arm_action("clap")',
     motionType: 'gesture',
     gestureEndFrameIndex: 42,
+    jointAdjustments: [{ jointIndex: 0, offsetRad: 0.01 }],
   },
   {
     action: 'face wave',
@@ -36,7 +38,6 @@ const LEGACY_ACTION_MAPPINGS = Object.freeze([
     poseHoldSeconds: 0.079,
     releaseStartFrameIndex: 46,
     restFrameIndex: 58,
-    releaseStartDurationSeconds: 0.074,
   },
   {
     action: 'high five',
@@ -47,7 +48,6 @@ const LEGACY_ACTION_MAPPINGS = Object.freeze([
     poseHoldSeconds: 2.227,
     releaseStartFrameIndex: 46,
     restFrameIndex: 55,
-    releaseStartDurationSeconds: 0.072,
   },
   {
     action: 'high wave',
@@ -65,7 +65,6 @@ const LEGACY_ACTION_MAPPINGS = Object.freeze([
     poseHoldSeconds: 1.136,
     releaseStartFrameIndex: 51,
     restFrameIndex: 63,
-    releaseStartDurationSeconds: 0.075,
   },
   {
     action: 'left kiss',
@@ -83,7 +82,7 @@ const LEGACY_ACTION_MAPPINGS = Object.freeze([
     poseHoldSeconds: 2.137,
     releaseStartFrameIndex: 39,
     restFrameIndex: 48,
-    releaseStartDurationSeconds: 0.752,
+    jointAdjustments: [{ jointIndex: 6, offsetRad: -0.06 }],
   },
   {
     action: 'right hand up',
@@ -94,7 +93,6 @@ const LEGACY_ACTION_MAPPINGS = Object.freeze([
     poseHoldSeconds: 0.180,
     releaseStartFrameIndex: 44,
     restFrameIndex: 57,
-    releaseStartDurationSeconds: 0.078,
   },
   {
     action: 'right kiss',
@@ -102,6 +100,7 @@ const LEGACY_ACTION_MAPPINGS = Object.freeze([
     command: 'robot.arm_action("right kiss")',
     motionType: 'gesture',
     gestureEndFrameIndex: 54,
+    jointAdjustments: [{ jointIndex: 8, offsetRad: 0.01 }],
   },
   {
     action: 'shake hand',
@@ -112,7 +111,6 @@ const LEGACY_ACTION_MAPPINGS = Object.freeze([
     poseHoldSeconds: 0.256,
     releaseStartFrameIndex: 47,
     restFrameIndex: 58,
-    releaseStartDurationSeconds: 0.077,
   },
   {
     action: 'two-hand kiss',
@@ -120,6 +118,7 @@ const LEGACY_ACTION_MAPPINGS = Object.freeze([
     command: 'robot.arm_action("two-hand kiss")',
     motionType: 'gesture',
     gestureEndFrameIndex: 48,
+    jointAdjustments: [{ jointIndex: 8, offsetRad: 0.07 }],
   },
   {
     action: 'x-ray',
@@ -130,7 +129,7 @@ const LEGACY_ACTION_MAPPINGS = Object.freeze([
     poseHoldSeconds: 6.630,
     releaseStartFrameIndex: 41,
     restFrameIndex: 41,
-    releaseStartDurationSeconds: 0.500,
+    jointAdjustments: [{ jointIndex: 1, offsetRad: 0.10 }],
   },
 ]);
 
@@ -179,15 +178,86 @@ function getArmTargets(recording, jointIndexes, waistJointIndex) {
   });
 }
 
+function mapSampleToWorkspace(sample, flipped) {
+  return {
+    target: flipped ? mirrorG1ArmTargetAcrossBody(sample.target) : [...sample.target],
+    ...(Number.isFinite(sample.waist_yaw_rad)
+      ? { waist_yaw_rad: sample.waist_yaw_rad * (flipped ? -1 : 1) }
+      : {}),
+    time: sample.time,
+    source_index: sample.source_index,
+  };
+}
+
+function adjustTargetsForAction(targets, adjustments = []) {
+  if (!adjustments.length) return targets;
+  return targets.map((sample) => {
+    const target = [...sample.target];
+    for (const { jointIndex, offsetRad } of adjustments) {
+      target[jointIndex] += offsetRad;
+    }
+    return { ...sample, target };
+  });
+}
+
+function simplifyMotionSamples(samples) {
+  const selectedIndexes = new Set([0, samples.length - 1]);
+  const selectCurvePoints = (startIndex, endIndex) => {
+    const start = samples[startIndex];
+    const end = samples[endIndex];
+    const duration = end.time - start.time;
+    let maximumError = GESTURE_SIMPLIFICATION_TOLERANCE_RAD;
+    let maximumErrorIndex = -1;
+    for (let index = startIndex + 1; index < endIndex; index += 1) {
+      const sample = samples[index];
+      const progress = (sample.time - start.time) / duration;
+      const targetError = Math.max(...sample.target.map((position, jointIndex) => (
+        Math.abs(position - (
+          start.target[jointIndex]
+          + (end.target[jointIndex] - start.target[jointIndex]) * progress
+        ))
+      )));
+      const waistError = sample.waist_yaw_rad === undefined
+        ? 0
+        : Math.abs(sample.waist_yaw_rad - (
+          (start.waist_yaw_rad ?? 0)
+          + ((end.waist_yaw_rad ?? 0) - (start.waist_yaw_rad ?? 0)) * progress
+        ));
+      const error = Math.max(targetError, waistError);
+      if (error > maximumError) {
+        maximumError = error;
+        maximumErrorIndex = index;
+      }
+    }
+    const transitionIsSafe = isG1ArmTransitionCollisionFree(
+      start.target,
+      end.target,
+      start.waist_yaw_rad ?? 0,
+      end.waist_yaw_rad ?? 0,
+    );
+    if (endIndex - startIndex > 1 && (maximumErrorIndex >= 0 || !transitionIsSafe)) {
+      const splitIndex = maximumErrorIndex >= 0
+        ? maximumErrorIndex
+        : Math.floor((startIndex + endIndex) / 2);
+      selectedIndexes.add(splitIndex);
+      selectCurvePoints(startIndex, splitIndex);
+      selectCurvePoints(splitIndex, endIndex);
+    }
+  };
+  selectCurvePoints(0, samples.length - 1);
+  return [...selectedIndexes].sort((a, b) => a - b);
+}
+
 function makeWorkspace(recording, targets, mapping, flipped, sourceIndex) {
   const { action, motionType } = mapping;
   const direction = flipped ? 'flipped' : 'original';
   const name = `${action}${flipped ? ' (Flipped)' : ''}`;
-  const keyframeSamples = motionType === 'pose'
-    ? [targets[mapping.poseFrameIndex]]
-    : targets.slice(0, mapping.gestureEndFrameIndex + 1);
+  const sourceKeyframeSamples = motionType === 'pose'
+    ? [{ sample: targets[mapping.poseFrameIndex], sourceIndex: mapping.poseFrameIndex }]
+    : targets.slice(0, mapping.gestureEndFrameIndex + 1)
+      .map((sample, sourceSampleIndex) => ({ sample, sourceIndex: sourceSampleIndex }));
   if (
-    keyframeSamples.some((sample) => !sample)
+    sourceKeyframeSamples.some(({ sample }) => !sample)
     || (motionType === 'gesture' && (
       !Number.isInteger(mapping.gestureEndFrameIndex)
       || mapping.gestureEndFrameIndex < 1
@@ -203,7 +273,7 @@ function makeWorkspace(recording, targets, mapping, flipped, sourceIndex) {
     throw new Error(`The manually selected pose or gesture boundary for "${recording.name}" is missing.`);
   }
   if (motionType === 'gesture') {
-    const lastGestureSample = keyframeSamples.at(-1);
+    const lastGestureSample = sourceKeyframeSamples.at(-1).sample;
     const initialGestureSample = targets[0];
     const distanceFromRest = Math.max(
       ...lastGestureSample.target.map((position, index) => (
@@ -218,90 +288,100 @@ function makeWorkspace(recording, targets, mapping, flipped, sourceIndex) {
       throw new Error(`The manually selected gesture endpoint for "${recording.name}" is not at rest.`);
     }
   }
-  const keyframes = keyframeSamples.map((sample, index) => {
-    const target = flipped ? mirrorG1ArmTargetAcrossBody(sample.target) : [...sample.target];
-    const waistYaw = Number.isFinite(sample.waist_yaw_rad)
-      ? sample.waist_yaw_rad * (flipped ? -1 : 1)
-      : undefined;
+  const actionSamples = sourceKeyframeSamples.map(({ sample, sourceIndex: sampleIndex }) => ({
+    ...mapSampleToWorkspace({ ...sample, source_index: sampleIndex }, flipped),
+  }));
+  const selectedSamples = motionType === 'pose'
+    ? actionSamples
+    : simplifyMotionSamples(actionSamples).slice(1).map((sampleIndex) => actionSamples[sampleIndex]);
+  const generatedWorkspace = createArmMotionWorkspace(name, {
+    targets: selectedSamples.map((sample) => sample.target),
+    holdSecondsByTarget: selectedSamples.map(
+      () => (motionType === 'pose' ? mapping.poseHoldSeconds : 0),
+    ),
+  });
+  const keyframes = generatedWorkspace.keyframes.map((frame, index) => {
+    const sample = selectedSamples[index];
     return {
-      id: `keyframe-${sourceIndex}-${direction}-${index + 1}`,
-      target_rad: target,
-      ...(waistYaw === undefined ? {} : { waist_yaw_rad: waistYaw }),
-      hold_seconds: motionType === 'pose' ? mapping.poseHoldSeconds : 0,
+      ...frame,
+      id: `keyframe-${sourceIndex}-${direction}-${sample.source_index + 1}`,
+      ...(sample.waist_yaw_rad === undefined ? {} : { waist_yaw_rad: sample.waist_yaw_rad }),
     };
   });
-  const returnSamples = motionType === 'pose'
-    ? targets.slice(mapping.releaseStartFrameIndex, mapping.restFrameIndex + 1)
-      .map((sample, index) => {
-        const sourceFrameIndex = mapping.releaseStartFrameIndex + index;
-        const target = flipped ? mirrorG1ArmTargetAcrossBody(sample.target) : [...sample.target];
-        const waistYaw = Number.isFinite(sample.waist_yaw_rad)
-          ? sample.waist_yaw_rad * (flipped ? -1 : 1)
-          : undefined;
-        const previousSample = targets[sourceFrameIndex - 1];
-        return {
-          id: `release-${sourceIndex}-${direction}-${index + 1}`,
-          target_rad: target,
-          ...(waistYaw === undefined ? {} : { waist_yaw_rad: waistYaw }),
-          transition_seconds: index === 0
-            ? mapping.releaseStartDurationSeconds
-            : sample.time - previousSample.time,
-        };
-      })
-    : [];
-  const finalReturnTarget = returnSamples.at(-1)?.target_rad || keyframes.at(-1).target_rad;
-  const finalReturnWaistYaw = returnSamples.at(-1)?.waist_yaw_rad
-    ?? keyframes.at(-1).waist_yaw_rad
-    ?? 0;
-  const finalReturnDuration = defaultArmTransitionSeconds(
-    finalReturnTarget,
-    DEFAULT_ARM_POSE_RAD,
-    'recorded_linear',
-    finalReturnWaistYaw,
-    0,
-  );
   const transitions = keyframes.map((frame, index) => {
     const from = index === 0 ? DEFAULT_ARM_POSE_RAD : keyframes[index - 1].target_rad;
     const fromWaistYaw = index === 0 ? 0 : keyframes[index - 1].waist_yaw_rad ?? 0;
     const toWaistYaw = frame.waist_yaw_rad ?? 0;
-    const sourceDuration = motionType === 'pose'
-      ? keyframeSamples[index].time
-      : keyframeSamples[index].time - (keyframeSamples[index - 1]?.time ?? 0);
-    const maximumDelta = Math.max(...frame.target_rad.map(
-      (position, jointIndex) => Math.abs(position - from[jointIndex]),
-    ), Math.abs(toWaistYaw - fromWaistYaw));
-    const duration = motionType === 'pose'
-      ? Math.max(ARM_CONTROL_PERIOD_SECONDS, sourceDuration, maximumDelta / 30)
-      : index === 0
-        ? Math.max(ARM_CONTROL_PERIOD_SECONDS, maximumDelta / 30)
-        : Math.max(sourceDuration, maximumDelta / 30);
     return {
-      id: `transition-${sourceIndex}-${direction}-${index + 1}`,
+      id: `transition-${sourceIndex}-${direction}-${frame.id}`,
       from_keyframe_id: index === 0 ? null : keyframes[index - 1].id,
       to_keyframe_id: frame.id,
-      duration_seconds: duration,
+      duration_seconds: defaultArmTransitionSeconds(
+        from,
+        frame.target_rad,
+        'smoothstep',
+        fromWaistYaw,
+        toWaistYaw,
+      ),
     };
   });
-  const lastTarget = keyframes.at(-1).target_rad;
-  const returnDelta = Math.max(...lastTarget.map(
-    (position, index) => Math.abs(position - DEFAULT_ARM_POSE_RAD[index]),
-  ), Math.abs(keyframes.at(-1).waist_yaw_rad ?? 0));
+  const returnPathSamples = motionType === 'pose'
+    ? [
+      actionSamples[0],
+      ...targets.slice(mapping.releaseStartFrameIndex, mapping.restFrameIndex + 1)
+        .map((sample, index) => mapSampleToWorkspace({
+          ...sample,
+          source_index: mapping.releaseStartFrameIndex + index,
+        }, flipped)),
+    ]
+    : [];
+  const selectedReturnSamples = returnPathSamples.length > 1
+    ? simplifyMotionSamples(returnPathSamples).slice(1)
+      .map((sampleIndex) => returnPathSamples[sampleIndex])
+    : [];
+  let previousReturnTarget = keyframes.at(-1).target_rad;
+  let previousReturnWaistYaw = keyframes.at(-1).waist_yaw_rad ?? 0;
+  const returnSamples = selectedReturnSamples.map((sample) => {
+    const waistYaw = sample.waist_yaw_rad ?? 0;
+    const transitionSeconds = defaultArmTransitionSeconds(
+      previousReturnTarget,
+      sample.target,
+      'smoothstep',
+      previousReturnWaistYaw,
+      waistYaw,
+    );
+    previousReturnTarget = sample.target;
+    previousReturnWaistYaw = waistYaw;
+    return {
+      id: `release-${sourceIndex}-${direction}-${sample.source_index + 1}`,
+      target_rad: sample.target,
+      ...(sample.waist_yaw_rad === undefined ? {} : { waist_yaw_rad: sample.waist_yaw_rad }),
+      transition_seconds: transitionSeconds,
+    };
+  });
+  const lastFrame = keyframes.at(-1);
+  const finalWaistYaw = returnSamples.at(-1)?.waist_yaw_rad ?? lastFrame.waist_yaw_rad ?? 0;
+  const returnTransitionSeconds = defaultArmTransitionSeconds(
+    returnSamples.at(-1)?.target_rad ?? lastFrame.target_rad,
+    DEFAULT_ARM_POSE_RAD,
+    'smoothstep',
+    finalWaistYaw,
+    0,
+  );
   return {
-    schema_version: ARM_TRAJECTORY_SCHEMA_VERSION,
+    ...generatedWorkspace,
     id: `legacy-${createId(action)}-${direction}`,
     name,
-    catalog_source: {
-    id: `legacy-${createId(action)}-${direction}`,
-    label: `Legacy recording · ${recording.name}${flipped ? ' · flipped' : ''}`,
+    source_recording: {
+      id: `legacy-${createId(action)}-${direction}`,
+      label: `Legacy recording · ${recording.name}${flipped ? ' · flipped' : ''}`,
     },
-    trajectory_profile: 'recorded_linear',
+    trajectory_profile: 'smoothstep',
     motion_type: motionType,
     keyframes,
     transitions,
     return_samples: returnSamples,
-    return_transition_seconds: returnSamples.length
-      ? finalReturnDuration
-      : Math.max(ARM_CONTROL_PERIOD_SECONDS, returnDelta / 3),
+    return_transition_seconds: returnTransitionSeconds,
     preview_sample_hz: 15,
     ending: { behavior: 'release_in_final' },
     lifecycle: {
@@ -365,10 +445,13 @@ export function buildLegacyArmMotionWorkspaces(collection) {
     if (jointIndexes.some((jointIndex) => jointIndex < 0)) {
       throw new Error(`Legacy recording "${recording.name}" is missing a G1 arm joint.`);
     }
-    const targets = getArmTargets(
-      recording,
-      jointIndexes,
-      recording.joint_names.indexOf('waist_yaw_joint'),
+    const targets = adjustTargetsForAction(
+      getArmTargets(
+        recording,
+        jointIndexes,
+        recording.joint_names.indexOf('waist_yaw_joint'),
+      ),
+      mapping.jointAdjustments,
     );
     workspaces.push(
       makeWorkspace(recording, targets, mapping, false, sourceIndex),

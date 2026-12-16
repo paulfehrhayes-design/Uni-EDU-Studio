@@ -1,13 +1,11 @@
 # syntax=docker/dockerfile:1.7
 FROM ros:humble-ros-base-jammy
 
+ARG G1_ROS_BUILD_JOBS=2
 ENV DEBIAN_FRONTEND=noninteractive
-ENV CMAKE_BUILD_PARALLEL_LEVEL=2
 ENV LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib/aarch64-linux-gnu
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-ARG INSTALL_LIVOX_DRIVER=0
-ARG INSTALL_REALSENSE=1
 ARG ROS_PACKAGE_REFRESH=0
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
@@ -35,38 +33,15 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     cmake \
     libusb-1.0-0-dev \
     libudev-dev \
-    pkg-config \
-    && if [[ "$INSTALL_LIVOX_DRIVER" == "1" ]]; then \
-      apt-get install -y --no-install-recommends git libapr1-dev libpcl-dev; \
-    fi
+    pkg-config
 
-COPY vendor/Livox-SDK2 /opt/uni-edu/vendor/Livox-SDK2
-COPY vendor/livox_ros_driver2 /opt/uni-edu/vendor/livox_ros_driver2
 COPY vendor/librealsense /opt/uni-edu/vendor/librealsense
 COPY vendor/realsense-ros /opt/uni-edu/vendor/realsense-ros
 COPY backend/build_realsense_sources.sh /usr/local/bin/build_realsense_sources.sh
 
-COPY backend/ros/unitree_hg /opt/g1_state_ws/src/unitree_hg
-RUN source /opt/ros/humble/setup.bash \
-    && cd /opt/g1_state_ws \
-    && colcon build --packages-select unitree_hg
-
-RUN if [[ "$INSTALL_LIVOX_DRIVER" == "1" ]]; then \
-      mkdir -p /opt/livox_ws/src \
-      && cmake -S /opt/uni-edu/vendor/Livox-SDK2 -B /opt/livox_sdk2_build \
-      && cmake --build /opt/livox_sdk2_build --parallel 2 \
-      && cmake --install /opt/livox_sdk2_build \
-      && ldconfig \
-      && ldconfig -p | grep -F 'liblivox_lidar_sdk_shared.so' \
-      && cp -a /opt/uni-edu/vendor/livox_ros_driver2 /opt/livox_ws/src/livox_ros_driver2 \
-      && cd /opt/livox_ws/src/livox_ros_driver2 \
-      && source /opt/ros/humble/setup.bash \
-      && bash -e ./build.sh humble; \
-    else \
-      echo "Skipping Livox driver build; an existing ROS point-cloud source is being reused."; \
-    fi
-
+ARG INSTALL_REALSENSE=1
 RUN if [[ "$INSTALL_REALSENSE" == "1" ]]; then \
+      CMAKE_BUILD_PARALLEL_LEVEL="$G1_ROS_BUILD_JOBS" \
       G1_LIDAR_ROS_DISTRO=humble \
       LIBREALSENSE_SOURCE_DIR=/opt/uni-edu/vendor/librealsense \
       REALSENSE_ROS_SOURCE_DIR=/opt/uni-edu/vendor/realsense-ros \
@@ -76,6 +51,34 @@ RUN if [[ "$INSTALL_REALSENSE" == "1" ]]; then \
       bash /usr/local/bin/build_realsense_sources.sh; \
     else \
       echo "Skipping vendored RealSense build because INSTALL_REALSENSE=0."; \
+    fi
+
+COPY backend/ros/unitree_hg /opt/g1_state_ws/src/unitree_hg
+RUN source /opt/ros/humble/setup.bash \
+    && cd /opt/g1_state_ws \
+    && colcon build --packages-select unitree_hg
+
+ARG INSTALL_LIVOX_DRIVER=0
+COPY vendor/Livox-SDK2 /opt/uni-edu/vendor/Livox-SDK2
+COPY vendor/livox_ros_driver2 /opt/uni-edu/vendor/livox_ros_driver2
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    if [[ "$INSTALL_LIVOX_DRIVER" == "1" ]]; then \
+      rm -f /etc/apt/apt.conf.d/docker-clean \
+      && apt-get update \
+      && apt-get install -y --no-install-recommends git libapr1-dev libpcl-dev \
+      && mkdir -p /opt/livox_ws/src \
+      && cmake -S /opt/uni-edu/vendor/Livox-SDK2 -B /opt/livox_sdk2_build \
+      && cmake --build /opt/livox_sdk2_build --parallel "${G1_ROS_BUILD_JOBS}" \
+      && cmake --install /opt/livox_sdk2_build \
+      && ldconfig \
+      && ldconfig -p | grep -F 'liblivox_lidar_sdk_shared.so' \
+      && cp -a /opt/uni-edu/vendor/livox_ros_driver2 /opt/livox_ws/src/livox_ros_driver2 \
+      && cd /opt/livox_ws/src/livox_ros_driver2 \
+      && source /opt/ros/humble/setup.bash \
+      && CMAKE_BUILD_PARALLEL_LEVEL="$G1_ROS_BUILD_JOBS" bash -e ./build.sh humble; \
+    else \
+      echo "Skipping Livox driver build; an existing ROS point-cloud source is being reused."; \
     fi
 
 COPY backend/ros/mid360_launch.py /opt/uni-edu/ros/mid360_launch.py

@@ -94,6 +94,54 @@ html, body, #root {
   color: #1e293b;
 }
 
+.arm-motion-planner-full-page {
+  color-scheme: dark;
+  color: #e2e8f0;
+  background-color: #101817;
+}
+
+.arm-motion-planner-full-page .bg-white {
+  background-color: #182321;
+}
+
+.arm-motion-planner-full-page .bg-slate-50 {
+  background-color: #101817;
+}
+
+.arm-motion-planner-full-page .bg-slate-100 {
+  background-color: #24312d;
+}
+
+.arm-motion-planner-full-page .border-slate-100,
+.arm-motion-planner-full-page .border-slate-200,
+.arm-motion-planner-full-page .border-slate-300 {
+  border-color: rgb(255 255 255 / 12%);
+}
+
+.arm-motion-planner-full-page .text-slate-900,
+.arm-motion-planner-full-page .text-slate-800,
+.arm-motion-planner-full-page .text-slate-700 {
+  color: #e2e8f0;
+}
+
+.arm-motion-planner-full-page .text-slate-600,
+.arm-motion-planner-full-page .text-slate-500 {
+  color: #94a3b8;
+}
+
+.arm-motion-planner-full-page input:not([type="range"]):not([type="checkbox"]),
+.arm-motion-planner-full-page select,
+.arm-motion-planner-full-page textarea {
+  background-color: #101817;
+  border-color: rgb(255 255 255 / 18%);
+  color: #f8fafc;
+}
+
+.arm-motion-planner-full-page button:not([class*="bg-"]) {
+  background-color: #24312d;
+  color: #e2e8f0;
+}
+
 .scene-shell {
   background:
     radial-gradient(circle at 50% 22%, rgba(59, 130, 246, 0.22), transparent 28%),

@@ -467,6 +467,8 @@ function getTargetCollisionDetailsAtPose(target, waistYawRad) {
 
   for (const left of arms.left) {
     for (const right of arms.right) {
+      // The robot's rubber hands may intentionally touch in actions such as clapping.
+      if (left.kind === 'hand' && right.kind === 'hand') continue;
       if (segmentDistance(left.start, left.end, right.start, right.end)
           <= left.radius + right.radius) {
         details.push({
@@ -586,6 +588,7 @@ export function getG1ArmTargetCollisionJointIndexes(target, waistYawRad = 0) {
 
   for (const left of arms.left) {
     for (const right of arms.right) {
+      if (left.kind === 'hand' && right.kind === 'hand') continue;
       if (segmentDistance(left.start, left.end, right.start, right.end)
           <= left.radius + right.radius) {
         collisionJoints.add(left.joint_index);

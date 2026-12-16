@@ -24,7 +24,7 @@ import {
   getArmMotionSafetyDiagnostics,
   validateArmMotionWorkspace,
 } from '../sim/g1ArmTrajectory.js';
-import { G1_ARM_JOINT_LIMITS } from '../sim/g1ArmJointLimits.js';
+import { G1_ARM_JOINT_LIMITS, G1_WAIST_YAW_LIMITS } from '../sim/g1ArmJointLimits.js';
 
 const JOINT_LABELS = [
   'Left shoulder pitch', 'Left shoulder roll', 'Left shoulder yaw', 'Left elbow', 'Left wrist roll',
@@ -34,11 +34,18 @@ const JOINT_LABELS = [
 function retimeWorkspace(workspace, keyframes) {
   const transitions = keyframes.map((frame, index) => {
     const previous = index === 0 ? DEFAULT_ARM_POSE_RAD : keyframes[index - 1].target_rad;
+    const previousWaistYaw = index === 0 ? 0 : keyframes[index - 1].waist_yaw_rad ?? 0;
     return {
       id: workspace.transitions[index]?.id || `demo-transition-${crypto.randomUUID()}`,
       from_keyframe_id: index === 0 ? null : keyframes[index - 1].id,
       to_keyframe_id: frame.id,
-      duration_seconds: defaultArmTransitionSeconds(previous, frame.target_rad),
+      duration_seconds: defaultArmTransitionSeconds(
+        previous,
+        frame.target_rad,
+        'recorded_linear',
+        previousWaistYaw,
+        frame.waist_yaw_rad ?? 0,
+      ),
     };
   });
   return {
@@ -50,6 +57,9 @@ function retimeWorkspace(workspace, keyframes) {
     return_transition_seconds: defaultArmTransitionSeconds(
       keyframes.at(-1).target_rad,
       DEFAULT_ARM_POSE_RAD,
+      'recorded_linear',
+      keyframes.at(-1).waist_yaw_rad ?? 0,
+      0,
     ),
     ending: { behavior: 'release_in_final' },
   };
@@ -148,6 +158,9 @@ export default function TeacherArmActionCreator({ apiFetch, connected = false, b
   const previewPose = (playing || playbackTime > 0)
     ? animatedFrame?.joints_rad || selectedPose.target_rad
     : selectedPose.target_rad;
+  const previewWaistYaw = (playing || playbackTime > 0)
+    ? animatedFrame?.waist_yaw_rad ?? selectedPose.waist_yaw_rad ?? 0
+    : selectedPose.waist_yaw_rad ?? 0;
   const canRun = connected && !blocked && !busy && !validationError
     && !previewSafetyOverride && confirmStationary && confirmClear;
 
@@ -194,9 +207,34 @@ export default function TeacherArmActionCreator({ apiFetch, connected = false, b
   };
 
   const dragJoint = (jointName, delta) => {
+    if (jointName === 'waist_yaw_joint') {
+      changePoseWaistYaw((selectedPose.waist_yaw_rad ?? 0) + delta);
+      return;
+    }
     const jointIndex = G1_ARM_JOINT_NAMES.indexOf(jointName);
     if (jointIndex >= 0) {
       changePoseJoint(jointIndex, selectedPose.target_rad[jointIndex] + delta);
+    }
+  };
+
+  const changePoseWaistYaw = (value) => {
+    setPlaying(false);
+    setPlaybackTime(0);
+    const keyframes = workspace.keyframes.map((frame, index) => (
+      index === selectedIndex ? { ...frame, waist_yaw_rad: Number(value) } : frame
+    ));
+    const updated = retimeWorkspace(workspace, keyframes);
+    try {
+      validateArmMotionWorkspace(updated);
+      setWorkspace(updated);
+      setMessage('');
+    } catch (error) {
+      if (!previewSafetyOverride) {
+        setMessage(`Pose change blocked: ${error.message}`);
+        return;
+      }
+      setWorkspace(updated);
+      setMessage('Safety boundary overridden for local preview and editing only; robot execution remains blocked.');
     }
   };
 
@@ -207,6 +245,7 @@ export default function TeacherArmActionCreator({ apiFetch, connected = false, b
       {
         id: `demo-pose-${crypto.randomUUID()}`,
         target_rad: [...workspace.keyframes.at(-1).target_rad],
+        waist_yaw_rad: workspace.keyframes.at(-1).waist_yaw_rad ?? 0,
         hold_seconds: 0.5,
       },
     ];
@@ -281,15 +320,17 @@ export default function TeacherArmActionCreator({ apiFetch, connected = false, b
   };
 
   return (
-    <main className="flex min-h-screen flex-col bg-[#101817] text-slate-100" data-testid="teacher-arm-demo-page">
-      <header className="flex min-h-14 flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#182321] px-4 py-2">
+    <main className="flex h-dvh min-h-0 flex-col overflow-hidden bg-[#101817] text-slate-100" data-testid="teacher-arm-demo-page">
+      <header className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#182321] px-4 py-2">
         <div className="flex items-center gap-3">
           <button type="button" onClick={onClose} aria-label="Return to teacher controls" title="Return to teacher controls" className="grid size-9 place-items-center rounded border border-white/15 text-slate-200 hover:bg-white/10">
             <ArrowLeft size={17} />
           </button>
           <div>
             <h1 className="text-sm font-semibold text-white">Live arm demo</h1>
-            <p className="text-[11px] text-slate-400">Transient sequence · {ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND} rad/s</p>
+            <p className="text-[11px] text-slate-400">
+              Preview is simulated · Run on robot executes on the connected G1 · {ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND} rad/s
+            </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -303,7 +344,7 @@ export default function TeacherArmActionCreator({ apiFetch, connected = false, b
         </div>
       </header>
 
-      <nav aria-label="Demo poses" className="flex min-h-12 items-center gap-2 overflow-x-auto border-b border-white/10 px-4 py-2">
+      <nav aria-label="Demo poses" className="flex min-h-12 shrink-0 items-center gap-2 overflow-x-auto border-b border-white/10 px-4 py-2">
         {workspace.keyframes.map((_, index) => (
           <button
             type="button"
@@ -373,8 +414,27 @@ export default function TeacherArmActionCreator({ apiFetch, connected = false, b
                   </label>
                 );
               })}
+              <label className="block border-t border-white/10 pt-3">
+                <span className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                  <span>Waist yaw</span>
+                  <output className="font-mono tabular-nums text-[#c6e86b]">
+                    {(selectedPose.waist_yaw_rad ?? 0).toFixed(2)}
+                  </output>
+                </span>
+                <input
+                  type="range"
+                  min={G1_WAIST_YAW_LIMITS[0]}
+                  max={G1_WAIST_YAW_LIMITS[1]}
+                  step="0.01"
+                  value={selectedPose.waist_yaw_rad ?? 0}
+                  onChange={(event) => changePoseWaistYaw(event.target.value)}
+                  disabled={busy}
+                  aria-label="Waist yaw"
+                  className="mt-1.5 h-2 w-full cursor-pointer accent-[#c6e86b]"
+                />
+              </label>
               <p className="border-t border-white/10 pt-3 text-[10px] leading-4 text-slate-400">
-                Each edit recalculates transition times at 3 rad/s. All poses and full paths are checked, including the final return.
+                Arm and waist edits recalculate transition times at 3 rad/s. All poses and full paths are checked, including the final return.
               </p>
             </div>
           </aside>
@@ -386,10 +446,11 @@ export default function TeacherArmActionCreator({ apiFetch, connected = false, b
               <PanelLeftOpen size={16} />
             </button>
           )}
-          <div className="relative min-h-[420px] flex-1 overflow-hidden bg-[radial-gradient(ellipse_at_55%_45%,rgba(159,190,154,0.18),transparent_58%),linear-gradient(145deg,#182321,#101817_58%,#1d2925)] lg:min-h-[590px]" data-testid="teacher-arm-demo-viewport">
+          <div className="relative min-h-0 flex-1 overflow-hidden bg-[radial-gradient(ellipse_at_55%_45%,rgba(159,190,154,0.18),transparent_58%),linear-gradient(145deg,#182321,#101817_58%,#1d2925)]" data-testid="teacher-arm-demo-viewport">
             <div className="pointer-events-none absolute inset-0 opacity-30" style={{ backgroundImage: 'linear-gradient(rgba(220,240,222,.07) 1px, transparent 1px), linear-gradient(90deg, rgba(220,240,222,.07) 1px, transparent 1px)', backgroundSize: '40px 40px' }} />
             <ArmUpperBodyPreview3D
               targets={previewPose}
+              waistYaw={previewWaistYaw}
               onJointChange={dragJoint}
             />
             <div className="pointer-events-none absolute bottom-4 left-4 rounded border border-white/10 bg-[#101817]/75 px-3 py-2 backdrop-blur-sm">
@@ -427,7 +488,7 @@ export default function TeacherArmActionCreator({ apiFetch, connected = false, b
         </section>
       </div>
 
-      <footer className="border-t border-white/10 bg-[#182321] px-4 py-3">
+      <footer className="shrink-0 border-t border-white/10 bg-[#182321] px-4 py-3">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 gap-y-3">
           <div className="basis-full rounded border border-amber-300/30 bg-amber-300/5 p-2 text-[11px] leading-4 text-amber-100">
             <label className="flex items-start gap-2">

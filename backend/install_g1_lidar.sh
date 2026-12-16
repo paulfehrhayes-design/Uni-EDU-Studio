@@ -54,6 +54,33 @@ if [[ "$ARCH" != "amd64" && "$ARCH" != "arm64" ]]; then
   exit 1
 fi
 G1_D435I_AUTO_START="${G1_D435I_AUTO_START:-1}"
+if [[ -z "${G1_ROS_BUILD_JOBS:-}" ]]; then
+  ONLINE_CPUS="$(nproc)"
+  TOTAL_MEMORY_KIB="$(awk '$1 == "MemTotal:" {print $2; exit}' /proc/meminfo)"
+  if [[ "$ONLINE_CPUS" =~ ^[1-9][0-9]*$ &&
+        "$TOTAL_MEMORY_KIB" =~ ^[1-9][0-9]*$ ]]; then
+    MEMORY_JOBS=$((TOTAL_MEMORY_KIB / (3 * 1024 * 1024)))
+    if (( MEMORY_JOBS < 1 )); then
+      MEMORY_JOBS=1
+    fi
+    G1_ROS_BUILD_JOBS="$ONLINE_CPUS"
+    if (( G1_ROS_BUILD_JOBS > MEMORY_JOBS )); then
+      G1_ROS_BUILD_JOBS="$MEMORY_JOBS"
+    fi
+    if (( G1_ROS_BUILD_JOBS > 4 )); then
+      G1_ROS_BUILD_JOBS=4
+    fi
+  else
+    echo "Could not detect CPU and available memory for ROS build sizing; using 2 parallel jobs." >&2
+    G1_ROS_BUILD_JOBS=2
+  fi
+fi
+if [[ ! "$G1_ROS_BUILD_JOBS" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]]; then
+  echo "G1_ROS_BUILD_JOBS must be an integer from 1 through 64." >&2
+  exit 1
+fi
+export CMAKE_BUILD_PARALLEL_LEVEL="$G1_ROS_BUILD_JOBS"
+echo "Using $G1_ROS_BUILD_JOBS parallel ROS build jobs; override with G1_ROS_BUILD_JOBS."
 if [[ "$G1_D435I_AUTO_START" == "1" ]]; then
   REALSENSE_UDEV_RULE="/etc/udev/rules.d/99-uni-edu-realsense.rules"
   if ! sudo cmp -s "$PROJECT_DIR/backend/ros/udev/99-uni-edu-realsense.rules" "$REALSENSE_UDEV_RULE"; then
@@ -477,6 +504,7 @@ if [[ "$ROS_RUNTIME" == "container" ]]; then
     echo "Reusing cached ROS package layer; changed source files or a newer base image will still rebuild their affected layers."
   fi
   sudo env DOCKER_BUILDKIT=1 docker build --pull \
+    --build-arg "G1_ROS_BUILD_JOBS=$G1_ROS_BUILD_JOBS" \
     --build-arg "INSTALL_LIVOX_DRIVER=$DRIVER_REQUIRED" \
     --build-arg "INSTALL_REALSENSE=$G1_D435I_AUTO_START" \
     --build-arg "ROS_PACKAGE_REFRESH=$ROS_PACKAGE_REFRESH" \
