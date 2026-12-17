@@ -68,6 +68,17 @@ except ImportError:
     )
     from velocity_slew import configured_velocity_slew_limits, slew_velocity
 
+if __package__:
+    from .motion_processing.trajectory import (
+        DEFAULT_MAX_ACCELERATION_RAD_PER_SECOND_SQUARED,
+        DEFAULT_MAX_JERK_RAD_PER_SECOND_CUBED,
+    )
+else:
+    from motion_processing.trajectory import (
+        DEFAULT_MAX_ACCELERATION_RAD_PER_SECOND_SQUARED,
+        DEFAULT_MAX_JERK_RAD_PER_SECOND_CUBED,
+    )
+
 _client = None
 _arm_client = None
 _arm_sdk_controller: G1ArmSdkController | None = None
@@ -462,6 +473,9 @@ def test_legacy_arm_targets(
     hold_seconds_by_target: list[float] | None = None,
     waist_yaw_rad_by_target: list[float] | None = None,
     trajectory_profile: str = "smoothstep",
+    max_velocity_rad_s: float = DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+    max_acceleration_rad_s2: float = DEFAULT_MAX_ACCELERATION_RAD_PER_SECOND_SQUARED,
+    max_jerk_rad_s3: float = DEFAULT_MAX_JERK_RAD_PER_SECOND_CUBED,
     catalog_id: str | None = None,
     include_recording: bool = True,
     confirm_robot_stationary: bool = False,
@@ -527,8 +541,24 @@ def test_legacy_arm_targets(
         )
     ):
         raise HTTPException(status_code=400, detail="Each arm target must have a positive finite transition duration.")
-    if not isinstance(trajectory_profile, str) or trajectory_profile not in {"smoothstep", "recorded_linear"}:
+    if not isinstance(trajectory_profile, str) or trajectory_profile not in {"smoothstep", "recorded_linear", "ruckig"}:
         raise HTTPException(status_code=400, detail="Arm trajectory profile is unsupported.")
+    if trajectory_profile == "ruckig":
+        for label, value, maximum in (
+            ("Maximum joint speed", max_velocity_rad_s, MAX_JOINT_SPEED_RAD_PER_SECOND),
+            ("Maximum acceleration", max_acceleration_rad_s2, 100.0),
+            ("Maximum jerk", max_jerk_rad_s3, 1000.0),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or not 0 < float(value) <= maximum
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{label} must be greater than zero and at most {maximum:g}.",
+                )
     if _client is None:
         raise HTTPException(status_code=409, detail="Connect the Legacy G1 SDK before testing arm targets.")
     if not _run_lock.acquire(blocking=False):
@@ -680,6 +710,12 @@ def test_legacy_arm_targets(
             move_options = {}
             if trajectory_profile != "smoothstep":
                 move_options["profile"] = trajectory_profile
+            if trajectory_profile == "ruckig":
+                move_options.update({
+                    "max_velocity_rad_s": max_velocity_rad_s,
+                    "max_acceleration_rad_s2": max_acceleration_rad_s2,
+                    "max_jerk_rad_s3": max_jerk_rad_s3,
+                })
             if trajectory_profile == "recorded_linear":
                 move_options["on_tick"] = capture_recorded_sample
             if checked_waist_yaw is not None:
@@ -928,7 +964,7 @@ def execute_approved_arm_workspace(
     controller: G1ArmSdkController,
     stop_requested: Callable[[], bool] = lambda: False,
     *,
-    speed_rad_s: float = DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+    speed_rad_s: float | None = DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
     hold_seconds: float | None = None,
     run_for_seconds: float | None = None,
     finish_after_seconds: float | None = None,
@@ -945,7 +981,7 @@ def execute_approved_arm_workspace(
     motion_started_at = time.monotonic()
     timed_out = False
 
-    if (
+    if speed_rad_s is not None and (
         isinstance(speed_rad_s, bool)
         or not isinstance(speed_rad_s, (int, float))
         or not math.isfinite(float(speed_rad_s))
@@ -1024,6 +1060,44 @@ def execute_approved_arm_workspace(
             if trajectory_profile != "smoothstep"
             else {}
         )
+        if trajectory_profile == "ruckig":
+            parameters = workspace.get("naturalization", {}).get("parameters", {})
+            configured_speed = float(parameters.get("max_velocity_rad_s", DEFAULT_JOINT_SPEED_RAD_PER_SECOND))
+            configured_acceleration = float(
+                parameters.get("max_acceleration_rad_s2", DEFAULT_MAX_ACCELERATION_RAD_PER_SECOND_SQUARED)
+            )
+            configured_jerk = float(parameters.get("max_jerk_rad_s3", DEFAULT_MAX_JERK_RAD_PER_SECOND_CUBED))
+            move_options.update({
+                "max_velocity_rad_s": min(
+                    configured_speed,
+                    float(speed_rad_s) if speed_rad_s is not None else configured_speed,
+                ),
+                "max_acceleration_rad_s2": configured_acceleration,
+                "max_jerk_rad_s3": configured_jerk,
+            })
+            return controller.move_to(
+                target,
+                should_stop,
+                duration_seconds=max(CONTROL_PERIOD_SECONDS, float(planned_duration or 0.0)),
+                **move_options,
+                **({"waist_yaw_rad": waist_yaw_rad} if waist_yaw_rad is not None else {}),
+            )
+        if workspace.get("source_recording") and trajectory_profile == "recorded_linear":
+            return controller.move_to(
+                target,
+                should_stop,
+                duration_seconds=max(CONTROL_PERIOD_SECONDS, float(planned_duration or 0.0)),
+                **move_options,
+                **({"waist_yaw_rad": waist_yaw_rad} if waist_yaw_rad is not None else {}),
+            )
+        if speed_rad_s is None:
+            return controller.move_to(
+                target,
+                should_stop,
+                duration_seconds=max(CONTROL_PERIOD_SECONDS, float(planned_duration or 0.0)),
+                **move_options,
+                **({"waist_yaw_rad": waist_yaw_rad} if waist_yaw_rad is not None else {}),
+            )
         if (
             waist_yaw_rad is None
             and not return_to_default
@@ -1130,12 +1204,27 @@ def execute_approved_arm_workspace(
                 or finish_requested()
             ):
                 break
+        if cycle_completed and not command_stopped():
+            for sample in workspace.get("return_samples") or []:
+                target = validate_arm_target(sample["target_rad"])
+                waist_yaw_rad = validate_waist_yaw_target(sample.get("waist_yaw_rad"))
+                movement_seconds += move_at_speed(
+                    target,
+                    float(sample["transition_seconds"]),
+                    stop_requested,
+                    waist_yaw_rad=waist_yaw_rad,
+                )
+                if command_stopped():
+                    break
         timed_out = timed_completion_requested()
         if return_to_default and not stop_requested():
             default_target = validate_arm_target(DEFAULT_ARM_POSE_RAD)
             default_waist_yaw = (
                 0.0
-                if any(frame.get("waist_yaw_rad") is not None for frame in workspace["keyframes"])
+                if any(
+                    frame.get("waist_yaw_rad") is not None
+                    for frame in [*workspace["keyframes"], *(workspace.get("return_samples") or [])]
+                )
                 else None
             )
             movement_seconds += move_at_speed(
@@ -1173,6 +1262,9 @@ def execute_approved_arm_workspace(
                         ),
                     )
                     configured_return = workspace.get("return_transition_seconds")
+                    return_speed_rad_s = float(
+                        speed_rad_s or DEFAULT_JOINT_SPEED_RAD_PER_SECOND
+                    )
                     return_options = (
                         {"waist_yaw_rad": return_waist_yaw}
                         if return_waist_yaw is not None
@@ -1183,13 +1275,13 @@ def execute_approved_arm_workspace(
                         stop_requested,
                         duration_seconds=max(
                             CONTROL_PERIOD_SECONDS,
-                            return_delta / float(speed_rad_s),
+                            return_delta / return_speed_rad_s,
                             (
                                 float(configured_return)
                                 if isinstance(configured_return, (int, float))
                                 and not isinstance(configured_return, bool)
                                 else 0.0
-                            ) * DEFAULT_JOINT_SPEED_RAD_PER_SECOND / float(speed_rad_s),
+                            ) * DEFAULT_JOINT_SPEED_RAD_PER_SECOND / return_speed_rad_s,
                         ),
                         **return_options,
                     )
@@ -1233,7 +1325,7 @@ def execute_teacher_arm_demo(workspace: dict[str, Any]) -> dict[str, Any]:
         workspace,
         _arm_sdk_controller,
         _stop_requested.is_set,
-        speed_rad_s=DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+        speed_rad_s=None,
         return_to_default=True,
     )
 
@@ -3162,10 +3254,7 @@ def execute_robot_program(
                         arm_workspaces[command["workspace_id"]],
                         _arm_sdk_controller,
                         _stop_requested.is_set,
-                        speed_rad_s=command.get(
-                            "speed_rad_s",
-                            DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
-                        ),
+                        speed_rad_s=command.get("speed_rad_s"),
                         hold_seconds=command.get("hold_seconds"),
                         run_for_seconds=command.get("run_for_seconds"),
                         finish_after_seconds=command.get("finish_after_seconds"),

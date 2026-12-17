@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, Check, Copy, Download, Maximize2, Minimize2, Pause, Play, Plus, Save,
-  Trash2, Upload, X,
+  Trash2, Upload, Video, X,
 } from 'lucide-react';
 import ArmUpperBodyPreview3D from './ArmUpperBodyPreview3D.jsx';
 import {
@@ -10,11 +10,12 @@ import {
   ARM_PREVIEW_SAMPLE_RATES_HZ,
   ARM_SDK_TARGET_RATE_HZ,
   ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
-  ARM_CONTROL_PERIOD_SECONDS,
   DEFAULT_ARM_POSE_RAD,
   G1_ARM_JOINT_NAMES,
   maximumArmMotionDelta,
   minimumArmTransitionSeconds,
+  armTransitionDurationForSpeed,
+  armTransitionSpeedForDuration,
   buildArmMotionFrames,
   createArmMotionWorkspace,
   defaultArmTransitionSeconds,
@@ -26,6 +27,7 @@ import {
   promoteArmMotionFrame,
   validateArmMotionWorkspace,
 } from '../sim/g1ArmTrajectory.js';
+import { parseArmPosePrompt } from '../sim/textToArmMotion.js';
 import {
   clampG1ArmJointPosition,
   G1_ARM_JOINT_LIMITS,
@@ -59,12 +61,6 @@ function getMaximumJointDelta(from, to, fromWaistYawRad = 0, toWaistYawRad = 0) 
   return maximumArmMotionDelta(from, to, fromWaistYawRad, toWaistYawRad);
 }
 
-function peakSpeedMultiplier(profile) {
-  if (profile === 'smoothstep') return 1.5;
-  if (profile === 'recorded_linear') return 1;
-  throw new Error('Arm trajectory profile is unsupported.');
-}
-
 function minimumTransitionSeconds(from, to, profile, fromWaistYawRad = 0, toWaistYawRad = 0) {
   return minimumArmTransitionSeconds(
     from,
@@ -80,37 +76,37 @@ function formatMinimumDuration(seconds) {
 }
 
 function transitionSpeedForDuration(from, to, duration, profile, fromWaistYawRad = 0, toWaistYawRad = 0) {
-  if (!Number.isFinite(duration) || duration <= 0) {
-    throw new Error('Arm transition duration must be positive.');
-  }
-  const delta = getMaximumJointDelta(from, to, fromWaistYawRad, toWaistYawRad);
-  return delta === 0
-    ? 0
-    : Math.min(
-      ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
-      (delta * peakSpeedMultiplier(profile)) / duration,
-    );
+  return armTransitionSpeedForDuration(
+    from,
+    to,
+    duration,
+    profile,
+    fromWaistYawRad,
+    toWaistYawRad,
+  );
 }
 
 function transitionDurationForSpeed(from, to, speed, profile, fromWaistYawRad = 0, toWaistYawRad = 0) {
   if (!Number.isFinite(speed) || speed <= 0 || speed > ARM_MAX_JOINT_SPEED_RAD_PER_SECOND) {
     throw new Error(`Arm transition speed must be above 0 and no greater than ${ARM_MAX_JOINT_SPEED_RAD_PER_SECOND} rad/s.`);
   }
-  const duration = Math.max(
-    ARM_CONTROL_PERIOD_SECONDS,
-    (getMaximumJointDelta(from, to, fromWaistYawRad, toWaistYawRad) * peakSpeedMultiplier(profile)) / speed,
+  return armTransitionDurationForSpeed(
+    from,
+    to,
+    speed,
+    profile,
+    fromWaistYawRad,
+    toWaistYawRad,
   );
-  if (duration > 3600) {
-    throw new Error('That speed would require a transition longer than 3600 seconds.');
-  }
-  return duration;
 }
 
 function defaultTransitionSeconds(from, to, profile, fromWaistYawRad = 0, toWaistYawRad = 0) {
-  return Math.max(
-    ARM_CONTROL_PERIOD_SECONDS,
-    (getMaximumJointDelta(from, to, fromWaistYawRad, toWaistYawRad) * peakSpeedMultiplier(profile))
-      / ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+  return defaultArmTransitionSeconds(
+    from,
+    to,
+    profile,
+    fromWaistYawRad,
+    toWaistYawRad,
   );
 }
 
@@ -156,14 +152,14 @@ function retimeTransitionAtConstantSpeed(
   nextFromWaistYawRad = 0,
   nextToWaistYawRad = 0,
 ) {
-  const previousSpeed = transitionSpeedForDuration(
+  const previousSpeed = Math.min(ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, transitionSpeedForDuration(
     previousFrom,
     previousTo,
     previousDuration,
     profile,
     previousFromWaistYawRad,
     previousToWaistYawRad,
-  );
+  ));
   return transitionDurationForSpeed(
     nextFrom,
     nextTo,
@@ -178,7 +174,7 @@ function resetLifecycle() {
   return { test_status: 'untested', test_evidence: null, approved: false, published_command: null };
 }
 
-function applyDemoTiming(workspace, keyframes = workspace.keyframes) {
+function applyDefaultTiming(workspace, keyframes = workspace.keyframes) {
   const transitions = keyframes.map((frame, index) => {
     const previous = index === 0 ? DEFAULT_ARM_POSE_RAD : keyframes[index - 1].target_rad;
     const previousWaist = index === 0 ? 0 : keyframes[index - 1].waist_yaw_rad ?? 0;
@@ -190,7 +186,7 @@ function applyDemoTiming(workspace, keyframes = workspace.keyframes) {
       duration_seconds: defaultArmTransitionSeconds(
         previous,
         frame.target_rad,
-        'recorded_linear',
+        'smoothstep',
         previousWaist,
         frame.waist_yaw_rad ?? 0,
       ),
@@ -201,13 +197,13 @@ function applyDemoTiming(workspace, keyframes = workspace.keyframes) {
   return {
     ...workspace,
     motion_type: keyframes.length === 1 ? 'pose' : 'gesture',
-    trajectory_profile: 'recorded_linear',
+    trajectory_profile: 'smoothstep',
     keyframes,
     transitions,
     return_transition_seconds: defaultArmTransitionSeconds(
       returnFrom?.target_rad || lastFrame.target_rad,
       DEFAULT_ARM_POSE_RAD,
-      'recorded_linear',
+      'smoothstep',
       returnFrom?.waist_yaw_rad ?? lastFrame.waist_yaw_rad ?? 0,
       0,
     ),
@@ -215,13 +211,13 @@ function applyDemoTiming(workspace, keyframes = workspace.keyframes) {
 }
 
 function createDemoWorkspace(name = '') {
-  const workspace = createArmMotionWorkspace(name);
-  return applyDemoTiming(workspace);
+  const workspace = createArmMotionWorkspace(name, { holdSecondsByTarget: [0] });
+  return applyDefaultTiming(workspace);
 }
 
-function usesDemoTiming(workspace) {
-  if (workspace.trajectory_profile !== 'recorded_linear') return false;
-  const defaults = applyDemoTiming(workspace);
+function usesDefaultTiming(workspace) {
+  if (workspace.source_recording || workspace.trajectory_profile !== 'smoothstep') return false;
+  const defaults = applyDefaultTiming(workspace);
   return workspace.transitions.every((transition, index) => (
     Math.abs(transition.duration_seconds - defaults.transitions[index].duration_seconds) < 0.001
   )) && Math.abs(
@@ -240,6 +236,7 @@ function workspaceContentSignature(workspace) {
     workspace.trajectory_profile,
     workspace.preview_sample_hz,
     workspace.ending,
+    workspace.naturalization,
   ]);
 }
 
@@ -249,19 +246,7 @@ function isClearanceValidationError(error) {
 
 function updateWorkspace(setWorkspace, updater, onRejected, allowClearanceOverride = false) {
   setWorkspace((current) => {
-    const updated = updater(current);
-    try {
-      validateArmMotionWorkspace(updated);
-    } catch (error) {
-      if (allowClearanceOverride && isClearanceValidationError(error)) {
-        queueMicrotask(() => onRejected(
-          'Clearance boundary crossed for local preview only; robot execution remains blocked.',
-        ));
-      } else {
-        queueMicrotask(() => onRejected(`Motion was not changed: ${error.message}`));
-        return current;
-      }
-    }
+    let updated = updater(current);
     const sameTrajectory = JSON.stringify([
       current.motion_type,
       current.keyframes,
@@ -279,6 +264,55 @@ function updateWorkspace(setWorkspace, updater, onRejected, allowClearanceOverri
       updated.trajectory_profile,
       updated.ending,
     ]);
+    if (!sameTrajectory && updated.naturalization) {
+      const naturalization = updated.naturalization;
+      const originalProfile = naturalization.original_trajectory_profile || 'smoothstep';
+      const originalTransitions = naturalization.original_transition_seconds || [];
+      const originalReturnSamples = naturalization.original_return_sample_seconds || [];
+      updated = {
+        ...updated,
+        trajectory_profile: updated.trajectory_profile === 'ruckig'
+          ? originalProfile
+          : updated.trajectory_profile,
+        transitions: updated.transitions.map((transition, index) => ({
+          ...transition,
+          duration_seconds: (
+            transition.duration_seconds === current.transitions[index]?.duration_seconds
+            && Number.isFinite(originalTransitions[index])
+            ? originalTransitions[index]
+            : transition.duration_seconds
+          ),
+        })),
+        return_samples: updated.return_samples.map((sample, index) => ({
+          ...sample,
+          transition_seconds: (
+            sample.transition_seconds === current.return_samples[index]?.transition_seconds
+            && Number.isFinite(originalReturnSamples[index])
+              ? originalReturnSamples[index]
+              : sample.transition_seconds
+          ),
+        })),
+        return_transition_seconds: (
+          updated.return_transition_seconds === current.return_transition_seconds
+          && Number.isFinite(naturalization.original_return_transition_seconds)
+            ? naturalization.original_return_transition_seconds
+            : updated.return_transition_seconds
+        ),
+      };
+      delete updated.naturalization;
+    }
+    try {
+      validateArmMotionWorkspace(updated);
+    } catch (error) {
+      if (allowClearanceOverride && isClearanceValidationError(error)) {
+        queueMicrotask(() => onRejected(
+          'Clearance boundary crossed for local preview only; robot execution remains blocked.',
+        ));
+      } else {
+        queueMicrotask(() => onRejected(`Motion was not changed: ${error.message}`));
+        return current;
+      }
+    }
     return {
       ...updated,
       lifecycle: sameTrajectory ? current.lifecycle : resetLifecycle(),
@@ -450,15 +484,28 @@ export default function ArmMotionPlanner({
     ...createDemoWorkspace(),
     name: '',
   }));
+  const [startPoseWorkspaceId, setStartPoseWorkspaceId] = useState(workspace.id);
   const [numericDrafts, setNumericDrafts] = useState({});
   const [savedWorkspaces, setSavedWorkspaces] = useState([]);
   const [selectedId, setSelectedId] = useState(workspace.keyframes[0].id);
   const [playbackTime, setPlaybackTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [previewExpanded, setPreviewExpanded] = useState(false);
-  const [activeArmSide, setActiveArmSide] = useState('left');
+  const [selectedJointName, setSelectedJointName] = useState('');
+  const [jointSelectionRevision, setJointSelectionRevision] = useState(0);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [customTransitionsEnabled, setCustomTransitionsEnabled] = useState(false);
+  const [naturalizationSettings, setNaturalizationSettings] = useState({
+    max_velocity_rad_s: ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+    max_acceleration_rad_s2: 6,
+    max_jerk_rad_s3: 20,
+    preview_sample_hz: 30,
+  });
+  const [videoFile, setVideoFile] = useState(null);
+  const [videoPreviewUrl, setVideoPreviewUrl] = useState('');
+  const [videoError, setVideoError] = useState('');
+  const [isRecordingVideo, setIsRecordingVideo] = useState(false);
+  const [armPosePrompt, setArmPosePrompt] = useState('');
   const [selectedTransitionIndex, setSelectedTransitionIndex] = useState(0);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -470,19 +517,41 @@ export default function ArmMotionPlanner({
   const [testGestureRepeat, setTestGestureRepeat] = useState(false);
   const [observationNotes, setObservationNotes] = useState('');
   const backupInputRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const recordingStreamRef = useRef(null);
+  const recordingChunksRef = useRef([]);
   const lastTickRef = useRef(0);
+  const jointControlRefs = useRef(new Map());
+  const jointControlsPanelRef = useRef(null);
   const initialWorkspaceRef = useRef(initialWorkspace);
   const workspaceIdRef = useRef(workspace.id);
   const previewOverrideWorkspaceIdRef = useRef(workspace.id);
   const workspaceSelectionRevisionRef = useRef(0);
   initialWorkspaceRef.current = initialWorkspace;
   workspaceIdRef.current = workspace.id;
+  useEffect(() => {
+    if (!videoFile) {
+      setVideoPreviewUrl('');
+      return undefined;
+    }
+    const url = URL.createObjectURL(videoFile);
+    setVideoPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [videoFile]);
+  useEffect(() => () => {
+    if (mediaRecorderRef.current?.state === 'recording') mediaRecorderRef.current.stop();
+    recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+  }, []);
+  useEffect(() => {
+    if (advancedOpen) return;
+    if (mediaRecorderRef.current?.state === 'recording') mediaRecorderRef.current.stop();
+    else recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+  }, [advancedOpen]);
   const selectedIndex = workspace.keyframes.findIndex((frame) => frame.id === selectedId);
   const safeSelectedIndex = Math.max(0, selectedIndex);
+  const isInitialStartPose = workspace.id === startPoseWorkspaceId;
+  const userPoseCount = isInitialStartPose ? 0 : workspace.keyframes.length;
   const selectedFrame = workspace.keyframes[safeSelectedIndex];
-  const activeArmJointIndexes = G1_ARM_JOINT_NAMES
-    .map((_, index) => index)
-    .filter((index) => (activeArmSide === 'left' ? index < 5 : index >= 5));
   const returnFromTarget = workspace.return_samples?.at(-1)?.target_rad
     || workspace.keyframes.at(-1).target_rad;
   const returnWaistYaw = workspace.return_samples?.at(-1)?.waist_yaw_rad
@@ -510,6 +579,7 @@ export default function ArmMotionPlanner({
     return_transition_seconds: workspace.return_transition_seconds,
     preview_sample_hz: workspace.preview_sample_hz,
     ending: workspace.ending,
+    naturalization: workspace.naturalization,
   }), [
     workspace.schema_version,
     workspace.id,
@@ -521,6 +591,7 @@ export default function ArmMotionPlanner({
     workspace.return_transition_seconds,
     workspace.preview_sample_hz,
     workspace.ending,
+    workspace.naturalization,
   ]);
   const workspaceSafetyError = useMemo(() => {
     try {
@@ -530,6 +601,7 @@ export default function ArmMotionPlanner({
       return error.message;
     }
   }, [validationCandidate]);
+  const activeNaturalizationSettings = workspace.naturalization?.parameters || naturalizationSettings;
   const safetyDiagnostics = useMemo(
     () => getArmMotionSafetyDiagnostics(workspace),
     [workspace],
@@ -592,6 +664,7 @@ export default function ArmMotionPlanner({
   ), previewFrames[0]);
   const currentPreviewFrame = getArmMotionFrameAtTime(workspace, playbackTime) || nearestPreviewFrame;
   const workspaceCanBeSaved = !workspaceSafetyError
+    && !isInitialStartPose
     && typeof workspace.name === 'string'
     && Boolean(workspace.name.trim());
   const isWorkspaceSaved = savedWorkspaces.some((item) => item.id === workspace.id);
@@ -611,6 +684,200 @@ export default function ArmMotionPlanner({
     onRejected,
     previewSafetyOverride,
   );
+  const selectJointControl = (jointName) => {
+    if (isInitialStartPose) return;
+    if (!jointName) {
+      setSelectedJointName('');
+      return;
+    }
+    if (jointName !== 'waist_yaw_joint' && !G1_ARM_JOINT_NAMES.includes(jointName)) return;
+    setSelectedJointName(jointName);
+    setJointSelectionRevision((revision) => revision + 1);
+  };
+
+  useEffect(() => {
+    if (!selectedJointName) return;
+    const control = jointControlRefs.current.get(selectedJointName);
+    const panel = jointControlsPanelRef.current;
+    if (!control || !panel || previewExpanded || panel.clientHeight === 0) return;
+    const controlCard = control.closest('label') || control;
+    const panelRect = panel.getBoundingClientRect();
+    const controlRect = controlCard.getBoundingClientRect();
+    const centeredTop = panel.scrollTop
+      + controlRect.top
+      - panelRect.top
+      - (panel.clientHeight - controlRect.height) / 2;
+    panel.scrollTo({
+      top: Math.max(0, Math.min(centeredTop, panel.scrollHeight - panel.clientHeight)),
+      behavior: 'auto',
+    });
+    control.focus({ preventScroll: true });
+  }, [selectedJointName, jointSelectionRevision, previewExpanded]);
+
+  const naturalizeMotion = async () => {
+    if (workspaceSafetyError) {
+      setMessage(`Fix the motion safety issues before naturalizing: ${workspaceSafetyError}`);
+      return;
+    }
+    setBusy(true);
+    setMessage('');
+    try {
+      const result = await apiFetch('/api/robot/arm-workspaces/naturalize', {
+        method: 'POST',
+        body: JSON.stringify({
+          workspace,
+          ...activeNaturalizationSettings,
+        }),
+      });
+      setWorkspace(result.workspace);
+      setNaturalizationSettings(result.workspace.naturalization.parameters);
+      setCustomTransitionsEnabled(true);
+      setMessage(result.timing_adjustments.length
+        ? `Ruckig naturalization applied. ${result.timing_adjustments.length} transition(s) were lengthened to meet the configured limits.`
+        : 'Ruckig naturalization applied; authored keyframes were preserved.');
+    } catch (error) {
+      setMessage(error.message || 'Could not naturalize this movement.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const restoreOriginalMovement = () => {
+    updateMotionWorkspace((current) => {
+      const naturalization = current.naturalization;
+      if (!naturalization) return current;
+      const restored = {
+        ...current,
+        trajectory_profile: naturalization.original_trajectory_profile || 'smoothstep',
+        transitions: current.transitions.map((transition, index) => ({
+          ...transition,
+          duration_seconds: naturalization.original_transition_seconds[index],
+        })),
+        return_samples: current.return_samples.map((sample, index) => ({
+          ...sample,
+          transition_seconds: naturalization.original_return_sample_seconds[index],
+        })),
+        return_transition_seconds: naturalization.original_return_transition_seconds,
+      };
+      delete restored.naturalization;
+      return restored;
+    });
+    setMessage('Restored the original authored timing and motion profile.');
+  };
+  const generatePoseFromPrompt = () => {
+    if (workspace.keyframes.length >= ARM_MAX_KEYFRAMES) {
+      setMessage(`This action already contains the maximum of ${ARM_MAX_KEYFRAMES} poses.`);
+      return;
+    }
+    try {
+      const previousFrame = workspace.keyframes.at(-1);
+      const parsed = parseArmPosePrompt(
+        armPosePrompt,
+        previousFrame.target_rad,
+        previousFrame.waist_yaw_rad ?? 0,
+      );
+      const hadReturnSamples = (workspace.return_samples || []).length > 0;
+      const originalNaturalization = workspace.naturalization;
+      const trajectoryProfile = workspace.trajectory_profile === 'ruckig'
+        ? originalNaturalization?.original_trajectory_profile || 'smoothstep'
+        : workspace.trajectory_profile;
+      const restoredTransitions = workspace.transitions.map((transition, index) => ({
+        ...transition,
+        duration_seconds: originalNaturalization
+          ? originalNaturalization.original_transition_seconds[index]
+          : transition.duration_seconds,
+      }));
+      const frameId = `keyframe-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`;
+      const transitionId = `transition-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}`;
+      const frame = {
+        id: frameId,
+        target_rad: parsed.target_rad,
+        waist_yaw_rad: parsed.waist_yaw_rad,
+        hold_seconds: 1,
+      };
+      const transitionDuration = defaultArmTransitionSeconds(
+        previousFrame.target_rad,
+        frame.target_rad,
+        trajectoryProfile,
+        previousFrame.waist_yaw_rad ?? 0,
+        frame.waist_yaw_rad,
+      );
+      const candidate = {
+        ...workspace,
+        trajectory_profile: trajectoryProfile,
+        motion_type: frames.length === 1 ? 'pose' : 'gesture',
+        keyframes: [...workspace.keyframes, frame],
+        transitions: [
+          ...restoredTransitions,
+          {
+            id: transitionId,
+            from_keyframe_id: previousFrame.id,
+            to_keyframe_id: frameId,
+            duration_seconds: transitionDuration,
+          },
+        ],
+        return_samples: [],
+        return_transition_seconds: originalNaturalization
+          ? originalNaturalization.original_return_transition_seconds
+          : workspace.return_transition_seconds,
+      };
+      delete candidate.naturalization;
+      validateArmMotionWorkspace(candidate);
+      updateMotionWorkspace(() => candidate);
+      setSelectedId(frameId);
+      setArmPosePrompt('');
+      setCustomTransitionsEnabled(true);
+      setMessage(
+        `Added a pose from ${parsed.assignments.length} explicit joint target(s).${
+          hadReturnSamples ? ' The previous recorded return path was removed because it no longer matched the new ending pose.' : ''
+        } Review the generated pose before saving.`,
+      );
+    } catch (error) {
+      setMessage(error.message || 'Could not generate an arm pose from this prompt.');
+    }
+  };
+  const startVideoRecording = async () => {
+    setVideoError('');
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setVideoError('This browser does not support camera recording. Upload a video file instead.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      recordingStreamRef.current = stream;
+      const mimeType = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
+        .find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      recordingChunksRef.current = [];
+      recorder.ondataavailable = (event) => {
+        if (event.data.size) recordingChunksRef.current.push(event.data);
+      };
+      recorder.onerror = () => {
+        setVideoError('Browser camera recording failed. Stop recording and try again or upload a file.');
+      };
+      recorder.onstop = () => {
+        const type = recorder.mimeType || 'video/webm';
+        const blob = new Blob(recordingChunksRef.current, { type });
+        if (blob.size) {
+          setVideoFile(new File([blob], `arm-motion-${Date.now()}.webm`, { type }));
+        }
+        recordingChunksRef.current = [];
+        recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+        recordingStreamRef.current = null;
+        setIsRecordingVideo(false);
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start(250);
+      setIsRecordingVideo(true);
+    } catch (error) {
+      recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+      recordingStreamRef.current = null;
+      setVideoError(error.message || 'Camera permission was denied or the camera is unavailable.');
+      setIsRecordingVideo(false);
+    }
+  };
+  const stopVideoRecording = () => {
+    if (mediaRecorderRef.current?.state === 'recording') mediaRecorderRef.current.stop();
+  };
   const setNumericDraft = (key, value) => {
     setNumericDrafts((current) => ({ ...current, [key]: value }));
   };
@@ -667,7 +934,8 @@ export default function ArmMotionPlanner({
           return;
         }
         setWorkspace(normalizedExisting);
-        setCustomTransitionsEnabled(!usesDemoTiming(normalizedExisting));
+        setStartPoseWorkspaceId('');
+        setCustomTransitionsEnabled(!usesDefaultTiming(normalizedExisting));
         setSelectedId(normalizedExisting.editor?.selected_keyframe_id || normalizedExisting.keyframes[0].id);
         setPlaybackTime(Number.isFinite(normalizedExisting.editor?.playback_time_seconds)
           ? normalizedExisting.editor.playback_time_seconds
@@ -713,47 +981,55 @@ export default function ArmMotionPlanner({
   if (!open) return null;
 
   const changePoseJoint = (jointIndex, value) => {
+    if (isInitialStartPose) return;
     if (!Number.isFinite(value)) return;
+    setPlaying(false);
+    const keyframeTime = [...previewFrames].reverse()
+      .find((frame) => frame.keyframe_id === selectedId)?.time;
+    if (Number.isFinite(keyframeTime)) setPlaybackTime(keyframeTime);
     const requestedPosition = roundG1ArmJointPosition(jointIndex, value);
-    const target = selectedFrame.target_rad.map((position, index) => (
-      index === jointIndex ? clampG1ArmJointPosition(index, requestedPosition) : position
-    ));
-    const waistYawRad = selectedFrame.waist_yaw_rad ?? 0;
-    if (!previewSafetyOverride && !isG1ArmTargetCollisionFree(target, waistYawRad)) {
-      const currentPosition = selectedFrame.target_rad[jointIndex];
-      let safePosition = currentPosition;
-      let unsafePosition = target[jointIndex];
-      for (let attempt = 0; attempt < 24; attempt += 1) {
-        const midpoint = (safePosition + unsafePosition) / 2;
-        const candidate = [...selectedFrame.target_rad];
-        candidate[jointIndex] = midpoint;
-        if (isG1ArmTargetCollisionFree(candidate, waistYawRad)) safePosition = midpoint;
-        else unsafePosition = midpoint;
-      }
-      let candidatePosition = roundG1ArmJointPosition(jointIndex, safePosition);
-      const direction = Math.sign(candidatePosition - currentPosition);
-      for (let attempt = 0; attempt < 600 && direction !== 0; attempt += 1) {
-        const candidate = [...selectedFrame.target_rad];
-        candidate[jointIndex] = candidatePosition;
-        if (isG1ArmTargetCollisionFree(candidate, waistYawRad)) break;
-        candidatePosition = roundG1ArmJointPosition(
-          jointIndex,
-          candidatePosition - direction * 0.01,
-        );
-      }
-      target[jointIndex] = candidatePosition;
-      if (
-        target[jointIndex] === currentPosition
-        || !isG1ArmTargetCollisionFree(target, waistYawRad)
-      ) {
-        setMessage('That joint cannot move farther in that direction without a collision.');
-        return;
-      }
-      setMessage('Joint value limited to the nearest collision-free position.');
-    }
     updateMotionWorkspace((current) => {
-      const frames = current.keyframes.map((frame, index) => (
-        index === safeSelectedIndex ? { ...frame, target_rad: target } : frame
+      const frameIndex = current.keyframes.findIndex((frame) => frame.id === selectedId);
+      if (frameIndex < 0) return current;
+      const frame = current.keyframes[frameIndex];
+      const target = frame.target_rad.map((position, index) => (
+        index === jointIndex ? clampG1ArmJointPosition(index, requestedPosition) : position
+      ));
+      const waistYawRad = frame.waist_yaw_rad ?? 0;
+      if (!previewSafetyOverride && !isG1ArmTargetCollisionFree(target, waistYawRad)) {
+        const currentPosition = frame.target_rad[jointIndex];
+        let safePosition = currentPosition;
+        let unsafePosition = target[jointIndex];
+        for (let attempt = 0; attempt < 24; attempt += 1) {
+          const midpoint = (safePosition + unsafePosition) / 2;
+          const candidate = [...frame.target_rad];
+          candidate[jointIndex] = midpoint;
+          if (isG1ArmTargetCollisionFree(candidate, waistYawRad)) safePosition = midpoint;
+          else unsafePosition = midpoint;
+        }
+        let candidatePosition = roundG1ArmJointPosition(jointIndex, safePosition);
+        const direction = Math.sign(candidatePosition - currentPosition);
+        for (let attempt = 0; attempt < 600 && direction !== 0; attempt += 1) {
+          const candidate = [...frame.target_rad];
+          candidate[jointIndex] = candidatePosition;
+          if (isG1ArmTargetCollisionFree(candidate, waistYawRad)) break;
+          candidatePosition = roundG1ArmJointPosition(
+            jointIndex,
+            candidatePosition - direction * 0.01,
+          );
+        }
+        target[jointIndex] = candidatePosition;
+        if (
+          target[jointIndex] === currentPosition
+          || !isG1ArmTargetCollisionFree(target, waistYawRad)
+        ) {
+          queueMicrotask(() => setMessage('That joint cannot move farther in that direction without a collision.'));
+          return current;
+        }
+        queueMicrotask(() => setMessage('Joint value limited to the nearest collision-free position.'));
+      }
+      const frames = current.keyframes.map((item, index) => (
+        index === frameIndex ? { ...item, target_rad: target } : item
       ));
       const safe = ensureSafeTiming(
         frames,
@@ -795,6 +1071,7 @@ export default function ArmMotionPlanner({
   };
 
   const mirrorSelectedArm = (sourceSide) => {
+    if (isInitialStartPose) return;
     applyMirroredPoseTarget(
       mirrorG1ArmTarget(selectedFrame.target_rad, sourceSide),
       `Mirrored ${sourceSide} arm to ${sourceSide === 'left' ? 'right' : 'left'} arm in this pose.`,
@@ -802,6 +1079,7 @@ export default function ArmMotionPlanner({
   };
 
   const mirrorSelectedPose = () => {
+    if (isInitialStartPose) return;
     applyMirroredPoseTarget(
       mirrorG1ArmTargetAcrossBody(selectedFrame.target_rad),
       `Mirrored both arms in pose ${safeSelectedIndex + 1}.`,
@@ -809,42 +1087,48 @@ export default function ArmMotionPlanner({
   };
 
   const changePoseWaistYaw = (value) => {
+    if (isInitialStartPose) return;
     if (!Number.isFinite(value)) return;
     setPlaying(false);
-    const currentPosition = selectedFrame.waist_yaw_rad ?? 0;
+    const keyframeTime = [...previewFrames].reverse()
+      .find((frame) => frame.keyframe_id === selectedId)?.time;
+    if (Number.isFinite(keyframeTime)) setPlaybackTime(keyframeTime);
     const requestedPosition = Math.max(
       G1_WAIST_YAW_LIMITS[0],
       Math.min(G1_WAIST_YAW_LIMITS[1], Math.round(value * 100) / 100),
     );
-    let safePosition = requestedPosition;
-    if (
-      !previewSafetyOverride
-      &&
-      !isG1ArmTargetCollisionFree(selectedFrame.target_rad, requestedPosition)
-    ) {
-      let safe = currentPosition;
-      let unsafe = requestedPosition;
-      for (let attempt = 0; attempt < 24; attempt += 1) {
-        const midpoint = (safe + unsafe) / 2;
-        if (isG1ArmTargetCollisionFree(selectedFrame.target_rad, midpoint)) safe = midpoint;
-        else unsafe = midpoint;
-      }
-      safePosition = Math.max(
-        G1_WAIST_YAW_LIMITS[0],
-        Math.min(G1_WAIST_YAW_LIMITS[1], Math.round(safe * 100) / 100),
-      );
-      if (
-        safePosition === currentPosition
-        || !isG1ArmTargetCollisionFree(selectedFrame.target_rad, safePosition)
-      ) {
-        setMessage('Waist yaw cannot move farther in that direction without an arm collision.');
-        return;
-      }
-      setMessage('Waist yaw limited to the nearest collision-free position.');
-    }
     updateMotionWorkspace((current) => {
-      const frames = current.keyframes.map((frame, index) => (
-        index === safeSelectedIndex ? { ...frame, waist_yaw_rad: safePosition } : frame
+      const frameIndex = current.keyframes.findIndex((frame) => frame.id === selectedId);
+      if (frameIndex < 0) return current;
+      const frame = current.keyframes[frameIndex];
+      const currentPosition = frame.waist_yaw_rad ?? 0;
+      let safePosition = requestedPosition;
+      if (
+        !previewSafetyOverride
+        && !isG1ArmTargetCollisionFree(frame.target_rad, requestedPosition)
+      ) {
+        let safe = currentPosition;
+        let unsafe = requestedPosition;
+        for (let attempt = 0; attempt < 24; attempt += 1) {
+          const midpoint = (safe + unsafe) / 2;
+          if (isG1ArmTargetCollisionFree(frame.target_rad, midpoint)) safe = midpoint;
+          else unsafe = midpoint;
+        }
+        safePosition = Math.max(
+          G1_WAIST_YAW_LIMITS[0],
+          Math.min(G1_WAIST_YAW_LIMITS[1], Math.round(safe * 100) / 100),
+        );
+        if (
+          safePosition === currentPosition
+          || !isG1ArmTargetCollisionFree(frame.target_rad, safePosition)
+        ) {
+          queueMicrotask(() => setMessage('Waist yaw cannot move farther in that direction without an arm collision.'));
+          return current;
+        }
+        queueMicrotask(() => setMessage('Waist yaw limited to the nearest collision-free position.'));
+      }
+      const frames = current.keyframes.map((item, index) => (
+        index === frameIndex ? { ...item, waist_yaw_rad: safePosition } : item
       ));
       return {
         ...current,
@@ -1054,7 +1338,7 @@ export default function ArmMotionPlanner({
     ];
     updateMotionWorkspace((current) => ({
       ...current,
-      motion_type: 'gesture',
+      motion_type: frames.length === 1 ? 'pose' : 'gesture',
       ...ensureSafeTiming(
         frames,
         transitions,
@@ -1076,10 +1360,10 @@ export default function ArmMotionPlanner({
       waist_yaw_rad: duplicate ? source.waist_yaw_rad ?? 0 : 0,
       hold_seconds: 1,
     };
-    const frames = [...workspace.keyframes];
-    const nextIndex = safeSelectedIndex + 1;
-    frames.splice(nextIndex, 0, newFrame);
-    const transitions = [...workspace.transitions];
+    const frames = isInitialStartPose ? [newFrame] : [...workspace.keyframes];
+    const nextIndex = isInitialStartPose ? 0 : safeSelectedIndex + 1;
+    if (!isInitialStartPose) frames.splice(nextIndex, 0, newFrame);
+    const transitions = isInitialStartPose ? [] : [...workspace.transitions];
     const previousTarget = nextIndex > 0
       ? frames[nextIndex - 1].target_rad
       : DEFAULT_ARM_POSE_RAD;
@@ -1108,6 +1392,7 @@ export default function ArmMotionPlanner({
         current.return_samples,
       ),
     }), setMessage);
+    if (isInitialStartPose) setStartPoseWorkspaceId('');
     setSelectedId(newFrame.id);
   };
 
@@ -1216,6 +1501,7 @@ export default function ArmMotionPlanner({
       setAdvancedOpen(false);
       setSelectedTransitionIndex(0);
       setWorkspace(next);
+      setStartPoseWorkspaceId(next.id);
       setSelectedId(next.keyframes[0].id);
       setPlaybackTime(0);
       setPlaying(false);
@@ -1447,7 +1733,7 @@ export default function ArmMotionPlanner({
       const imported = normalizeArmMotionWorkspace(result.workspaces[0]);
       const importedWorkspaces = result.workspaces.map(normalizeArmMotionWorkspace);
       setWorkspace(imported);
-      setCustomTransitionsEnabled(!usesDemoTiming(imported));
+      setCustomTransitionsEnabled(!usesDefaultTiming(imported));
       setPlaying(false);
       setSavedWorkspaces((current) => [
         ...current.filter((item) => !importedWorkspaces.some((entry) => entry.id === item.id)),
@@ -1475,6 +1761,7 @@ export default function ArmMotionPlanner({
   };
 
   const dragJoint = (jointName, delta) => {
+    if (isInitialStartPose) return;
     if (jointName === 'waist_yaw_joint') {
       setPlaying(false);
       const keyframeTime = [...previewFrames].reverse()
@@ -1532,6 +1819,7 @@ export default function ArmMotionPlanner({
     workspaceSelectionRevisionRef.current += 1;
     const next = createDemoWorkspace('');
     setWorkspace(next);
+    setStartPoseWorkspaceId(next.id);
     setSelectedId(next.keyframes[0].id);
     setPlaybackTime(0);
     setPlaying(false);
@@ -1582,13 +1870,13 @@ export default function ArmMotionPlanner({
                   className="w-full bg-transparent text-base font-bold text-white outline-none placeholder:text-slate-500"
                 />
                 <p className="text-[10px] text-slate-400">
-                  {workspace.keyframes.length === 1 ? 'Pose' : 'Gesture'}
+                  {userPoseCount <= 1 ? 'Pose' : 'Gesture'}
                   {' · '}
-                  {workspace.keyframes.length}/{ARM_MAX_KEYFRAMES} poses
+                  {userPoseCount}/{ARM_MAX_KEYFRAMES} poses
                   {' · '}
                   {hasUnsavedChanges ? 'Unsaved changes' : isWorkspaceSaved ? 'Saved action' : 'New action'}
                   {' · '}
-                  {customTransitionsEnabled ? 'Custom timing' : 'Demo timing'}
+                  {customTransitionsEnabled ? 'Custom timing' : 'Default timing'}
                   {sourceRecording && ` · Derived from ${sourceRecording.label}`}
                 </p>
               </div>
@@ -1606,7 +1894,7 @@ export default function ArmMotionPlanner({
                     try {
                       validateArmMotionWorkspace(normalized);
                       setWorkspace(normalized);
-                      setCustomTransitionsEnabled(!usesDemoTiming(normalized));
+                      setCustomTransitionsEnabled(!usesDefaultTiming(normalized));
                       setSelectedId(normalized.editor?.selected_keyframe_id || normalized.keyframes[0].id);
                       setSelectedTransitionIndex(0);
                       setPlaybackTime(normalized.editor?.playback_time_seconds || 0);
@@ -1641,7 +1929,11 @@ export default function ArmMotionPlanner({
                 type="button"
                 onClick={persist}
                 disabled={busy || !workspaceCanBeSaved}
-                title={workspaceSafetyError || (!workspace.name.trim() ? 'Name this action before saving.' : undefined)}
+                title={workspaceSafetyError || (isInitialStartPose
+                  ? 'Add a pose before saving this action.'
+                  : !workspace.name.trim()
+                    ? 'Name this action before saving.'
+                    : undefined)}
                 className="inline-flex items-center gap-1.5 rounded bg-[#c6e86b] px-3 py-2 text-xs font-bold text-[#17211a] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Save size={14} /> {busy ? 'Saving…' : 'Save action'}
@@ -1651,6 +1943,7 @@ export default function ArmMotionPlanner({
                 onClick={() => setAdvancedOpen((value) => !value)}
                 aria-expanded={advancedOpen}
                 aria-controls="arm-action-advanced-settings"
+                disabled={isInitialStartPose}
                 className={`rounded border px-3 py-2 text-xs font-semibold ${
                   advancedOpen ? 'border-[#c6e86b]/60 bg-[#c6e86b]/10 text-[#d9f59a]' : 'border-white/15 text-slate-200 hover:bg-white/10'
                 }`}
@@ -1670,7 +1963,12 @@ export default function ArmMotionPlanner({
                 <span className="sticky left-0 z-[1] shrink-0 bg-[#141f1c] pr-1 text-[10px] font-bold uppercase tracking-wide text-slate-400">
                   Sequence
                 </span>
-                {workspace.keyframes.map((frame, index) => {
+                {isInitialStartPose && (
+                  <span className="shrink-0 rounded-lg border border-dashed border-white/15 px-3 py-2 text-xs text-slate-400">
+                    Pose 0 · Default robot start position
+                  </span>
+                )}
+                {!isInitialStartPose && workspace.keyframes.map((frame, index) => {
                   const diagnostic = safetyDiagnostics[index];
                   const warning = Boolean(describeFrameDiagnostics(diagnostic));
                   const transition = workspace.transitions[index];
@@ -1741,15 +2039,15 @@ export default function ArmMotionPlanner({
                 <button
                   type="button"
                   onClick={() => addFrame(false)}
-                  disabled={workspace.keyframes.length >= ARM_MAX_KEYFRAMES || busy}
+                  disabled={userPoseCount >= ARM_MAX_KEYFRAMES || busy}
                   className="flex h-10 shrink-0 items-center gap-1 rounded-lg border border-dashed border-white/25 px-3 text-xs font-semibold text-slate-200 hover:bg-white/5 disabled:opacity-40"
                 >
-                  <Plus size={14} /> Add pose
+                  <Plus size={14} /> {isInitialStartPose ? 'Add first pose' : 'Add pose'}
                 </button>
                 <button
                   type="button"
                   onClick={() => addFrame(true)}
-                  disabled={workspace.keyframes.length >= ARM_MAX_KEYFRAMES || busy}
+                  disabled={isInitialStartPose || userPoseCount >= ARM_MAX_KEYFRAMES || busy}
                   className="flex h-10 shrink-0 items-center gap-1 rounded-lg border border-white/10 px-3 text-xs text-slate-300 hover:bg-white/5 disabled:opacity-40"
                 >
                   <Copy size={13} /> Duplicate
@@ -1757,13 +2055,13 @@ export default function ArmMotionPlanner({
                 <button
                   type="button"
                   onClick={removeFrame}
-                  disabled={workspace.keyframes.length <= 1 || busy}
+                  disabled={isInitialStartPose || workspace.keyframes.length <= 1 || busy}
                   className="flex h-10 shrink-0 items-center gap-1 rounded-lg border border-rose-400/30 px-3 text-xs text-rose-200 hover:bg-rose-400/10 disabled:opacity-40"
                 >
                   <Trash2 size={13} /> Delete
                 </button>
               </div>
-              {workspace.keyframes.length === 1 && (
+              {!isInitialStartPose && workspace.keyframes.length === 1 && (
                 <p className="pl-20 text-[10px] text-slate-500">
                   One pose is a Pose action. Add another pose to make a Gesture.
                 </p>
@@ -1780,6 +2078,7 @@ export default function ArmMotionPlanner({
                   targets={currentPreviewFrame.joints_rad}
                   waistYaw={currentPreviewFrame.waist_yaw_rad ?? 0}
                   onJointChange={dragJoint}
+                  onJointSelect={selectJointControl}
                 />
                 <div className="absolute bottom-3 left-3 right-3 rounded-lg border border-white/10 bg-[#101817]/85 p-2.5 text-white backdrop-blur-sm">
                   <div className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
@@ -1829,16 +2128,32 @@ export default function ArmMotionPlanner({
             </section>
 
             {!previewExpanded && (
-              <aside className="flex min-h-0 flex-col overflow-y-auto border-t border-white/10 bg-[#182321] lg:border-l lg:border-t-0">
+              <aside ref={jointControlsPanelRef} className="flex min-h-0 flex-col overflow-y-auto border-t border-white/10 bg-[#182321] lg:border-l lg:border-t-0">
                 <div className="sticky top-0 z-10 flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#182321] px-4 py-3">
                   <div>
-                    <h2 className="text-sm font-bold text-white">Pose {safeSelectedIndex + 1} controls</h2>
-                    <p className="text-[10px] text-slate-400">Angles in radians · preview edits only</p>
+                    <h2 className="text-sm font-bold text-white">
+                      {isInitialStartPose ? 'Robot start pose · Pose 0' : `Pose ${safeSelectedIndex + 1} controls`}
+                    </h2>
+                    <p className="text-[10px] text-slate-400">
+                      {isInitialStartPose ? 'Default arm positions · not editable' : 'Angles in radians · preview edits only'}
+                    </p>
                   </div>
                   <span className="text-[10px] text-slate-400">
-                    {safeSelectedIndex + 1}/{workspace.keyframes.length}
+                    {userPoseCount}/{ARM_MAX_KEYFRAMES} poses
                   </span>
                 </div>
+                {isInitialStartPose ? (
+                  <div className="m-3 rounded-lg border border-white/10 bg-[#101817] p-4 text-sm text-slate-300">
+                    <p>The robot begins in its default arm position. This fixed start pose is not part of the action.</p>
+                    <button
+                      type="button"
+                      onClick={() => addFrame(false)}
+                      className="mt-3 rounded bg-[#c6e86b] px-3 py-2 text-xs font-bold text-[#17211a]"
+                    >
+                      Add first pose
+                    </button>
+                  </div>
+                ) : (
                 <div className="space-y-4 p-3">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="mr-auto text-[10px] font-semibold uppercase tracking-wide text-slate-400">Mirror</span>
@@ -1869,53 +2184,58 @@ export default function ArmMotionPlanner({
                   </div>
 
                   <div className="flex items-center justify-between gap-2">
-                    <div role="group" aria-label="Arm side" className="inline-flex rounded-md border border-white/10 bg-[#101817] p-0.5">
-                      {['left', 'right'].map((side) => (
-                        <button
-                          key={side}
-                          type="button"
-                          aria-pressed={activeArmSide === side}
-                          onClick={() => setActiveArmSide(side)}
-                          className={`rounded px-3 py-1 text-xs font-semibold capitalize ${
-                            activeArmSide === side ? 'bg-[#c6e86b] text-[#17211a]' : 'text-slate-300'
-                          }`}
-                        >
-                          {side}
-                        </button>
-                      ))}
-                    </div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-300">Arm joints · radians</h3>
                     <span className="text-[10px] text-slate-500">Joint limits enforced</span>
                   </div>
 
                   <div className="space-y-3">
-                    {activeArmJointIndexes.map((jointIndex) => {
+                    {G1_ARM_JOINT_NAMES.map((jointName, jointIndex) => {
                       const [minimum, maximum] = G1_ARM_JOINT_LIMITS[jointIndex];
                       const value = selectedFrame.target_rad[jointIndex];
                       const warning = diagnosticJointIndexes(safetyDiagnostics[safeSelectedIndex])
                         .includes(jointIndex);
                       return (
-                        <label key={G1_ARM_JOINT_NAMES[jointIndex]} className="block">
-                          <span className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
-                            <span>{JOINT_LABELS[jointIndex]}</span>
-                            <output className={`font-mono tabular-nums ${warning ? 'text-amber-300' : 'text-[#c6e86b]'}`}>
-                              {value.toFixed(2)}
-                            </output>
-                          </span>
-                          <input
-                            type="range"
-                            min={minimum}
-                            max={maximum}
-                            step="0.01"
-                            value={value}
-                            aria-label={`${JOINT_LABELS[jointIndex]} target in radians`}
-                            aria-invalid={warning}
-                            onChange={(event) => changePoseJoint(jointIndex, Number(event.target.value))}
-                            className={`mt-1 w-full ${warning ? 'accent-amber-400' : 'accent-[#c6e86b]'}`}
-                          />
-                        </label>
+                        <Fragment key={jointName}>
+                          {jointIndex % 5 === 0 && (
+                            <h4 className="border-t border-white/10 pt-2 text-[10px] font-bold uppercase tracking-wide text-slate-400">
+                              {jointIndex === 0 ? 'Left arm' : 'Right arm'}
+                            </h4>
+                          )}
+                          <label
+                            className={`block rounded-md border p-2 transition-colors ${
+                              selectedJointName === jointName
+                                ? 'border-[#c6e86b]/70 bg-[#c6e86b]/10'
+                                : 'border-transparent'
+                            }`}
+                          >
+                            <span className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                              <span>{JOINT_LABELS[jointIndex]}</span>
+                              <output className={`font-mono tabular-nums ${warning ? 'text-amber-300' : 'text-[#c6e86b]'}`}>
+                                {value.toFixed(2)}
+                              </output>
+                            </span>
+                            <input
+                              ref={(element) => {
+                                if (element) jointControlRefs.current.set(jointName, element);
+                                else jointControlRefs.current.delete(jointName);
+                              }}
+                              type="range"
+                              min={minimum}
+                              max={maximum}
+                              step="0.01"
+                              value={value}
+                              aria-label={`${JOINT_LABELS[jointIndex]} target in radians`}
+                              aria-invalid={warning}
+                              onChange={(event) => changePoseJoint(jointIndex, Number(event.target.value))}
+                              className={`mt-1 w-full ${warning ? 'accent-amber-400' : 'accent-[#c6e86b]'}`}
+                            />
+                          </label>
+                        </Fragment>
                       );
                     })}
-                    <label className="block border-t border-white/10 pt-3">
+                    <label className={`block rounded-md border-t border-white/10 pt-3 ${
+                      selectedJointName === 'waist_yaw_joint' ? 'bg-[#c6e86b]/10 px-2' : ''
+                    }`}>
                       <span className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
                         <span>Waist yaw</span>
                         <output className="font-mono tabular-nums text-[#c6e86b]">
@@ -1923,6 +2243,10 @@ export default function ArmMotionPlanner({
                         </output>
                       </span>
                       <input
+                        ref={(element) => {
+                          if (element) jointControlRefs.current.set('waist_yaw_joint', element);
+                          else jointControlRefs.current.delete('waist_yaw_joint');
+                        }}
                         type="range"
                         min={G1_WAIST_YAW_LIMITS[0]}
                         max={G1_WAIST_YAW_LIMITS[1]}
@@ -1963,13 +2287,16 @@ export default function ArmMotionPlanner({
                             onClick={() => {
                               updateWorkspace(
                                 setWorkspace,
-                                (current) => applyDemoTiming(current),
+                                (current) => applyDefaultTiming(current),
                                 setMessage,
                               );
                               setCustomTransitionsEnabled(false);
-                              setMessage('Restored the live demo default transition timings.');
+                              setMessage('Restored smooth start-and-stop transition defaults.');
                             }}
-                            disabled={busy}
+                            disabled={busy || Boolean(workspace.source_recording)}
+                            title={workspace.source_recording
+                              ? 'Legacy recordings keep their captured transition timing.'
+                              : 'Restore smooth start-and-stop defaults.'}
                             className="rounded border border-white/15 px-2 py-1 text-[10px] text-slate-200 hover:bg-white/10 disabled:opacity-40"
                           >
                             Reset defaults
@@ -1999,10 +2326,172 @@ export default function ArmMotionPlanner({
                             }}
                             className="mt-1 w-full rounded border border-white/15 bg-[#182321] px-2 py-1.5 text-xs text-white"
                           >
-                            <option value="recorded_linear">Linear · live demo default</option>
+                            <option value="recorded_linear">Linear interpolation</option>
                             <option value="smoothstep">Smooth start and stop</option>
+                            {workspace.trajectory_profile === 'ruckig' && (
+                              <option value="ruckig">Ruckig naturalized</option>
+                            )}
                           </select>
                         </label>
+                        <div className="mb-3 rounded border border-white/10 bg-[#151e1c] p-2.5">
+                          <div className="mb-2 flex items-center justify-between gap-2">
+                            <div>
+                              <h4 className="text-xs font-semibold text-white">Naturalize movement</h4>
+                              <p className="text-[10px] text-slate-400">
+                                Local Ruckig trajectory; keyframes remain editable and unchanged.
+                              </p>
+                            </div>
+                            {workspace.trajectory_profile === 'ruckig' && (
+                              <span className="rounded bg-emerald-500/15 px-2 py-1 text-[9px] font-semibold text-emerald-200">
+                                Naturalized
+                              </span>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            {[
+                              ['max_velocity_rad_s', 'Max speed (rad/s)', 0.1, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, 0.1],
+                              ['max_acceleration_rad_s2', 'Max acceleration (rad/s²)', 0.1, 100, 0.1],
+                              ['max_jerk_rad_s3', 'Max jerk (rad/s³)', 0.1, 1000, 0.1],
+                              ['preview_sample_hz', 'Preview rate (Hz)', 5, 60, 1],
+                            ].map(([key, label, min, max, step]) => (
+                              <label key={key} className="text-[9px] text-slate-400">
+                                {label}
+                                <input
+                                  aria-label={label}
+                                  type="number"
+                                  min={min}
+                                  max={max}
+                                  step={step}
+                                  value={activeNaturalizationSettings[key]}
+                                  onChange={(event) => setNaturalizationSettings((current) => ({
+                                    ...current,
+                                    [key]: Number(event.target.value),
+                                  }))}
+                                  className="mt-1 w-full rounded border border-white/10 bg-[#0f1715] px-2 py-1.5 text-xs text-white"
+                                />
+                              </label>
+                            ))}
+                          </div>
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={naturalizeMotion}
+                              disabled={busy || Boolean(workspaceSafetyError) || !workspace.name.trim()}
+                              className="rounded bg-[#c6e86b] px-2.5 py-1.5 text-[10px] font-bold text-[#152010] disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                              {busy ? 'Processing…' : 'Naturalize movement'}
+                            </button>
+                            {workspace.trajectory_profile === 'ruckig' && (
+                              <button
+                                type="button"
+                                onClick={restoreOriginalMovement}
+                                disabled={busy}
+                                className="rounded border border-white/15 px-2.5 py-1.5 text-[10px] text-slate-200 hover:bg-white/10 disabled:opacity-40"
+                              >
+                                Restore original
+                              </button>
+                            )}
+                          </div>
+                          {!workspace.name.trim() && (
+                            <p className="mt-2 text-[9px] text-amber-100/80">Name this action before naturalizing it.</p>
+                          )}
+                          {workspace.trajectory_profile === 'ruckig' && (
+                            <p className="mt-2 text-[9px] leading-relaxed text-amber-100/80">
+                              Robot execution regenerates and revalidates the trajectory at 250 Hz. It remains subject to existing teacher approval and robot safety checks.
+                            </p>
+                          )}
+                        </div>
+                        <div className="mb-3 rounded border border-white/10 bg-[#151e1c] p-2.5">
+                          <h4 className="text-xs font-semibold text-white">Prompt to editable pose</h4>
+                          <p className="mt-1 text-[10px] leading-relaxed text-slate-400">
+                            Use explicit joint angles; unspecified joints keep their current values. Example: “set left elbow to 45 degrees and right shoulder pitch to 20 degrees”.
+                          </p>
+                          <textarea
+                            aria-label="Arm pose prompt"
+                            value={armPosePrompt}
+                            onChange={(event) => setArmPosePrompt(event.target.value)}
+                            rows={2}
+                            maxLength={500}
+                            placeholder="left elbow to 45 degrees and waist yaw to 10 degrees"
+                            className="mt-2 w-full resize-y rounded border border-white/10 bg-[#0f1715] px-2 py-1.5 text-xs text-white placeholder:text-slate-600"
+                          />
+                          <button
+                            type="button"
+                            onClick={generatePoseFromPrompt}
+                            disabled={busy || !armPosePrompt.trim() || workspace.keyframes.length >= ARM_MAX_KEYFRAMES}
+                            className="mt-2 rounded border border-white/15 px-2.5 py-1.5 text-[10px] font-semibold text-slate-200 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            Add generated pose
+                          </button>
+                          <p className="mt-1 text-[9px] text-slate-500">
+                            Deterministic angle parser only; collision, joint-limit, preview, and teacher approval checks still apply.
+                          </p>
+                        </div>
+                        <div className="mb-3 rounded border border-white/10 bg-[#151e1c] p-2.5">
+                          <div className="mb-2 flex items-center gap-2">
+                            <Video size={14} className="text-slate-300" />
+                            <div>
+                              <h4 className="text-xs font-semibold text-white">Video to arm motion</h4>
+                              <p className="text-[10px] text-slate-400">Record with this device or preview a video file.</p>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <label className="cursor-pointer rounded border border-white/15 px-2.5 py-1.5 text-[10px] text-slate-200 hover:bg-white/10">
+                              <Upload size={11} className="mr-1 inline" /> Choose video
+                              <input
+                                aria-label="Upload video for motion import"
+                                type="file"
+                                accept="video/*"
+                                className="sr-only"
+                                onChange={(event) => {
+                                  const file = event.target.files?.[0];
+                                  if (file) {
+                                    setVideoFile(file);
+                                    setVideoError('');
+                                  }
+                                  event.target.value = '';
+                                }}
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              onClick={isRecordingVideo ? stopVideoRecording : startVideoRecording}
+                              disabled={busy}
+                              className={`rounded px-2.5 py-1.5 text-[10px] font-semibold ${
+                                isRecordingVideo
+                                  ? 'bg-rose-500 text-white'
+                                  : 'border border-white/15 text-slate-200 hover:bg-white/10'
+                              } disabled:opacity-40`}
+                            >
+                              {isRecordingVideo ? 'Stop recording' : 'Record from camera'}
+                            </button>
+                          </div>
+                          {videoFile && (
+                            <div className="mt-2">
+                              <p className="mb-1 truncate text-[9px] text-slate-400">{videoFile.name}</p>
+                              {videoPreviewUrl && (
+                                <video
+                                  src={videoPreviewUrl}
+                                  controls
+                                  playsInline
+                                  className="max-h-48 w-full rounded bg-black"
+                                />
+                              )}
+                            </div>
+                          )}
+                          {videoError && <p role="alert" className="mt-2 text-[10px] text-rose-200">{videoError}</p>}
+                          <div role="status" className="mt-2 rounded border border-amber-300/20 bg-amber-400/5 p-2 text-[9px] leading-relaxed text-amber-100/80">
+                            Onboard video inference is disabled: GEM-X requires Python 3.10+ and PyTorch 2.10+, while its documented ARM64 runtime is not verified for JetPack 5.1.1/CUDA 11.4; SOMA Retargeter requires x86-64, Python 3.12, and CUDA 12+. The selected clip stays in this browser; no motion is fabricated or sent to another computer.
+                          </div>
+                          <button
+                            type="button"
+                            disabled
+                            title="Video inference is unavailable until an onboard-compatible runtime passes G1 testing."
+                            className="mt-2 rounded bg-slate-700 px-2.5 py-1.5 text-[10px] font-semibold text-slate-400"
+                          >
+                            Convert to editable motion · unavailable
+                          </button>
+                        </div>
                         <div className="space-y-2">
                           {workspace.transitions.map((transition, index) => {
                             const frame = workspace.keyframes[index];
@@ -2199,6 +2688,7 @@ export default function ArmMotionPlanner({
                     </div>
                   )}
                 </div>
+                )}
               </aside>
             )}
           </div>
@@ -2442,6 +2932,7 @@ export default function ArmMotionPlanner({
               const next = createDemoWorkspace('');
               setCustomTransitionsEnabled(false);
               setWorkspace(next);
+              setStartPoseWorkspaceId(next.id);
               setSelectedId(next.keyframes[0].id);
               setPlaybackTime(0);
               setPlaying(false);
@@ -2490,6 +2981,7 @@ export default function ArmMotionPlanner({
               targets={currentPreviewFrame.joints_rad}
               waistYaw={currentPreviewFrame.waist_yaw_rad ?? 0}
               onJointChange={dragJoint}
+              onJointSelect={selectJointControl}
             />
             <div className="absolute bottom-3 left-3 right-3 rounded-xl border border-white/10 bg-slate-950/80 p-3 text-white shadow-xl backdrop-blur-sm">
               <div className="flex items-center justify-between gap-3 text-xs">
@@ -2562,7 +3054,7 @@ export default function ArmMotionPlanner({
             </div>
           </div>
 
-          <aside className={`flex min-h-0 flex-col gap-3 overflow-y-auto border-t border-slate-200 bg-white p-3 lg:col-start-2 ${
+          <aside ref={jointControlsPanelRef} className={`flex min-h-0 flex-col gap-3 overflow-y-auto border-t border-slate-200 bg-white p-3 lg:col-start-2 ${
             fullPage ? 'lg:row-start-2' : 'lg:row-start-1'
           } lg:border-l lg:border-t-0 ${
             previewExpanded ? 'hidden' : ''
@@ -2600,24 +3092,7 @@ export default function ArmMotionPlanner({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-semibold text-slate-800">Arm joints</h3>
-                  <p className="text-[10px] text-slate-500">Targets in radians</p>
-                </div>
-                <div role="group" aria-label="Arm side" className="inline-flex rounded-md bg-slate-100 p-0.5">
-                  {['left', 'right'].map((side) => (
-                    <button
-                      key={side}
-                      type="button"
-                      aria-pressed={activeArmSide === side}
-                      onClick={() => setActiveArmSide(side)}
-                      className={`rounded px-2.5 py-1 text-xs font-semibold capitalize ${
-                        activeArmSide === side
-                          ? 'bg-white text-slate-900 shadow-sm'
-                          : 'text-slate-500 hover:text-slate-800'
-                      }`}
-                    >
-                      {side}
-                    </button>
-                  ))}
+                  <p className="text-[10px] text-slate-500">Both arms · targets in radians</p>
                 </div>
               </div>
               <div className="mt-2 flex flex-wrap gap-1.5 border-b border-slate-100 pb-2">
@@ -2653,7 +3128,7 @@ export default function ArmMotionPlanner({
                 </button>
               </div>
               <div className="mt-2 grid grid-cols-2 gap-2">
-                {activeArmJointIndexes.map((jointIndex) => {
+                {G1_ARM_JOINT_NAMES.map((jointName, jointIndex) => {
                   const label = JOINT_LABELS[jointIndex];
                   const shortLabel = label.replace(/^(left|right)\s+/i, '');
                   const [minimum, maximum] = G1_ARM_JOINT_LIMITS[jointIndex];
@@ -2662,51 +3137,63 @@ export default function ArmMotionPlanner({
                     safetyDiagnostics[safeSelectedIndex],
                   ).includes(jointIndex);
                   return (
-                    <label
-                      key={G1_ARM_JOINT_NAMES[jointIndex]}
-                      className={`min-w-0 rounded-md border p-2 text-[11px] font-medium ${
-                        jointHasWarning
-                          ? 'border-amber-300 bg-amber-50 text-amber-900'
-                          : 'border-slate-200 bg-slate-50 text-slate-700'
-                      }`}
-                    >
-                      <span className="flex items-center justify-between gap-1">
-                        <span className="truncate">{shortLabel}{jointHasWarning ? ' · check' : ''}</span>
+                    <Fragment key={jointName}>
+                      {jointIndex % 5 === 0 && (
+                        <h4 className="col-span-2 border-t border-slate-100 pt-2 text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                          {jointIndex === 0 ? 'Left arm' : 'Right arm'}
+                        </h4>
+                      )}
+                      <label
+                        className={`min-w-0 rounded-md border p-2 text-[11px] font-medium ${
+                          selectedJointName === jointName
+                            ? 'border-cyan-500 bg-cyan-50 text-slate-700'
+                            : jointHasWarning
+                              ? 'border-amber-300 bg-amber-50 text-amber-900'
+                              : 'border-slate-200 bg-slate-50 text-slate-700'
+                        }`}
+                      >
+                        <span className="flex items-center justify-between gap-1">
+                          <span className="truncate">{shortLabel}{jointHasWarning ? ' · check' : ''}</span>
+                          <input
+                            type="text" inputMode="decimal" min={minimum} max={maximum} step="0.01"
+                            aria-label={`${label} value in radians`}
+                            value={numericInputValue(
+                              `joint-${selectedFrame.id}-${jointIndex}`,
+                              value.toFixed(2),
+                            )}
+                            aria-invalid={jointHasWarning}
+                            onFocus={(event) => event.currentTarget.select()}
+                            onChange={(event) => setNumericDraft(
+                              `joint-${selectedFrame.id}-${jointIndex}`,
+                              event.target.value,
+                            )}
+                            onBlur={() => commitNumericDraft(
+                              `joint-${selectedFrame.id}-${jointIndex}`,
+                              (nextValue) => roundG1ArmJointPosition(jointIndex, nextValue),
+                              (nextValue) => changePoseJoint(jointIndex, nextValue),
+                            )}
+                            onKeyDown={(event) => handleNumericKeyDown(
+                              event,
+                              `joint-${selectedFrame.id}-${jointIndex}`,
+                            )}
+                            className={`w-14 rounded border bg-white px-1 py-0.5 text-right text-slate-900 ${
+                              jointHasWarning ? 'border-amber-500' : 'border-slate-300'
+                            }`}
+                          />
+                        </span>
                         <input
-                          type="text" inputMode="decimal" min={minimum} max={maximum} step="0.01"
-                          aria-label={`${label} value in radians`}
-                          value={numericInputValue(
-                            `joint-${selectedFrame.id}-${jointIndex}`,
-                            value.toFixed(2),
-                          )}
+                          ref={(element) => {
+                            if (element) jointControlRefs.current.set(jointName, element);
+                            else jointControlRefs.current.delete(jointName);
+                          }}
+                          type="range" min={minimum} max={maximum} step="0.01" value={value}
+                          aria-label={`${label} target in radians`}
                           aria-invalid={jointHasWarning}
-                          onFocus={(event) => event.currentTarget.select()}
-                          onChange={(event) => setNumericDraft(
-                            `joint-${selectedFrame.id}-${jointIndex}`,
-                            event.target.value,
-                          )}
-                          onBlur={() => commitNumericDraft(
-                            `joint-${selectedFrame.id}-${jointIndex}`,
-                            (nextValue) => roundG1ArmJointPosition(jointIndex, nextValue),
-                            (nextValue) => changePoseJoint(jointIndex, nextValue),
-                          )}
-                          onKeyDown={(event) => handleNumericKeyDown(
-                            event,
-                            `joint-${selectedFrame.id}-${jointIndex}`,
-                          )}
-                          className={`w-14 rounded border bg-white px-1 py-0.5 text-right text-slate-900 ${
-                            jointHasWarning ? 'border-amber-500' : 'border-slate-300'
-                          }`}
+                          onChange={(event) => changePoseJoint(jointIndex, Number(event.target.value))}
+                          className={`mt-1 w-full ${jointHasWarning ? 'accent-amber-700' : 'accent-cyan-700'}`}
                         />
-                      </span>
-                      <input
-                        type="range" min={minimum} max={maximum} step="0.01" value={value}
-                        aria-label={`${label} target in radians`}
-                        aria-invalid={jointHasWarning}
-                        onChange={(event) => changePoseJoint(jointIndex, Number(event.target.value))}
-                        className={`mt-1 w-full ${jointHasWarning ? 'accent-amber-700' : 'accent-cyan-700'}`}
-                      />
-                    </label>
+                      </label>
+                    </Fragment>
                   );
                 })}
               </div>
@@ -2721,7 +3208,7 @@ export default function ArmMotionPlanner({
                 diagnosticJointIndexes(safetyDiagnostics[safeSelectedIndex]).includes(10)
                   ? 'text-amber-900'
                   : 'text-slate-700'
-              }`}>
+            } ${selectedJointName === 'waist_yaw_joint' ? 'rounded border border-cyan-500 bg-cyan-50 p-2' : ''}`}>
                 <span className="flex items-center justify-between gap-2">
                   <span>Waist yaw{diagnosticJointIndexes(safetyDiagnostics[safeSelectedIndex]).includes(10) ? ' · check' : ''}</span>
                   <span className="text-[10px] font-normal text-slate-500">
@@ -2754,6 +3241,10 @@ export default function ArmMotionPlanner({
                   />
                 </span>
                 <input
+                  ref={(element) => {
+                    if (element) jointControlRefs.current.set('waist_yaw_joint', element);
+                    else jointControlRefs.current.delete('waist_yaw_joint');
+                  }}
                   type="range"
                   min={G1_WAIST_YAW_LIMITS[0]}
                   max={G1_WAIST_YAW_LIMITS[1]}
@@ -2791,7 +3282,7 @@ export default function ArmMotionPlanner({
                 </select>
               </label>
               <p className="mt-2 rounded-md border border-sky-200 bg-sky-50 p-2 text-xs font-medium text-sky-950">
-                Each pose holds for its configured time. The motion then returns to relaxed default and releases upper-body control.
+                The action starts from fixed default arm positions. Authored poses hold for their configured time before the motion returns to relaxed default and releases upper-body control.
               </p>
             </details>
           </aside>
@@ -2806,20 +3297,25 @@ export default function ArmMotionPlanner({
             <div className="flex flex-wrap items-center gap-1.5">
               <h2 className="mr-auto text-sm font-bold text-slate-900">Motion timeline</h2>
               <span className="mr-2 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-800">
-                {workspace.motion_type === 'pose' ? 'Pose' : 'Gesture'} · {workspace.keyframes.length}/{ARM_MAX_KEYFRAMES} targets
+                {userPoseCount <= 1 ? 'Pose' : 'Gesture'} · {userPoseCount}/{ARM_MAX_KEYFRAMES} targets
               </span>
-              <button type="button" onClick={() => addFrame(false)} disabled={workspace.keyframes.length >= ARM_MAX_KEYFRAMES} className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"><Plus size={14} /> Add pose</button>
-              <button type="button" onClick={() => addFrame(true)} disabled={workspace.keyframes.length >= ARM_MAX_KEYFRAMES} className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"><Copy size={13} /> Duplicate</button>
-              <button type="button" onClick={() => moveFrame(-1)} disabled={safeSelectedIndex === 0} aria-label="Move pose earlier" className="rounded-md border border-slate-300 bg-white p-1.5 text-slate-800 hover:bg-slate-100 disabled:opacity-40"><ArrowUp size={14} /></button>
-              <button type="button" onClick={() => moveFrame(1)} disabled={safeSelectedIndex === workspace.keyframes.length - 1} aria-label="Move pose later" className="rounded-md border border-slate-300 bg-white p-1.5 text-slate-800 hover:bg-slate-100 disabled:opacity-40"><ArrowDown size={14} /></button>
-              <button type="button" onClick={removeFrame} disabled={workspace.keyframes.length <= 1} className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-white px-2.5 py-1.5 text-xs text-rose-700 hover:bg-rose-50 disabled:opacity-40"><Trash2 size={13} /> Delete</button>
+              <button type="button" onClick={() => addFrame(false)} disabled={userPoseCount >= ARM_MAX_KEYFRAMES} className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"><Plus size={14} /> {isInitialStartPose ? 'Add first pose' : 'Add pose'}</button>
+              <button type="button" onClick={() => addFrame(true)} disabled={isInitialStartPose || userPoseCount >= ARM_MAX_KEYFRAMES} className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"><Copy size={13} /> Duplicate</button>
+              <button type="button" onClick={() => moveFrame(-1)} disabled={isInitialStartPose || safeSelectedIndex === 0} aria-label="Move pose earlier" className="rounded-md border border-slate-300 bg-white p-1.5 text-slate-800 hover:bg-slate-100 disabled:opacity-40"><ArrowUp size={14} /></button>
+              <button type="button" onClick={() => moveFrame(1)} disabled={isInitialStartPose || safeSelectedIndex === workspace.keyframes.length - 1} aria-label="Move pose later" className="rounded-md border border-slate-300 bg-white p-1.5 text-slate-800 hover:bg-slate-100 disabled:opacity-40"><ArrowDown size={14} /></button>
+              <button type="button" onClick={removeFrame} disabled={isInitialStartPose || workspace.keyframes.length <= 1} className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-white px-2.5 py-1.5 text-xs text-rose-700 hover:bg-rose-50 disabled:opacity-40"><Trash2 size={13} /> Delete</button>
             </div>
             <p className="mt-2 text-[11px] text-slate-600">
-              Set movement time on each transition segment; set pauses on poses. New motions use smooth acceleration and deceleration; Legacy actions retain linear timing, rounded up to the 250 Hz control tick during physical playback.
+              Set movement time on each transition segment; set pauses on poses. New motions default to smooth start and stop; Legacy recordings retain their captured timestamps with linear interpolation, rounded up to the 250 Hz control tick during physical playback.
               New transitions default to {ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND} rad/s. You can set a different peak speed up to {ARM_MAX_JOINT_SPEED_RAD_PER_SECOND} rad/s.
             </p>
             <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
-              {workspace.keyframes.map((frame, index) => {
+              {isInitialStartPose && (
+                <div className="min-w-56 rounded-lg border border-slate-200 bg-white p-3 text-xs text-slate-600">
+                  Pose 0 · Default robot start position · fixed, not editable
+                </div>
+              )}
+              {!isInitialStartPose && workspace.keyframes.map((frame, index) => {
                 const diagnostic = safetyDiagnostics[index];
                 const diagnosticText = describeFrameDiagnostics(diagnostic);
                 const hasFrameWarning = Boolean(diagnosticText);
@@ -2973,6 +3469,7 @@ export default function ArmMotionPlanner({
                   </Fragment>
                 );
               })}
+              {!isInitialStartPose && (
               <div className="min-w-56 rounded-lg border border-violet-200 bg-violet-50 p-2 text-xs">
                 <span className="block font-semibold text-violet-950">
                   {workspace.return_samples?.length
@@ -3063,6 +3560,7 @@ export default function ArmMotionPlanner({
                   Return is included in the approved test and preview.
                 </span>
               </div>
+              )}
             </div>
           </section>
         </div>

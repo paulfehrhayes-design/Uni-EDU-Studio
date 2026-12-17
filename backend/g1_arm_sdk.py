@@ -7,6 +7,23 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+if __package__:
+    from .motion_processing.trajectory import (
+        DEFAULT_MAX_ACCELERATION_RAD_PER_SECOND_SQUARED,
+        DEFAULT_MAX_JERK_RAD_PER_SECOND_CUBED,
+        DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+        MotionTrajectoryError,
+        generate_arm_trajectory,
+    )
+else:
+    from motion_processing.trajectory import (
+        DEFAULT_MAX_ACCELERATION_RAD_PER_SECOND_SQUARED,
+        DEFAULT_MAX_JERK_RAD_PER_SECOND_CUBED,
+        DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+        MotionTrajectoryError,
+        generate_arm_trajectory,
+    )
+
 
 ARM_JOINT_NAMES = (
     "left_shoulder_pitch_joint",
@@ -540,15 +557,73 @@ class G1ArmSdkController:
         profile: str = "smoothstep",
         on_tick: Callable[[Sequence[float]], None] | None = None,
         waist_yaw_rad: float | None = None,
+        max_velocity_rad_s: float = DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+        max_acceleration_rad_s2: float = DEFAULT_MAX_ACCELERATION_RAD_PER_SECOND_SQUARED,
+        max_jerk_rad_s3: float = DEFAULT_MAX_JERK_RAD_PER_SECOND_CUBED,
     ) -> float:
         checked_target = validate_arm_target(target)
         checked_waist_yaw = validate_waist_yaw_target(waist_yaw_rad)
-        if not isinstance(profile, str) or profile not in {"smoothstep", "recorded_linear"}:
+        if not isinstance(profile, str) or profile not in {"smoothstep", "recorded_linear", "ruckig"}:
             raise G1ArmSdkError("Arm trajectory profile is unsupported.")
         measured = self._measured_arm_positions()
         measured_waist_yaw = self.measured_waist_yaw() if checked_waist_yaw is not None else None
         if stop_requested():
             raise G1ArmSdkError("Legacy arm target test stopped by teacher.")
+        if profile == "ruckig":
+            start_positions = list(measured)
+            target_positions = list(checked_target)
+            if checked_waist_yaw is not None and measured_waist_yaw is not None:
+                start_positions.append(measured_waist_yaw)
+                target_positions.append(checked_waist_yaw)
+            try:
+                trajectory = generate_arm_trajectory(
+                    start_positions,
+                    target_positions,
+                    max_velocity_rad_s=min(float(max_velocity_rad_s), self._max_joint_speed),
+                    max_acceleration_rad_s2=max_acceleration_rad_s2,
+                    max_jerk_rad_s3=max_jerk_rad_s3,
+                    minimum_duration_seconds=max(
+                        self._control_period,
+                        float(duration_seconds or 0.0),
+                    ),
+                    sample_period_seconds=self._control_period,
+                )
+                previous_arm = tuple(measured)
+                previous_waist = measured_waist_yaw
+                for sample in trajectory["positions_rad"]:
+                    sample_arm = validate_arm_target_collision_free(sample[:10], sample[10] if len(sample) == 11 else None)
+                    sample_waist = sample[10] if len(sample) == 11 else None
+                    validate_arm_transition_collision_free(
+                        previous_arm,
+                        sample_arm,
+                        previous_waist,
+                        sample_waist,
+                    )
+                    previous_arm = sample_arm
+                    previous_waist = sample_waist
+                if (
+                    max(trajectory["peak_velocity_rad_s"], default=0.0) > max_velocity_rad_s + 0.01
+                    or max(trajectory["peak_acceleration_rad_s2"], default=0.0) > max_acceleration_rad_s2 + 0.05
+                    or max(trajectory["peak_jerk_rad_s3"], default=0.0) > max_jerk_rad_s3 + 0.5
+                ):
+                    raise G1ArmSdkError("Generated Ruckig trajectory exceeds a configured motion limit.")
+            except (MotionTrajectoryError, ValueError) as error:
+                raise G1ArmSdkError(str(error)) from error
+            samples = trajectory["positions_rad"][1:]
+            self._publish(measured, 1.0, measured_waist_yaw)
+            next_tick = self._monotonic()
+            for sample in samples:
+                next_tick += self._control_period
+                self._sleep(max(0.0, next_tick - self._monotonic()))
+                if stop_requested():
+                    raise G1ArmSdkError("Legacy arm target test stopped by teacher.")
+                self._measured_arm_positions()
+                positions = sample[:10]
+                sample_waist = sample[10] if len(sample) == 11 else None
+                self._publish(positions, 1.0, sample_waist)
+                if on_tick:
+                    on_tick(positions)
+            return len(samples) * self._control_period
         peak_speed_multiplier = 1.5 if profile == "smoothstep" else 1.0
         minimum_arm_duration = (
             max(abs(end - start) for start, end in zip(measured, checked_target))

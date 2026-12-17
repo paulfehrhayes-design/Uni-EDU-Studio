@@ -3,7 +3,7 @@ import {
   DEFAULT_ARM_POSE_RAD,
   G1_ARM_JOINT_NAMES,
   createArmMotionWorkspace,
-  defaultArmTransitionSeconds,
+  minimumArmTransitionSeconds,
 } from './g1ArmTrajectory.js';
 import {
   isG1ArmTransitionCollisionFree,
@@ -312,17 +312,19 @@ function makeWorkspace(recording, targets, mapping, flipped, sourceIndex) {
     const from = index === 0 ? DEFAULT_ARM_POSE_RAD : keyframes[index - 1].target_rad;
     const fromWaistYaw = index === 0 ? 0 : keyframes[index - 1].waist_yaw_rad ?? 0;
     const toWaistYaw = frame.waist_yaw_rad ?? 0;
+    const previousSampleTime = index === 0 ? 0 : selectedSamples[index - 1].time;
+    const recordedDuration = selectedSamples[index].time - previousSampleTime;
     return {
       id: `transition-${sourceIndex}-${direction}-${frame.id}`,
       from_keyframe_id: index === 0 ? null : keyframes[index - 1].id,
       to_keyframe_id: frame.id,
-      duration_seconds: defaultArmTransitionSeconds(
+      duration_seconds: Math.max(recordedDuration, minimumArmTransitionSeconds(
         from,
         frame.target_rad,
-        'smoothstep',
+        'recorded_linear',
         fromWaistYaw,
         toWaistYaw,
-      ),
+      )),
     };
   });
   const returnPathSamples = motionType === 'pose'
@@ -341,17 +343,23 @@ function makeWorkspace(recording, targets, mapping, flipped, sourceIndex) {
     : [];
   let previousReturnTarget = keyframes.at(-1).target_rad;
   let previousReturnWaistYaw = keyframes.at(-1).waist_yaw_rad ?? 0;
-  const returnSamples = selectedReturnSamples.map((sample) => {
+  let previousReturnSourceTime = actionSamples[0].time;
+  const returnSamples = selectedReturnSamples.map((sample, index) => {
     const waistYaw = sample.waist_yaw_rad ?? 0;
-    const transitionSeconds = defaultArmTransitionSeconds(
+    const nextSourceTime = sample.time;
+    const recordedDuration = index === 0
+      ? nextSourceTime - (previousReturnSourceTime + mapping.poseHoldSeconds)
+      : nextSourceTime - previousReturnSourceTime;
+    const transitionSeconds = Math.max(recordedDuration, minimumArmTransitionSeconds(
       previousReturnTarget,
       sample.target,
-      'smoothstep',
+      'recorded_linear',
       previousReturnWaistYaw,
       waistYaw,
-    );
+    ));
     previousReturnTarget = sample.target;
     previousReturnWaistYaw = waistYaw;
+    previousReturnSourceTime = nextSourceTime;
     return {
       id: `release-${sourceIndex}-${direction}-${sample.source_index + 1}`,
       target_rad: sample.target,
@@ -361,10 +369,10 @@ function makeWorkspace(recording, targets, mapping, flipped, sourceIndex) {
   });
   const lastFrame = keyframes.at(-1);
   const finalWaistYaw = returnSamples.at(-1)?.waist_yaw_rad ?? lastFrame.waist_yaw_rad ?? 0;
-  const returnTransitionSeconds = defaultArmTransitionSeconds(
+  const returnTransitionSeconds = minimumArmTransitionSeconds(
     returnSamples.at(-1)?.target_rad ?? lastFrame.target_rad,
     DEFAULT_ARM_POSE_RAD,
-    'smoothstep',
+    'recorded_linear',
     finalWaistYaw,
     0,
   );
@@ -376,7 +384,7 @@ function makeWorkspace(recording, targets, mapping, flipped, sourceIndex) {
       id: `legacy-${createId(action)}-${direction}`,
       label: `Legacy recording · ${recording.name}${flipped ? ' · flipped' : ''}`,
     },
-    trajectory_profile: 'smoothstep',
+    trajectory_profile: 'recorded_linear',
     motion_type: motionType,
     keyframes,
     transitions,

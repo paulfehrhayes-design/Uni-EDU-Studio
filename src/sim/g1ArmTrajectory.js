@@ -22,14 +22,41 @@ export const ARM_MAX_KEYFRAMES = 128;
 export const ARM_TRAJECTORY_PROFILES = Object.freeze(['smoothstep', 'recorded_linear']);
 
 function peakSpeedMultiplier(profile) {
-  if (profile === 'smoothstep') return 1.5;
-  if (profile === 'recorded_linear') return 1;
+  if (profile === 'smoothstep' || profile === 'ruckig') return 1.5;
+  if (profile === 'recorded_linear' || profile === 'ruckig') return 1;
   throw new Error('Arm trajectory profile is unsupported.');
 }
 
-function interpolateProgress(progress, profile) {
+export function armMotionInterpolationProgress(progress, profile) {
   if (profile === 'recorded_linear') return progress;
   return progress * progress * (3 - 2 * progress);
+}
+
+function interpolateProgress(progress, profile) {
+  return armMotionInterpolationProgress(progress, profile);
+}
+
+function getNaturalizedSample(workspace, segmentId, elapsedSeconds) {
+  const segment = workspace.naturalization?.segments?.find((item) => item.id === segmentId);
+  if (!segment || !Array.isArray(segment.time_seconds) || !Array.isArray(segment.positions_rad)) {
+    return null;
+  }
+  const { time_seconds: times, positions_rad: samples } = segment;
+  let low = 0;
+  let high = times.length - 1;
+  const time = Math.max(0, Math.min(elapsedSeconds, segment.duration_seconds));
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (times[middle] < time) low = middle + 1;
+    else high = middle;
+  }
+  const next = low;
+  const previous = Math.max(0, next - 1);
+  const span = times[next] - times[previous];
+  const progress = span > 0 ? (time - times[previous]) / span : 1;
+  return samples[previous].map((position, index) => (
+    position + (samples[next][index] - position) * progress
+  ));
 }
 
 export const G1_ARM_JOINT_NAMES = Object.freeze([
@@ -112,6 +139,90 @@ export function minimumArmTransitionSeconds(
   );
 }
 
+function maximumProgressStep(steps, profile) {
+  if (profile === 'recorded_linear') return 1 / steps;
+  const indexes = new Set([
+    Math.max(1, Math.floor(steps / 2)),
+    Math.max(1, Math.ceil(steps / 2)),
+  ]);
+  return Math.max(...[...indexes].map((index) => (
+    interpolateProgress(index / steps, profile)
+    - interpolateProgress((index - 1) / steps, profile)
+  )));
+}
+
+export function armTransitionPeakSpeedForDuration(
+  from,
+  to,
+  duration,
+  profile = 'recorded_linear',
+  fromWaistYawRad = 0,
+  toWaistYawRad = 0,
+) {
+  if (!Number.isFinite(duration) || duration <= 0) {
+    throw new Error('Arm transition duration must be positive.');
+  }
+  const steps = Math.max(
+    1,
+    Math.ceil(duration / ARM_CONTROL_PERIOD_SECONDS - 1e-9),
+  );
+  return maximumArmMotionDelta(from, to, fromWaistYawRad, toWaistYawRad)
+    * maximumProgressStep(steps, profile)
+    / ARM_CONTROL_PERIOD_SECONDS;
+}
+
+function durationForMaximumDeltaAtSpeed(
+  maximumDelta,
+  speed,
+  profile,
+  minimumDuration = 0,
+) {
+  const idealDuration = Math.max(
+    ARM_CONTROL_PERIOD_SECONDS,
+    minimumDuration,
+    (maximumDelta * peakSpeedMultiplier(profile)) / speed,
+  );
+  if (idealDuration > 3600) {
+    throw new Error('That speed would require a transition longer than 3600 seconds.');
+  }
+  const idealSteps = Math.max(
+    1,
+    Math.ceil(idealDuration / ARM_CONTROL_PERIOD_SECONDS - 1e-9),
+  );
+  const minimumSteps = Math.max(
+    1,
+    Math.ceil(minimumDuration / ARM_CONTROL_PERIOD_SECONDS - 1e-9),
+  );
+  let best = null;
+  const firstCandidate = Math.max(minimumSteps, idealSteps - 3);
+  const lastCandidate = Math.min(
+    Math.floor(3600 / ARM_CONTROL_PERIOD_SECONDS),
+    idealSteps + 3,
+  );
+  for (let steps = firstCandidate; steps <= lastCandidate; steps += 1) {
+    const peakSpeed = maximumDelta
+      * maximumProgressStep(steps, profile)
+      / ARM_CONTROL_PERIOD_SECONDS;
+    if (
+      peakSpeed <= speed + 1e-9
+      && (!best || peakSpeed > best.peakSpeed + 1e-9
+        || (Math.abs(peakSpeed - best.peakSpeed) <= 1e-9 && steps < best.steps))
+    ) {
+      best = { steps, peakSpeed };
+    }
+  }
+  for (let steps = lastCandidate + 1; !best; steps += 1) {
+    if (steps * ARM_CONTROL_PERIOD_SECONDS > 3600) {
+      throw new Error('That speed would require a transition longer than 3600 seconds.');
+    }
+    const peakSpeed = maximumDelta
+      * maximumProgressStep(steps, profile)
+      / ARM_CONTROL_PERIOD_SECONDS;
+    if (peakSpeed <= speed + 1e-9) best = { steps, peakSpeed };
+  }
+  return best.steps * ARM_CONTROL_PERIOD_SECONDS;
+}
+
 export function maximumArmJointDelta(from, to) {
   if (!isValidTarget(from) || !isValidTarget(to)) {
     throw new Error('Both arm poses must contain ten joint angles within the G1 limits.');
@@ -126,10 +237,13 @@ export function defaultArmTransitionSeconds(
   fromWaistYawRad = 0,
   toWaistYawRad = 0,
 ) {
-  return Math.max(
-    ARM_CONTROL_PERIOD_SECONDS,
-    (maximumArmMotionDelta(from, to, fromWaistYawRad, toWaistYawRad) * peakSpeedMultiplier(profile))
-      / ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+  return armTransitionDurationForSpeed(
+    from,
+    to,
+    ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+    profile,
+    fromWaistYawRad,
+    toWaistYawRad,
   );
 }
 
@@ -144,14 +258,11 @@ export function armTransitionDurationForSpeed(
   if (!Number.isFinite(speed) || speed <= 0 || speed > ARM_MAX_JOINT_SPEED_RAD_PER_SECOND) {
     throw new Error(`Arm transition speed must be above 0 and no greater than ${ARM_MAX_JOINT_SPEED_RAD_PER_SECOND} rad/s.`);
   }
-  const duration = Math.max(
-    ARM_CONTROL_PERIOD_SECONDS,
-    (maximumArmMotionDelta(from, to, fromWaistYawRad, toWaistYawRad) * peakSpeedMultiplier(profile)) / speed,
+  return durationForMaximumDeltaAtSpeed(
+    maximumArmMotionDelta(from, to, fromWaistYawRad, toWaistYawRad),
+    speed,
+    profile,
   );
-  if (duration > 3600) {
-    throw new Error('That speed would require a transition longer than 3600 seconds.');
-  }
-  return duration;
 }
 
 export function armTransitionSpeedForDuration(
@@ -165,13 +276,48 @@ export function armTransitionSpeedForDuration(
   if (!Number.isFinite(duration) || duration <= 0) {
     throw new Error('Arm transition duration must be positive.');
   }
-  const maximumJointDelta = maximumArmMotionDelta(from, to, fromWaistYawRad, toWaistYawRad);
-  return maximumJointDelta === 0
-    ? 0
-    : Math.min(
-      ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
-      (maximumJointDelta * peakSpeedMultiplier(profile)) / duration,
-    );
+  return armTransitionPeakSpeedForDuration(
+    from,
+    to,
+    duration,
+    profile,
+    fromWaistYawRad,
+    toWaistYawRad,
+  );
+}
+
+export function armMotionPlaybackTransitionSeconds(
+  plannedDuration,
+  maximumJointDelta,
+  speedRadS = null,
+  useRecordedTiming = false,
+  profile = 'smoothstep',
+) {
+  if (
+    !Number.isFinite(plannedDuration)
+    || plannedDuration < 0
+    || !Number.isFinite(maximumJointDelta)
+    || maximumJointDelta < 0
+    || (speedRadS !== null && (!Number.isFinite(speedRadS) || speedRadS <= 0))
+  ) {
+    throw new Error('Arm playback timing values must be finite and non-negative, with an optional positive speed.');
+  }
+  if (useRecordedTiming || speedRadS === null) {
+    return Math.ceil(
+      Math.max(ARM_CONTROL_PERIOD_SECONDS, plannedDuration) / ARM_CONTROL_PERIOD_SECONDS - 1e-9,
+    ) * ARM_CONTROL_PERIOD_SECONDS;
+  }
+  const boundedSpeed = Math.min(speedRadS, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND);
+  const minimumDuration = Math.max(
+    ARM_CONTROL_PERIOD_SECONDS,
+    plannedDuration * ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND / boundedSpeed,
+  );
+  return durationForMaximumDeltaAtSpeed(
+    maximumJointDelta,
+    boundedSpeed,
+    profile,
+    minimumDuration,
+  );
 }
 
 export function retimeArmTransitionAtConstantSpeed(
@@ -190,14 +336,14 @@ export function retimeArmTransitionAtConstantSpeed(
       || !isValidTarget(nextFrom) || !isValidTarget(nextTo)) {
     throw new Error('Arm transition poses must contain valid joint angles.');
   }
-  const previousSpeed = armTransitionSpeedForDuration(
+  const previousSpeed = Math.min(ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, armTransitionSpeedForDuration(
     previousFrom,
     previousTo,
     previousDuration,
     profile,
     previousFromWaistYawRad,
     previousToWaistYawRad,
-  );
+  ));
   return armTransitionDurationForSpeed(
     nextFrom,
     nextTo,
@@ -295,6 +441,25 @@ export function getArmMotionFrameAtTime(workspace, time) {
     for (const transition of timeline.return_transitions) {
       if (playbackTime <= transition.end_time_seconds + 1e-9) {
         const duration = transition.duration_seconds;
+        const segmentPositions = workspace.trajectory_profile === 'ruckig'
+          ? getNaturalizedSample(
+            workspace,
+            transition.id,
+            playbackTime - transition.start_time_seconds,
+          )
+          : null;
+        if (segmentPositions) {
+          return {
+            time: playbackTime,
+            joints_rad: segmentPositions.slice(0, G1_ARM_JOINT_NAMES.length),
+            ...(hasWaist ? { waist_yaw_rad: segmentPositions[G1_ARM_JOINT_NAMES.length] } : {}),
+            keyframe_id: null,
+            transition_id: transition.id,
+            kind: 'return',
+            is_keyframe: false,
+            editable: false,
+          };
+        }
         const progress = duration > 0
           ? Math.max(0, Math.min(
             1,
@@ -326,6 +491,25 @@ export function getArmMotionFrameAtTime(workspace, time) {
       (playbackTime - timeline.return_transition.start_time_seconds)
         / timeline.return_transition.duration_seconds,
     ));
+    const segmentPositions = workspace.trajectory_profile === 'ruckig'
+      ? getNaturalizedSample(
+        workspace,
+        'return_to_start',
+        playbackTime - timeline.return_transition.start_time_seconds,
+      )
+      : null;
+    if (segmentPositions) {
+      return {
+        time: playbackTime,
+        joints_rad: segmentPositions.slice(0, G1_ARM_JOINT_NAMES.length),
+        ...(hasWaist ? { waist_yaw_rad: segmentPositions[G1_ARM_JOINT_NAMES.length] } : {}),
+        keyframe_id: null,
+        transition_id: null,
+        kind: 'return',
+        is_keyframe: false,
+        editable: false,
+      };
+    }
     const amount = interpolateProgress(progress, workspace.trajectory_profile || 'smoothstep');
     return {
       time: playbackTime,
@@ -357,6 +541,24 @@ export function getArmMotionFrameAtTime(workspace, time) {
       const progress = duration > 0
         ? Math.max(0, Math.min(1, (playbackTime - transition.start_time_seconds) / duration))
         : 1;
+      const segmentPositions = workspace.trajectory_profile === 'ruckig'
+        ? getNaturalizedSample(
+          workspace,
+          transition.id,
+          playbackTime - transition.start_time_seconds,
+        )
+        : null;
+      if (segmentPositions) {
+        return {
+          time: playbackTime,
+          joints_rad: segmentPositions.slice(0, G1_ARM_JOINT_NAMES.length),
+          ...(hasWaist ? { waist_yaw_rad: segmentPositions[G1_ARM_JOINT_NAMES.length] } : {}),
+          keyframe_id: frame.id,
+          transition_id: transition.id,
+          kind: 'transition',
+          is_keyframe: progress >= 1 - 1e-9,
+        };
+      }
       const amount = interpolateProgress(progress, workspace.trajectory_profile || 'smoothstep');
       const isKeyframe = amount >= 1 - 1e-9;
       return {
@@ -572,6 +774,28 @@ export function validateArmMotionWorkspace(workspace) {
   }
   if (!Array.isArray(workspace.transitions) || workspace.transitions.length !== workspace.keyframes.length) {
     throw new Error('Arm motion requires one incoming transition for every pose.');
+  }
+  if (trajectoryProfile === 'ruckig') {
+    const segments = workspace.naturalization?.segments;
+    const expectedSegmentIds = new Set([
+      ...workspace.transitions.map((transition) => transition.id),
+      ...(workspace.return_samples || []).map((sample) => sample.id),
+      'return_to_start',
+    ]);
+    if (!Array.isArray(segments)
+        || segments.length !== expectedSegmentIds.size
+        || segments.some((segment) => (
+          !expectedSegmentIds.has(segment.id)
+          || !Array.isArray(segment.time_seconds)
+          || !Array.isArray(segment.positions_rad)
+          || segment.time_seconds.length < 2
+          || segment.time_seconds.length !== segment.positions_rad.length
+          || segment.positions_rad.some((sample) => !Array.isArray(sample)
+            || sample.length !== G1_ARM_JOINT_NAMES.length + 1
+            || sample.some((position) => !Number.isFinite(position)))
+        ))) {
+      throw new Error('Naturalized Ruckig trajectory samples are missing or invalid.');
+    }
   }
   let previousTarget = DEFAULT_ARM_POSE_RAD;
   let previousWaistYawRad = 0;
@@ -859,6 +1083,28 @@ export function buildArmMotionFrames(workspace, { allowUnsafePreview = false } =
 
   const hasWaist = workspaceUsesWaist(workspace);
   const appendTransition = (target, targetWaistYawRad, duration, keyframeId, transitionId, kind) => {
+    const naturalizedSegment = workspace.trajectory_profile === 'ruckig'
+      ? workspace.naturalization?.segments?.find((segment) => segment.id === transitionId)
+      : null;
+    if (naturalizedSegment) {
+      naturalizedSegment.time_seconds.slice(1).forEach((elapsed, index) => {
+        const positions = naturalizedSegment.positions_rad[index + 1];
+        frames.push({
+          time: Number((time + elapsed).toFixed(4)),
+          joints_rad: positions.slice(0, G1_ARM_JOINT_NAMES.length),
+          ...(hasWaist ? { waist_yaw_rad: positions[G1_ARM_JOINT_NAMES.length] } : {}),
+          keyframe_id: keyframeId,
+          transition_id: transitionId,
+          kind,
+          editable: index === naturalizedSegment.positions_rad.length - 2,
+          is_keyframe: index === naturalizedSegment.positions_rad.length - 2,
+        });
+      });
+      time += duration;
+      previousTarget = [...target];
+      previousWaistYawRad = targetWaistYawRad;
+      return;
+    }
     const steps = Math.max(1, Math.ceil(duration * samplesPerSecond));
     for (let step = 1; step <= steps; step += 1) {
       const progress = step / steps;
@@ -919,27 +1165,38 @@ export function buildArmMotionFrames(workspace, { allowUnsafePreview = false } =
     );
   }
   const returnTransition = timeline.return_transition;
-  const steps = Math.max(1, Math.ceil(
-    returnTransition.duration_seconds * samplesPerSecond,
-  ));
-  for (let step = 1; step <= steps; step += 1) {
-    const progress = step / steps;
-    const amount = interpolateProgress(progress, workspace.trajectory_profile || 'smoothstep');
-    frames.push({
-      time: Number((
-        returnTransition.start_time_seconds
-        + returnTransition.duration_seconds * progress
-      ).toFixed(4)),
-      joints_rad: previousTarget.map((position, index) => (
-        position + (DEFAULT_ARM_POSE_RAD[index] - position) * amount
-      )),
-      ...(hasWaist ? { waist_yaw_rad: previousWaistYawRad * (1 - amount) } : {}),
-      keyframe_id: null,
-      transition_id: null,
-      kind: 'return',
-      editable: false,
-      is_keyframe: false,
-    });
+  if (workspace.trajectory_profile === 'ruckig') {
+    appendTransition(
+      DEFAULT_ARM_POSE_RAD,
+      0,
+      returnTransition.duration_seconds,
+      null,
+      'return_to_start',
+      'return',
+    );
+  } else {
+    const steps = Math.max(1, Math.ceil(
+      returnTransition.duration_seconds * samplesPerSecond,
+    ));
+    for (let step = 1; step <= steps; step += 1) {
+      const progress = step / steps;
+      const amount = interpolateProgress(progress, workspace.trajectory_profile || 'smoothstep');
+      frames.push({
+        time: Number((
+          returnTransition.start_time_seconds
+          + returnTransition.duration_seconds * progress
+        ).toFixed(4)),
+        joints_rad: previousTarget.map((position, index) => (
+          position + (DEFAULT_ARM_POSE_RAD[index] - position) * amount
+        )),
+        ...(hasWaist ? { waist_yaw_rad: previousWaistYawRad * (1 - amount) } : {}),
+        keyframe_id: null,
+        transition_id: null,
+        kind: 'return',
+        editable: false,
+        is_keyframe: false,
+      });
+    }
   }
   return frames;
 }

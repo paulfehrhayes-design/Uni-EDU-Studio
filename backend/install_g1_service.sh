@@ -46,6 +46,51 @@ CYCLONEDDS_HOME="$HOME/cyclonedds/install" "$PYTHON" -c \
 echo "Installing backend dependencies"
 "$PYTHON" -m pip install -r "$PROJECT_DIR/backend/requirements.txt"
 
+MOTION_RUNTIME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/uni-edu-studio/motion"
+MOTION_BUILD_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/uni-edu-studio/ruckig-build"
+RUCKIG_WORKER_READY=0
+RUCKIG_DISK_KB="$(df -Pk "$HOME" | awk 'NR == 2 {print $4}')"
+RUCKIG_RAM_KB="$(awk '/MemAvailable:/ {print $2; exit}' /proc/meminfo)"
+if [[ -z "$RUCKIG_DISK_KB" || "$RUCKIG_DISK_KB" -lt 524288 ||
+      -z "$RUCKIG_RAM_KB" || "$RUCKIG_RAM_KB" -lt 786432 ]]; then
+  echo "WARNING: Ruckig build skipped; at least 512 MiB free disk and 768 MiB available RAM are required." >&2
+elif ! command -v cmake >/dev/null 2>&1 || ! command -v c++ >/dev/null 2>&1; then
+  echo "CMake/C++ compiler missing; requesting only the build tools (no Python/CUDA/JetPack changes)."
+  if sudo -A apt-get update &&
+     sudo -A apt-get install -y cmake g++; then
+    echo "C++ build tools installed."
+  else
+    echo "WARNING: Could not install CMake/C++ build tools; Ruckig naturalization will remain unavailable." >&2
+  fi
+fi
+
+RUCKIG_CXX_COMPILER="${CXX:-}"
+if [[ -z "$RUCKIG_CXX_COMPILER" ]]; then
+  for candidate in g++-13 g++-12 g++-11 g++-10 clang++-16 clang++-15 clang++-14 c++; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      RUCKIG_CXX_COMPILER="$(command -v "$candidate")"
+      break
+    fi
+  done
+fi
+
+if [[ "$RUCKIG_WORKER_READY" == "0" ]] &&
+   command -v cmake >/dev/null 2>&1 && command -v c++ >/dev/null 2>&1 &&
+   [[ -n "$RUCKIG_CXX_COMPILER" ]] &&
+   [[ -n "$RUCKIG_DISK_KB" && "$RUCKIG_DISK_KB" -ge 524288 &&
+      -n "$RUCKIG_RAM_KB" && "$RUCKIG_RAM_KB" -ge 786432 ]]; then
+  echo "Building vendored, local Ruckig trajectory worker."
+  if cmake -S "$PROJECT_DIR/backend/motion_processing" -B "$MOTION_BUILD_DIR" \
+       -DCMAKE_BUILD_TYPE=Release \
+       -DCMAKE_CXX_COMPILER="$RUCKIG_CXX_COMPILER" &&
+     cmake --build "$MOTION_BUILD_DIR" --target arm_motion_ruckig -j1 &&
+     cmake --install "$MOTION_BUILD_DIR" --prefix "$MOTION_RUNTIME_DIR"; then
+    RUCKIG_WORKER_READY=1
+  else
+    echo "WARNING: The onboard toolchain could not build the Ruckig worker; motion naturalization is disabled." >&2
+  fi
+fi
+
 mkdir -p "$LIDAR_CONFIG_DIR"
 FRONTEND_DEPENDENCIES_SIGNATURE="$(
   sha256sum "$PROJECT_DIR/package.json" "$PROJECT_DIR/package-lock.json" \
@@ -86,6 +131,7 @@ Environment=CYCLONEDDS_HOME=$HOME/cyclonedds/install
 Environment=UNITREE_DOMAIN_ID=0
 Environment=UNITREE_INTERFACE=$UNITREE_INTERFACE
 Environment=UNI_EDU_PORT=5179
+$(if [[ "$RUCKIG_WORKER_READY" == "1" ]]; then printf 'Environment=UNI_EDU_RUCKIG_WORKER=%s/bin/arm_motion_ruckig\n' "$MOTION_RUNTIME_DIR"; fi)
 ExecStart=$PYTHON $PROJECT_DIR/backend/server.py
 Restart=on-failure
 RestartSec=3

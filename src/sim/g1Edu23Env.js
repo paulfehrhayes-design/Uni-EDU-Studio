@@ -16,9 +16,10 @@ import {
 } from './g1Commands.js';
 import { getG1GaitEnvelope, getG1GaitJointTargets } from './g1Gait.js';
 import {
-  ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
-  ARM_MAX_JOINT_SPEED_RAD_PER_SECOND,
   ARM_SDK_TARGET_RATE_HZ,
+  armMotionInterpolationProgress,
+  armMotionPlaybackTransitionSeconds,
+  defaultArmTransitionSeconds,
   DEFAULT_ARM_POSE_RAD,
   G1_ARM_JOINT_NAMES,
 } from './g1ArmTrajectory.js';
@@ -591,15 +592,24 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     addFrame();
   };
 
-  const animateArmTargets = (targets, label, summary, durationSeconds = 0.8, frameCount = 24) => {
-    const starts = Object.fromEntries(ANIMATED_ARM_JOINTS.map((joint) => [
+  const animateArmTargets = (
+    targets,
+    label,
+    summary,
+    durationSeconds = 0.8,
+    frameCount = 24,
+    trajectoryProfile = 'smoothstep',
+  ) => {
+    const joints = Object.keys(targets);
+    const starts = Object.fromEntries(joints.map((joint) => [
       joint,
       poseTargets[joint] ?? jointState[joint] ?? 0,
     ]));
     animateAction(frameCount, (progress) => {
-      ANIMATED_ARM_JOINTS.forEach((joint) => {
+      joints.forEach((joint) => {
         const end = targets[joint] ?? 0;
-        poseTargets[joint] = starts[joint] + (end - starts[joint]) * progress;
+        const amount = armMotionInterpolationProgress(progress, trajectoryProfile);
+        poseTargets[joint] = starts[joint] + (end - starts[joint]) * amount;
       });
     }, label, summary, durationSeconds);
   };
@@ -607,7 +617,7 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
   const animatePublishedArmMotion = (
     motion,
     {
-      speedRadS = ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+      speedRadS = null,
       holdSecondsOverride = null,
       runForSeconds = null,
       finishAfterSeconds = null,
@@ -623,9 +633,55 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     const transitions = Array.isArray(workspace.transitions)
       ? workspace.transitions
       : workspace.keyframes.map((frame) => ({ duration_seconds: frame.transition_seconds }));
+    const usesRecordedTiming = workspace.trajectory_profile === 'recorded_linear'
+      && Boolean(workspace.source_recording);
+    const transitionDurations = workspace.keyframes.map((frame, index) => {
+      const from = index === 0
+        ? DEFAULT_ARM_POSE_RAD
+        : workspace.keyframes[index - 1].target_rad;
+      const fromWaistYawRad = index === 0
+        ? 0
+        : workspace.keyframes[index - 1].waist_yaw_rad ?? 0;
+      const toWaistYawRad = frame.waist_yaw_rad ?? 0;
+      const maximumJointDelta = Math.max(
+        ...frame.target_rad.map((position, jointIndex) => Math.abs(position - from[jointIndex])),
+        Math.abs(toWaistYawRad - fromWaistYawRad),
+      );
+      return armMotionPlaybackTransitionSeconds(
+        transitions[index].duration_seconds,
+        maximumJointDelta,
+        speedRadS,
+        usesRecordedTiming,
+        workspace.trajectory_profile,
+      );
+    });
+    const returnSamples = Array.isArray(workspace.return_samples) ? workspace.return_samples : [];
+    const hasWaist = workspace.keyframes.some((frame) => Number.isFinite(frame.waist_yaw_rad))
+      || returnSamples.some((sample) => Number.isFinite(sample.waist_yaw_rad));
+    let returnFromTarget = workspace.keyframes.at(-1)?.target_rad || DEFAULT_ARM_POSE_RAD;
+    let returnFromWaistYawRad = workspace.keyframes.at(-1)?.waist_yaw_rad ?? 0;
+    const returnSampleDurations = returnSamples.map((sample) => {
+      const sampleWaistYawRad = sample.waist_yaw_rad ?? 0;
+      const maximumJointDelta = Math.max(
+        ...sample.target_rad.map((position, jointIndex) => (
+          Math.abs(position - returnFromTarget[jointIndex])
+        )),
+        Math.abs(sampleWaistYawRad - returnFromWaistYawRad),
+      );
+      const duration = armMotionPlaybackTransitionSeconds(
+        sample.transition_seconds,
+        maximumJointDelta,
+        speedRadS,
+        usesRecordedTiming,
+        workspace.trajectory_profile,
+      );
+      returnFromTarget = sample.target_rad;
+      returnFromWaistYawRad = sampleWaistYawRad;
+      return duration;
+    });
     const cycleDuration = workspace.keyframes.reduce(
       (total, frame, index) => total
-        + transitions[index].duration_seconds * ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND / speedRadS
+        + transitionDurations[index]
         + frame.hold_seconds,
       0,
     );
@@ -638,11 +694,13 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     );
     let elapsed = 0;
     let previousTarget = [...DEFAULT_ARM_POSE_RAD];
-    const animateTransition = (target, seconds, label) => {
+    let previousWaistYawRad = 0;
+    const animateTransition = (target, seconds, label, waistYawRad = 0) => {
       const jointTargets = Object.fromEntries(ANIMATED_ARM_JOINTS.map((joint, index) => [
         joint,
         target[index] * RADIANS_TO_DEGREES,
       ]));
+      if (hasWaist) jointTargets.waist_yaw_joint = waistYawRad * RADIANS_TO_DEGREES;
       const frameCount = Math.max(1, Math.ceil(seconds * 30 * sampleScale));
       animateArmTargets(
         jointTargets,
@@ -652,6 +710,7 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
           : 'Previewing the same approved Legacy target sequence used by the physical motion.',
         seconds,
         frameCount,
+        workspace.trajectory_profile,
       );
     };
     const holdPose = (seconds, label) => {
@@ -667,6 +726,7 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
     };
 
     let cycleCount = 0;
+    let lastCycleCompleted = true;
     while (
       (repeatCount === null || cycleCount < repeatCount)
       && !(finishAfterSeconds !== null && elapsed >= finishAfterSeconds)
@@ -675,32 +735,40 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
       let cycleCompleted = true;
       for (const [index, frame] of workspace.keyframes.entries()) {
         const target = frame.target_rad;
-        const delta = Math.max(...target.map((position, jointIndex) => (
-          Math.abs(position - previousTarget[jointIndex])
-        )));
-        const transitionSeconds = Math.max(
-          1 / ARM_SDK_TARGET_RATE_HZ,
-          delta / Math.min(speedRadS, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND),
-          transitions[index].duration_seconds
-            * ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND / speedRadS,
-        );
+        const transitionSeconds = transitionDurations[index];
         if (runForSeconds !== null && elapsed >= runForSeconds) {
           cycleCompleted = false;
           break;
         }
         if (runForSeconds !== null && elapsed + transitionSeconds > runForSeconds) {
           const partial = (runForSeconds - elapsed) / transitionSeconds;
+          const amount = armMotionInterpolationProgress(partial, workspace.trajectory_profile);
           const partialTarget = previousTarget.map((position, jointIndex) => (
-            position + (target[jointIndex] - position) * partial
+            position + (target[jointIndex] - position) * amount
           ));
-          animateTransition(partialTarget, runForSeconds - elapsed, `${motion.name} · partial gesture`);
+          const targetWaistYawRad = frame.waist_yaw_rad ?? previousWaistYawRad;
+          const partialWaistYawRad = previousWaistYawRad
+            + (targetWaistYawRad - previousWaistYawRad) * amount;
+          animateTransition(
+            partialTarget,
+            runForSeconds - elapsed,
+            `${motion.name} · partial gesture`,
+            partialWaistYawRad,
+          );
           previousTarget = partialTarget;
+          previousWaistYawRad = partialWaistYawRad;
           elapsed = runForSeconds;
           cycleCompleted = false;
           break;
         }
-        animateTransition(target, transitionSeconds, `${motion.name} · pose ${index + 1}`);
+        animateTransition(
+          target,
+          transitionSeconds,
+          `${motion.name} · pose ${index + 1}`,
+          frame.waist_yaw_rad ?? previousWaistYawRad,
+        );
         previousTarget = [...target];
+        previousWaistYawRad = frame.waist_yaw_rad ?? 0;
         elapsed += transitionSeconds;
         const frameHoldSeconds = poseWhileSeconds ?? holdSecondsOverride ?? frame.hold_seconds;
         const remainingRunSeconds = runForSeconds === null
@@ -713,6 +781,7 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
           break;
         }
       }
+      lastCycleCompleted = cycleCompleted;
       cycleCount += 1;
       const repeats = runForSeconds !== null
         || finishAfterSeconds !== null
@@ -737,15 +806,44 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
         break;
       }
     }
+    if (lastCycleCompleted) {
+      returnSamples.forEach((sample, index) => {
+        animateTransition(
+          sample.target_rad,
+          returnSampleDurations[index],
+          `${motion.name} · recorded release`,
+          sample.waist_yaw_rad ?? previousWaistYawRad,
+        );
+        previousTarget = [...sample.target_rad];
+        previousWaistYawRad = sample.waist_yaw_rad ?? 0;
+      });
+    }
     if (returnToDefault) {
-      const returnDelta = Math.max(...previousTarget.map((position, index) => (
-        Math.abs(position - DEFAULT_ARM_POSE_RAD[index])
-      )));
-      const returnSeconds = Math.max(
-        1 / ARM_SDK_TARGET_RATE_HZ,
-        returnDelta / Math.min(speedRadS, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND),
+      const returnDelta = Math.max(
+        ...previousTarget.map((position, index) => Math.abs(position - DEFAULT_ARM_POSE_RAD[index])),
+        Math.abs(previousWaistYawRad),
       );
-      animateTransition(DEFAULT_ARM_POSE_RAD, returnSeconds, `${motion.name} · return to relaxed default`);
+      const plannedReturnSeconds = workspace.return_transition_seconds
+        ?? defaultArmTransitionSeconds(
+          previousTarget,
+          DEFAULT_ARM_POSE_RAD,
+          workspace.trajectory_profile,
+          previousWaistYawRad,
+          0,
+        );
+      const returnSeconds = armMotionPlaybackTransitionSeconds(
+        plannedReturnSeconds,
+        returnDelta,
+        speedRadS,
+        usesRecordedTiming,
+        workspace.trajectory_profile,
+      );
+      animateTransition(
+        DEFAULT_ARM_POSE_RAD,
+        returnSeconds,
+        `${motion.name} · return to relaxed default`,
+        0,
+      );
     }
   };
 
@@ -1366,7 +1464,7 @@ export function buildLegacyG1SimulationFrames(pythonCode, options = {}) {
           }
           const options = {
             speedRadS: node.method === 'arm_motion'
-              ? ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND
+              ? null
               : node.values.at(-1),
             returnToDefault: node.method !== 'arm_motion',
             ...(node.method === 'gesture' ? { repeatCount: node.values[1] } : {}),

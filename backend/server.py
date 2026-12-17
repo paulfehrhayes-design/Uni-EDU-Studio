@@ -156,6 +156,21 @@ except ImportError:
     )
     from map_alignment import MapAlignmentError, align_occupancy_maps, transform_pose_between_maps
 
+if __package__:
+    from .motion_processing.trajectory import (
+        DEFAULT_MAX_ACCELERATION_RAD_PER_SECOND_SQUARED,
+        DEFAULT_MAX_JERK_RAD_PER_SECOND_CUBED,
+        MotionTrajectoryError,
+        generate_arm_trajectory,
+    )
+else:
+    from motion_processing.trajectory import (
+        DEFAULT_MAX_ACCELERATION_RAD_PER_SECOND_SQUARED,
+        DEFAULT_MAX_JERK_RAD_PER_SECOND_CUBED,
+        MotionTrajectoryError,
+        generate_arm_trajectory,
+    )
+
 G1_JOINT_NAMES = tuple(name for name, _ in JOINT_MOTOR_INDICES)
 
 # 确保 unitree_sdk2py 在路径中
@@ -4503,7 +4518,7 @@ def _validate_arm_workspace(workspace: dict) -> None:
     if not isinstance(name, str) or not name.strip() or len(name) > 120:
         raise HTTPException(status_code=400, detail="Arm workspace name must contain 1 to 120 characters.")
     trajectory_profile = workspace.get("trajectory_profile", "smoothstep")
-    if not isinstance(trajectory_profile, str) or trajectory_profile not in {"smoothstep", "recorded_linear"}:
+    if not isinstance(trajectory_profile, str) or trajectory_profile not in {"smoothstep", "recorded_linear", "ruckig"}:
         raise HTTPException(status_code=400, detail="Arm workspace trajectory profile is unsupported.")
     peak_speed_multiplier = 1.5 if trajectory_profile == "smoothstep" else 1.0
     catalog_source = workspace.get("catalog_source")
@@ -4671,6 +4686,128 @@ def _validate_arm_workspace(workspace: dict) -> None:
                 status_code=400,
                 detail=f"Arm gesture repeat transition: {error}",
             ) from error
+    if trajectory_profile == "ruckig":
+        naturalization = workspace.get("naturalization")
+        if (
+            not isinstance(naturalization, dict)
+            or naturalization.get("engine") != "ruckig"
+            or not isinstance(naturalization.get("segments"), list)
+            or naturalization.get("original_trajectory_profile") not in {"smoothstep", "recorded_linear"}
+        ):
+            raise HTTPException(status_code=400, detail="Naturalized Ruckig motion data is missing.")
+        parameters = naturalization.get("parameters")
+        if not isinstance(parameters, dict):
+            raise HTTPException(status_code=400, detail="Naturalized Ruckig parameters are missing.")
+        for field, maximum in (
+            ("max_velocity_rad_s", MAX_JOINT_SPEED_RAD_PER_SECOND),
+            ("max_acceleration_rad_s2", 100.0),
+            ("max_jerk_rad_s3", 1000.0),
+        ):
+            value = parameters.get(field)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or not 0 < float(value) <= maximum
+            ):
+                raise HTTPException(status_code=400, detail=f"Naturalized Ruckig {field} is invalid.")
+        expected_segment_ids = {
+            transition["id"] for transition in transitions
+        } if transitions else {
+            keyframe["id"] for keyframe in keyframes
+        }
+        expected_segment_ids.update(
+            sample["id"] for sample in return_samples if isinstance(sample, dict)
+        )
+        expected_segment_ids.add("return_to_start")
+        segment_map = {
+            segment.get("id"): segment
+            for segment in naturalization["segments"]
+            if isinstance(segment, dict)
+        }
+        if (
+            set(segment_map) != expected_segment_ids
+            or len(segment_map) != len(naturalization["segments"])
+        ):
+            raise HTTPException(status_code=400, detail="Naturalized Ruckig motion segments do not match the workspace.")
+        original_transition_seconds = naturalization.get("original_transition_seconds")
+        original_return_sample_seconds = naturalization.get("original_return_sample_seconds")
+        original_return_seconds = naturalization.get("original_return_transition_seconds")
+        if (
+            not isinstance(original_transition_seconds, list)
+            or len(original_transition_seconds) != len(keyframes)
+            or not isinstance(original_return_sample_seconds, list)
+            or len(original_return_sample_seconds) != len(return_samples)
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or not 0 <= float(value) <= 3600
+                for value in [*original_transition_seconds, *original_return_sample_seconds]
+            )
+            or isinstance(original_return_seconds, bool)
+            or not isinstance(original_return_seconds, (int, float))
+            or not math.isfinite(float(original_return_seconds))
+            or not 0 <= float(original_return_seconds) <= 3600
+        ):
+            raise HTTPException(status_code=400, detail="Naturalized Ruckig restore data is invalid.")
+        total_naturalized_samples = 0
+        for segment in segment_map.values():
+            times = segment.get("time_seconds")
+            samples = segment.get("positions_rad")
+            segment_duration = segment.get("duration_seconds")
+            if (
+                not isinstance(times, list)
+                or not isinstance(samples, list)
+                or len(times) != len(samples)
+                or len(samples) < 2
+                or isinstance(segment_duration, bool)
+                or not isinstance(segment_duration, (int, float))
+                or not math.isfinite(float(segment_duration))
+                or segment_duration <= 0
+                or any(
+                    isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
+                    for value in times
+                )
+                or any(
+                    not isinstance(sample, list)
+                    or len(sample) != len(ARM_JOINT_NAMES) + 1
+                    or any(
+                        isinstance(value, bool) or not isinstance(value, (int, float))
+                        or not math.isfinite(float(value))
+                        for value in sample
+                    )
+                    for sample in samples
+                )
+            ):
+                raise HTTPException(status_code=400, detail="Naturalized Ruckig segment samples are invalid.")
+            total_naturalized_samples += len(samples)
+            if total_naturalized_samples > 30000:
+                raise HTTPException(status_code=400, detail="Naturalized Ruckig workspace exceeds the sample limit.")
+            if (
+                abs(float(times[0])) > 1e-6
+                or abs(float(times[-1]) - float(segment_duration)) > 0.01
+                or any(float(later) <= float(earlier) for earlier, later in zip(times, times[1:]))
+            ):
+                raise HTTPException(status_code=400, detail="Naturalized Ruckig sample times are invalid.")
+            previous_sample = None
+            for sample in samples:
+                try:
+                    checked_sample = validate_arm_target_collision_free(sample[:10], sample[10])
+                    if previous_sample is not None:
+                        validate_arm_transition_collision_free(
+                            previous_sample[:10],
+                            checked_sample,
+                            previous_sample[10],
+                            sample[10],
+                        )
+                except Exception as error:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Naturalized Ruckig segment fails the clearance check: {error}",
+                    ) from error
+                previous_sample = sample
     seen_return_ids = set()
     for index, sample in enumerate(return_samples):
         if not isinstance(sample, dict):
@@ -4977,6 +5114,215 @@ def list_legacy_arm_workspaces(user: dict = Depends(auth_required)):
         return {"workspaces": [json.loads(row["workspace_json"]) for row in rows]}
     finally:
         conn.close()
+
+
+@app.post("/api/robot/arm-workspaces/naturalize")
+def naturalize_legacy_arm_workspace(request: dict, user: dict = Depends(auth_required)):
+    _require_teacher(user)
+    workspace = request.get("workspace")
+    if not isinstance(workspace, dict):
+        raise HTTPException(status_code=400, detail="Provide an arm workspace to naturalize.")
+    workspace = json.loads(json.dumps(workspace))
+    existing_naturalization = workspace.get("naturalization")
+    if isinstance(existing_naturalization, dict) and existing_naturalization.get("engine") == "ruckig":
+        workspace["trajectory_profile"] = existing_naturalization.get(
+            "original_trajectory_profile",
+            "smoothstep",
+        )
+        original_transitions = existing_naturalization.get("original_transition_seconds")
+        if isinstance(original_transitions, list) and len(original_transitions) == len(workspace.get("transitions", [])):
+            for transition, duration in zip(workspace["transitions"], original_transitions):
+                transition["duration_seconds"] = duration
+        original_return_samples = existing_naturalization.get("original_return_sample_seconds")
+        if isinstance(original_return_samples, list) and len(original_return_samples) == len(workspace.get("return_samples", [])):
+            for sample, duration in zip(workspace["return_samples"], original_return_samples):
+                sample["transition_seconds"] = duration
+        workspace["return_transition_seconds"] = existing_naturalization.get(
+            "original_return_transition_seconds",
+            workspace.get("return_transition_seconds"),
+        )
+        workspace.pop("naturalization", None)
+    if workspace.get("schema_version") == 1:
+        previous_frame_id = None
+        transitions = []
+        for frame in workspace.get("keyframes", []):
+            transitions.append({
+                "id": f"transition-{uuid.uuid4().hex}",
+                "from_keyframe_id": previous_frame_id,
+                "to_keyframe_id": frame.get("id"),
+                "duration_seconds": frame.pop("transition_seconds", CONTROL_PERIOD_SECONDS),
+            })
+            previous_frame_id = frame.get("id")
+        workspace["schema_version"] = 2
+        workspace["transitions"] = transitions
+    _normalize_arm_workspace_ending(workspace)
+    _normalize_arm_workspace_type(workspace)
+    _validate_arm_workspace(workspace)
+
+    max_velocity = request.get("max_velocity_rad_s", DEFAULT_JOINT_SPEED_RAD_PER_SECOND)
+    max_acceleration = request.get(
+        "max_acceleration_rad_s2",
+        DEFAULT_MAX_ACCELERATION_RAD_PER_SECOND_SQUARED,
+    )
+    max_jerk = request.get("max_jerk_rad_s3", DEFAULT_MAX_JERK_RAD_PER_SECOND_CUBED)
+    preview_hz = request.get("preview_sample_hz", 30)
+    limits = (
+        ("Maximum joint speed", max_velocity, 0.0, MAX_JOINT_SPEED_RAD_PER_SECOND),
+        ("Maximum acceleration", max_acceleration, 0.0, 100.0),
+        ("Maximum jerk", max_jerk, 0.0, 1000.0),
+    )
+    for label, value, minimum, maximum in limits:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or not minimum < float(value) <= maximum
+        ):
+            raise HTTPException(status_code=400, detail=f"{label} must be greater than zero and at most {maximum:g}.")
+    if isinstance(preview_hz, bool) or not isinstance(preview_hz, int) or not 5 <= preview_hz <= 60:
+        raise HTTPException(status_code=400, detail="Naturalized preview rate must be from 5 to 60 Hz.")
+
+    sequence: list[dict] = []
+    for index, frame in enumerate(workspace["keyframes"]):
+        transition = workspace["transitions"][index]
+        target = list(frame["target_rad"]) + [float(frame.get("waist_yaw_rad") or 0.0)]
+        sequence.append({
+            "id": transition["id"],
+            "target": target,
+            "minimum_duration": max(CONTROL_PERIOD_SECONDS, float(transition["duration_seconds"])),
+            "kind": "pose",
+            "index": index,
+        })
+    for index, sample in enumerate(workspace.get("return_samples", [])):
+        target = list(sample["target_rad"]) + [float(sample.get("waist_yaw_rad") or 0.0)]
+        sequence.append({
+            "id": sample["id"],
+            "target": target,
+            "minimum_duration": max(CONTROL_PERIOD_SECONDS, float(sample["transition_seconds"])),
+            "kind": "return_sample",
+            "index": index,
+        })
+    sequence.append({
+        "id": "return_to_start",
+        "target": list(DEFAULT_ARM_POSE_RAD) + [0.0],
+        "minimum_duration": max(
+            CONTROL_PERIOD_SECONDS,
+            float(workspace.get("return_transition_seconds") or CONTROL_PERIOD_SECONDS),
+        ),
+        "kind": "return",
+        "index": 0,
+    })
+
+    segments: list[dict] = []
+    timing_adjustments: list[dict] = []
+    total_preview_samples = 0
+    safety_previous = list(DEFAULT_ARM_POSE_RAD) + [0.0]
+    try:
+        for segment in sequence:
+            safety_trajectory = generate_arm_trajectory(
+                safety_previous,
+                segment["target"],
+                max_velocity_rad_s=float(max_velocity),
+                max_acceleration_rad_s2=float(max_acceleration),
+                max_jerk_rad_s3=float(max_jerk),
+                minimum_duration_seconds=segment["minimum_duration"],
+                sample_period_seconds=CONTROL_PERIOD_SECONDS,
+            )
+            for frame_index, positions in enumerate(safety_trajectory["positions_rad"]):
+                try:
+                    checked_arm = validate_arm_target_collision_free(positions[:10], positions[10])
+                    if frame_index:
+                        previous_sample = safety_trajectory["positions_rad"][frame_index - 1]
+                        validate_arm_transition_collision_free(
+                            previous_sample[:10],
+                            checked_arm,
+                            previous_sample[10],
+                            positions[10],
+                        )
+                except Exception as error:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Naturalized path '{segment['id']}' fails the clearance check: {error}",
+                    ) from error
+            measured_velocity = max(safety_trajectory["peak_velocity_rad_s"], default=0.0)
+            measured_acceleration = max(safety_trajectory["peak_acceleration_rad_s2"], default=0.0)
+            measured_jerk = max(safety_trajectory["peak_jerk_rad_s3"], default=0.0)
+            if (
+                measured_velocity > float(max_velocity) + 0.01
+                or measured_acceleration > float(max_acceleration) + 0.05
+                or measured_jerk > float(max_jerk) + 0.5
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Naturalized path '{segment['id']}' exceeded a configured motion limit.",
+                )
+            preview = generate_arm_trajectory(
+                safety_previous,
+                segment["target"],
+                max_velocity_rad_s=float(max_velocity),
+                max_acceleration_rad_s2=float(max_acceleration),
+                max_jerk_rad_s3=float(max_jerk),
+                minimum_duration_seconds=segment["minimum_duration"],
+                sample_period_seconds=1.0 / preview_hz,
+            )
+            total_preview_samples += len(preview["positions_rad"])
+            if total_preview_samples > 30000:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Naturalized preview exceeds the workspace size limit; reduce preview rate or shorten transitions.",
+                )
+            actual_duration = float(preview["duration_seconds"])
+            if actual_duration > segment["minimum_duration"] + 0.001:
+                timing_adjustments.append({
+                    "id": segment["id"],
+                    "requested_seconds": segment["minimum_duration"],
+                    "required_seconds": actual_duration,
+                })
+            segments.append({
+                "id": segment["id"],
+                "kind": segment["kind"],
+                "index": segment["index"],
+                "duration_seconds": actual_duration,
+                "time_seconds": preview["time_seconds"],
+                "positions_rad": preview["positions_rad"],
+            })
+            safety_previous = segment["target"]
+    except MotionTrajectoryError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+    naturalization = {
+        "engine": "ruckig",
+        "original_trajectory_profile": workspace.get("trajectory_profile", "smoothstep"),
+        "original_transition_seconds": [
+            transition["duration_seconds"] for transition in workspace["transitions"]
+        ],
+        "original_return_sample_seconds": [
+            sample["transition_seconds"] for sample in workspace.get("return_samples", [])
+        ],
+        "original_return_transition_seconds": workspace["return_transition_seconds"],
+        "parameters": {
+            "max_velocity_rad_s": float(max_velocity),
+            "max_acceleration_rad_s2": float(max_acceleration),
+            "max_jerk_rad_s3": float(max_jerk),
+            "preview_sample_hz": preview_hz,
+        },
+        "segments": segments,
+    }
+    for segment in segments:
+        if segment["kind"] == "pose":
+            workspace["transitions"][segment["index"]]["duration_seconds"] = segment["duration_seconds"]
+        elif segment["kind"] == "return_sample":
+            workspace["return_samples"][segment["index"]]["transition_seconds"] = segment["duration_seconds"]
+        else:
+            workspace["return_transition_seconds"] = segment["duration_seconds"]
+    workspace["trajectory_profile"] = "ruckig"
+    workspace["naturalization"] = naturalization
+    _validate_arm_workspace(workspace)
+    return {
+        "workspace": workspace,
+        "timing_adjustments": timing_adjustments,
+        "validated_at_control_hz": int(round(1 / CONTROL_PERIOD_SECONDS)),
+    }
 
 
 @app.put("/api/robot/arm-workspaces/{workspace_id}")
@@ -5666,6 +6012,24 @@ def run_legacy_arm_target_test(
                     request.workspace.get("trajectory_profile", "smoothstep")
                     if request.workspace is not None
                     else "smoothstep"
+                ),
+                max_velocity_rad_s=(
+                    request.workspace["naturalization"]["parameters"]["max_velocity_rad_s"]
+                    if request.workspace is not None
+                    and request.workspace.get("trajectory_profile") == "ruckig"
+                    else DEFAULT_JOINT_SPEED_RAD_PER_SECOND
+                ),
+                max_acceleration_rad_s2=(
+                    request.workspace["naturalization"]["parameters"]["max_acceleration_rad_s2"]
+                    if request.workspace is not None
+                    and request.workspace.get("trajectory_profile") == "ruckig"
+                    else DEFAULT_MAX_ACCELERATION_RAD_PER_SECOND_SQUARED
+                ),
+                max_jerk_rad_s3=(
+                    request.workspace["naturalization"]["parameters"]["max_jerk_rad_s3"]
+                    if request.workspace is not None
+                    and request.workspace.get("trajectory_profile") == "ruckig"
+                    else DEFAULT_MAX_JERK_RAD_PER_SECOND_CUBED
                 ),
                 include_recording=True,
                 confirm_robot_stationary=request.confirm_robot_stationary,

@@ -7,9 +7,9 @@ import {
 import {
   DEFAULT_ARM_POSE_RAD,
   G1_ARM_JOINT_NAMES,
-  defaultArmTransitionSeconds,
   getArmMotionSafetyDiagnostics,
   getArmMotionTimeline,
+  minimumArmTransitionSeconds,
   validateArmMotionWorkspace,
 } from './g1ArmTrajectory.js';
 
@@ -49,7 +49,7 @@ test('uses manually checked Legacy recordings and action types', () => {
   const flippedClap = workspaces.find((workspace) => workspace.name === 'clap (Flipped)');
 
   assert.equal(clap.motion_type, 'gesture');
-  assert.equal(clap.trajectory_profile, 'smoothstep');
+  assert.equal(clap.trajectory_profile, 'recorded_linear');
   assert.ok(clap.keyframes.length < 43);
   assert.deepEqual(clap.return_samples, []);
   const sourceIndexForFrame = (frame) => Number(frame.id.split('-').at(-1)) - 1;
@@ -98,7 +98,7 @@ test('uses manually checked Legacy recordings and action types', () => {
   );
   const poseFrame = poseRecording.frames[44];
   assert.equal(pose.motion_type, 'pose');
-  assert.equal(pose.trajectory_profile, 'smoothstep');
+  assert.equal(pose.trajectory_profile, 'recorded_linear');
   assert.equal(pose.keyframes.length, 1);
   assert.deepEqual(
     pose.keyframes[0].target_rad,
@@ -144,12 +144,15 @@ test('uses manually checked Legacy recordings and action types', () => {
       action,
     );
     assert.equal(mapped.keyframes[0].hold_seconds, holdSeconds, `${action} hold`);
-    const expectedIncomingDuration = defaultArmTransitionSeconds(
+    const expectedIncomingDuration = Math.max(
+      selected.time_s,
+      minimumArmTransitionSeconds(
       DEFAULT_ARM_POSE_RAD,
       mapped.keyframes[0].target_rad,
-      'smoothstep',
+      'recorded_linear',
       0,
       mapped.keyframes[0].waist_yaw_rad ?? 0,
+      ),
     );
     assert.equal(mapped.transitions[0].duration_seconds, expectedIncomingDuration, action);
     const rawReturnCount = restIndex - releaseStartIndex + 1;
@@ -157,6 +160,7 @@ test('uses manually checked Legacy recordings and action types', () => {
     assert.ok(mapped.return_samples.length > 0, `${action} retains its authored return path`);
     let previousTarget = mapped.keyframes[0].target_rad;
     let previousWaistYaw = mapped.keyframes[0].waist_yaw_rad ?? 0;
+    let previousReturnTime = selected.time_s + holdSeconds;
     for (const sample of mapped.return_samples) {
       const sampleIndex = Number(sample.id.split('-').at(-1)) - 1;
       assert.ok(sampleIndex >= releaseStartIndex && sampleIndex <= restIndex);
@@ -170,14 +174,18 @@ test('uses manually checked Legacy recordings and action types', () => {
       );
       assert.equal(
         sample.transition_seconds,
-        defaultArmTransitionSeconds(
-          previousTarget,
-          sample.target_rad,
-          'smoothstep',
-          previousWaistYaw,
-          sample.waist_yaw_rad ?? 0,
+        Math.max(
+          source.frames[sampleIndex].time_s - previousReturnTime,
+          minimumArmTransitionSeconds(
+            previousTarget,
+            sample.target_rad,
+            'recorded_linear',
+            previousWaistYaw,
+            sample.waist_yaw_rad ?? 0,
+          ),
         ),
       );
+      previousReturnTime = source.frames[sampleIndex].time_s;
       previousTarget = sample.target_rad;
       previousWaistYaw = sample.waist_yaw_rad ?? 0;
     }
@@ -193,6 +201,17 @@ test('uses manually checked Legacy recordings and action types', () => {
       Math.abs(timeline.duration_seconds - (timeline.return_transition.start_time_seconds
         + mapped.return_transition_seconds)) < 1e-9,
       `${action} timeline includes the final alignment`,
+    );
+    assert.equal(
+      mapped.return_transition_seconds,
+      minimumArmTransitionSeconds(
+        previousTarget,
+        DEFAULT_ARM_POSE_RAD,
+        'recorded_linear',
+        previousWaistYaw,
+        0,
+      ),
+      `${action} final alignment uses only the required safe duration`,
     );
   }
 });
@@ -212,7 +231,7 @@ test('gesture mappings become reduced smooth trajectories from selected capture 
     const mapped = workspaces.find((item) => item.name === action);
     const indexes = G1_ARM_JOINT_NAMES.map((jointName) => source.joint_names.indexOf(jointName));
     assert.equal(mapped.motion_type, 'gesture', action);
-    assert.equal(mapped.trajectory_profile, 'smoothstep', `${action} authored profile`);
+    assert.equal(mapped.trajectory_profile, 'recorded_linear', `${action} authored profile`);
     assert.ok(mapped.keyframes.length < endFrameIndex + 1, `${action} is reduced to authored keyframes`);
     assert.deepEqual(mapped.return_samples, [], `${action} has no raw return samples`);
     assert.ok(
@@ -243,14 +262,21 @@ test('gesture mappings become reduced smooth trajectories from selected capture 
       const fromWaistYaw = keyframeIndex === 0
         ? 0
         : mapped.keyframes[keyframeIndex - 1].waist_yaw_rad ?? 0;
+      const sourceTime = source.frames[sourceIndex].time_s;
+      const previousTime = keyframeIndex === 0
+        ? 0
+        : source.frames[Number(mapped.keyframes[keyframeIndex - 1].id.split('-').at(-1)) - 1].time_s;
       assert.equal(
         mapped.transitions[keyframeIndex].duration_seconds,
-        defaultArmTransitionSeconds(
-          fromTarget,
-          keyframe.target_rad,
-          'smoothstep',
-          fromWaistYaw,
-          keyframe.waist_yaw_rad ?? 0,
+        Math.max(
+          sourceTime - previousTime,
+          minimumArmTransitionSeconds(
+            fromTarget,
+            keyframe.target_rad,
+            'recorded_linear',
+            fromWaistYaw,
+            keyframe.waist_yaw_rad ?? 0,
+          ),
         ),
         `${action} custom transition ${keyframeIndex}`,
       );
@@ -259,10 +285,10 @@ test('gesture mappings become reduced smooth trajectories from selected capture 
     assert.equal(getArmMotionTimeline(mapped).return_transitions.length, 0);
     assert.equal(
       mapped.return_transition_seconds,
-      defaultArmTransitionSeconds(
+      minimumArmTransitionSeconds(
         mapped.keyframes.at(-1).target_rad,
         DEFAULT_ARM_POSE_RAD,
-        'smoothstep',
+        'recorded_linear',
         mapped.keyframes.at(-1).waist_yaw_rad ?? 0,
         0,
       ),

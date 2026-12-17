@@ -7,7 +7,10 @@ import {
   ARM_SDK_TARGET_RATE_HZ,
   DEFAULT_ARM_POSE_RAD,
   armTransitionDurationForSpeed,
+  armTransitionPeakSpeedForDuration,
   armTransitionSpeedForDuration,
+  armMotionPlaybackTransitionSeconds,
+  armMotionInterpolationProgress,
   buildArmMotionFrames,
   defaultArmTransitionSeconds,
   createArmMotionWorkspace,
@@ -53,7 +56,7 @@ test('arm trajectory minimum duration follows the largest joint delta and safe s
   assert.equal(ARM_MAX_JOINT_SPEED_RAD_PER_SECOND, 30);
   assert.equal(ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND, 3);
   assert.equal(minimumArmTransitionSeconds(workspace.keyframes[0].target_rad, target), 0.5 / 30);
-  assert.equal(defaultArmTransitionSeconds(workspace.keyframes[0].target_rad, target), 0.5 / 3);
+  assert.equal(defaultArmTransitionSeconds(workspace.keyframes[0].target_rad, target), 0.168);
   assert.equal(minimumArmTransitionSeconds(target, target), ARM_CONTROL_PERIOD_SECONDS);
 });
 
@@ -113,7 +116,9 @@ test('transition speed input maps to a duration within the SDK execution limit',
   const duration = armTransitionDurationForSpeed(from, target, 0.25);
   assert.equal(duration, 2);
   assert.equal(armTransitionSpeedForDuration(from, target, duration), 0.25);
-  assert.equal(armTransitionDurationForSpeed(from, target, 30), 0.5 / 30);
+  const maximumSpeedDuration = armTransitionDurationForSpeed(from, target, 30);
+  assert.equal(maximumSpeedDuration, 0.02);
+  assert.equal(armTransitionSpeedForDuration(from, target, maximumSpeedDuration), 25);
   assert.throws(() => armTransitionDurationForSpeed(from, target, 30.01), /no greater than/);
 });
 
@@ -157,7 +162,7 @@ test('changing pose distance adjusts transition duration while preserving peak s
   );
   assert.equal(
     tooFastPreviousDuration,
-    minimumArmTransitionSeconds(from, shorterTarget),
+    armTransitionDurationForSpeed(from, shorterTarget, ARM_MAX_JOINT_SPEED_RAD_PER_SECOND),
   );
 });
 
@@ -167,9 +172,45 @@ test('new arm workspaces use the default joint speed for pose transitions', () =
   const workspace = createArmMotionWorkspace('Default-speed motion', { targets: [target] });
   assert.equal(workspace.trajectory_profile, 'smoothstep');
   assert.equal(workspace.transitions[0].duration_seconds, (0.6 * 1.5) / ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND);
+  assert.ok(Math.abs(armTransitionSpeedForDuration(
+    DEFAULT_ARM_POSE_RAD,
+    target,
+    workspace.transitions[0].duration_seconds,
+    workspace.trajectory_profile,
+  ) - ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND) < 0.001);
+  const tinyTarget = [...DEFAULT_ARM_POSE_RAD];
+  tinyTarget[0] += 0.01;
+  const tinyDuration = armTransitionDurationForSpeed(
+    DEFAULT_ARM_POSE_RAD,
+    tinyTarget,
+    ARM_DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+    'smoothstep',
+  );
+  assert.equal(tinyDuration, ARM_CONTROL_PERIOD_SECONDS);
+  assert.ok(Math.abs(
+    armTransitionPeakSpeedForDuration(
+      DEFAULT_ARM_POSE_RAD,
+      tinyTarget,
+      tinyDuration,
+      'smoothstep',
+    ) - 2.5) < 1e-12);
+});
+
+test('legacy arm playback preserves recorded transition time while new motion uses the selected speed', () => {
+  assert.equal(armMotionPlaybackTransitionSeconds(0.1, 0.6, 3, true), 0.1);
+  assert.equal(armMotionPlaybackTransitionSeconds(0.03, 0.6), 0.032);
+  assert.ok(Math.abs(armMotionPlaybackTransitionSeconds(0.1, 0.6, 3) - 0.3) < 1e-12);
+  assert.equal(armMotionPlaybackTransitionSeconds(0.3, 0.6, 30), 0.032);
+  assert.equal(
+    armMotionPlaybackTransitionSeconds(0.001, 0, 3, true),
+    ARM_CONTROL_PERIOD_SECONDS,
+  );
 });
 
 test('new motions ease in and out while Legacy recordings retain linear interpolation', () => {
+  assert.equal(armMotionInterpolationProgress(0.25, 'smoothstep'), 0.15625);
+  assert.equal(armMotionInterpolationProgress(0.25, 'recorded_linear'), 0.25);
+
   const target = [...DEFAULT_ARM_POSE_RAD];
   target[0] += 0.9;
   const workspace = createArmMotionWorkspace('Eased motion', { targets: [target] });
@@ -189,7 +230,10 @@ test('arm motion preview interpolates transition and hold samples at the selecte
   workspace.preview_sample_hz = 5;
   const frames = buildArmMotionFrames(workspace);
   assert.equal(frames[0].time, ARM_CONTROL_PERIOD_SECONDS);
-  assert.ok(Math.abs(frames.at(-1).time - (4 + ARM_CONTROL_PERIOD_SECONDS + 0.5 / 3)) < 0.0001);
+  const expectedDuration = workspace.keyframes.reduce((total, frame, index) => (
+    total + workspace.transitions[index].duration_seconds + frame.hold_seconds
+  ), 0) + workspace.return_transition_seconds;
+  assert.ok(Math.abs(frames.at(-1).time - expectedDuration) < 0.0001);
   assert.equal(frames.at(-1).kind, 'return');
   assert.equal(frames.at(-1).joints_rad[0], DEFAULT_ARM_POSE_RAD[0]);
   assert.ok(frames.some((frame) => frame.kind === 'hold'));
@@ -382,6 +426,55 @@ test('arm trajectory rejects safe keyframes whose connecting path collides', () 
     () => validateArmMotionWorkspace(workspace),
     /transition passes through a self-collision/,
   );
+});
+
+test('naturalized Ruckig samples drive preview while preserving authored keyframes', () => {
+  const target = [...DEFAULT_ARM_POSE_RAD];
+  target[0] = 0.5;
+  const workspace = createArmMotionWorkspace('Naturalized action', { targets: [target] });
+  const incoming = workspace.transitions[0];
+  const incomingDuration = incoming.duration_seconds;
+  const returnDuration = workspace.return_transition_seconds;
+  const withWaist = (positions, waist = 0) => [...positions, waist];
+  const midpoint = [...DEFAULT_ARM_POSE_RAD];
+  midpoint[0] = (DEFAULT_ARM_POSE_RAD[0] + target[0]) / 2;
+  const returnMidpoint = [...DEFAULT_ARM_POSE_RAD];
+  returnMidpoint[0] = (target[0] + DEFAULT_ARM_POSE_RAD[0]) / 2;
+
+  workspace.trajectory_profile = 'ruckig';
+  workspace.naturalization = {
+    engine: 'ruckig',
+    original_trajectory_profile: 'smoothstep',
+    segments: [
+      {
+        id: incoming.id,
+        duration_seconds: incomingDuration,
+        time_seconds: [0, incomingDuration / 2, incomingDuration],
+        positions_rad: [
+          withWaist(DEFAULT_ARM_POSE_RAD),
+          withWaist(midpoint),
+          withWaist(target),
+        ],
+      },
+      {
+        id: 'return_to_start',
+        duration_seconds: returnDuration,
+        time_seconds: [0, returnDuration / 2, returnDuration],
+        positions_rad: [
+          withWaist(target),
+          withWaist(returnMidpoint),
+          withWaist(DEFAULT_ARM_POSE_RAD),
+        ],
+      },
+    ],
+  };
+
+  const halfway = getArmMotionFrameAtTime(workspace, incomingDuration / 2);
+  assert.ok(Math.abs(halfway.joints_rad[0] - midpoint[0]) < 1e-9);
+  assert.deepEqual(workspace.keyframes[0].target_rad, target);
+  assert.ok(buildArmMotionFrames(workspace).some((frame) => (
+    frame.kind === 'transition' && Math.abs(frame.joints_rad[0] - midpoint[0]) < 1e-9
+  )));
 });
 
 test('arm workspaces support more than 32 editable poses up to the configured cap', () => {

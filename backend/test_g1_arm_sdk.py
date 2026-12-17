@@ -1,4 +1,5 @@
 import unittest
+import os
 import sys
 import types
 import xml.etree.ElementTree as ET
@@ -329,6 +330,40 @@ class G1ArmSdkTests(unittest.TestCase):
         for index, sample in enumerate(samples):
             self.assertAlmostEqual(sample[0], target[0] * (index + 1) / 5)
         self.assertEqual(len(publisher.messages), 6)
+
+    @unittest.skipUnless(
+        os.environ.get("UNI_EDU_RUCKIG_WORKER")
+        and Path(os.environ["UNI_EDU_RUCKIG_WORKER"]).is_file(),
+        "Build the native Ruckig worker and set UNI_EDU_RUCKIG_WORKER to run this test.",
+    )
+    def test_ruckig_profile_executes_validated_samples_at_sdk_rate(self):
+        start = [
+            0.35, 0.18, 0.0, 0.87, 0.0,
+            0.35, -0.18, 0.0, 0.87, 0.0,
+        ]
+        controller, publisher = self.make_controller(state=available_state(start))
+        target = list(start)
+        target[0] = 0.5
+
+        duration = controller.move_to(
+            target,
+            duration_seconds=0.5,
+            profile="ruckig",
+            max_velocity_rad_s=2.0,
+            max_acceleration_rad_s2=4.0,
+            max_jerk_rad_s3=12.0,
+        )
+
+        self.assertGreaterEqual(duration, 0.5)
+        positions = [
+            message.motor_cmd[ARM_MOTOR_INDICES[0]].q
+            for message in publisher.messages
+        ]
+        self.assertAlmostEqual(positions[-1], target[0], places=7)
+        self.assertTrue(all(
+            abs(current - previous) <= 2.0 * CONTROL_PERIOD_SECONDS + 1e-5
+            for previous, current in zip(positions, positions[1:])
+        ))
 
     def test_move_to_honors_a_slower_requested_duration_and_rejects_an_unsafe_short_one(self):
         controller, publisher = self.make_controller()

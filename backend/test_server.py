@@ -1801,9 +1801,13 @@ class ServerClassroomTests(unittest.TestCase):
                 "candidate_id": None,
                 "catalog_id": None,
                 "transition_seconds": None,
+                "waist_yaw_rad_by_target": None,
                 "hold_seconds": request.hold_seconds,
                 "hold_seconds_by_target": None,
                 "trajectory_profile": "smoothstep",
+                "max_velocity_rad_s": server.DEFAULT_JOINT_SPEED_RAD_PER_SECOND,
+                "max_acceleration_rad_s2": server.DEFAULT_MAX_ACCELERATION_RAD_PER_SECOND_SQUARED,
+                "max_jerk_rad_s3": server.DEFAULT_MAX_JERK_RAD_PER_SECOND_CUBED,
                 "confirm_robot_stationary": True,
                 "confirm_arm_area_clear": True,
                 "include_recording": True,
@@ -3995,6 +3999,43 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
             server._validate_arm_workspace(workspace)
         self.assertIn("connect", raised.exception.detail)
 
+    def test_naturalization_preserves_keyframes_and_validates_native_segments(self):
+        workspace = self.workspace()
+        frame = workspace["keyframes"][0]
+        frame.pop("transition_seconds")
+        workspace["schema_version"] = 2
+        workspace["transitions"] = [{
+            "id": "transition-1",
+            "from_keyframe_id": None,
+            "to_keyframe_id": frame["id"],
+            "duration_seconds": server.CONTROL_PERIOD_SECONDS,
+        }]
+        workspace["return_transition_seconds"] = server.CONTROL_PERIOD_SECONDS
+        expected_target = list(frame["target_rad"])
+
+        def fake_generate(start, target, *, minimum_duration_seconds, **_):
+            return {
+                "duration_seconds": minimum_duration_seconds,
+                "time_seconds": [0.0, minimum_duration_seconds],
+                "positions_rad": [list(start), list(target)],
+                "peak_velocity_rad_s": [0.0] * len(start),
+                "peak_acceleration_rad_s2": [0.0] * len(start),
+                "peak_jerk_rad_s3": [0.0] * len(start),
+            }
+
+        with patch.object(server, "generate_arm_trajectory", side_effect=fake_generate):
+            result = server.naturalize_legacy_arm_workspace(
+                {"workspace": workspace},
+                {"role": "teacher", "username": "teacher"},
+            )
+
+        naturalized = result["workspace"]
+        self.assertEqual(naturalized["trajectory_profile"], "ruckig")
+        self.assertEqual(naturalized["keyframes"][0]["target_rad"], expected_target)
+        self.assertEqual(len(naturalized["naturalization"]["segments"]), 2)
+        self.assertEqual(result["timing_adjustments"], [])
+        server._validate_arm_workspace(naturalized)
+
     def test_explicit_approval_requires_passing_physical_evidence(self):
         workspace = self.workspace()
         workspace["lifecycle"]["test_status"] = "untested"
@@ -4013,6 +4054,37 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
 
     def test_physical_test_persists_raw_evidence_and_teacher_observation(self):
         workspace = self.workspace()
+        keyframe = workspace["keyframes"][0]
+        keyframe.pop("transition_seconds")
+        workspace["schema_version"] = 2
+        workspace["transitions"] = [{
+            "id": "transition-1",
+            "from_keyframe_id": None,
+            "to_keyframe_id": keyframe["id"],
+            "duration_seconds": server.CONTROL_PERIOD_SECONDS,
+        }]
+        workspace["return_transition_seconds"] = server.CONTROL_PERIOD_SECONDS
+
+        def fake_generate(start, target, *, minimum_duration_seconds, **_):
+            return {
+                "duration_seconds": minimum_duration_seconds,
+                "time_seconds": [0.0, minimum_duration_seconds],
+                "positions_rad": [list(start), list(target)],
+                "peak_velocity_rad_s": [0.0] * len(start),
+                "peak_acceleration_rad_s2": [0.0] * len(start),
+                "peak_jerk_rad_s3": [0.0] * len(start),
+            }
+
+        with patch.object(server, "generate_arm_trajectory", side_effect=fake_generate):
+            workspace = server.naturalize_legacy_arm_workspace(
+                {
+                    "workspace": workspace,
+                    "max_velocity_rad_s": 1.25,
+                    "max_acceleration_rad_s2": 2.5,
+                    "max_jerk_rad_s3": 9.0,
+                },
+                {"role": "teacher", "username": "teacher"},
+            )["workspace"]
         workspace["lifecycle"] = {
             "test_status": "untested",
             "test_evidence": None,
@@ -4021,12 +4093,13 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
         }
         server._store_arm_workspace(workspace, "teacher")
         keyframe = workspace["keyframes"][0]
+        return_duration = workspace["return_transition_seconds"]
         request = server.LegacyArmTargetTestRequest(
             targets_rad=[keyframe["target_rad"], list(server.DEFAULT_ARM_POSE_RAD)],
             candidate_id=workspace["id"],
             transition_seconds=[
-                keyframe["transition_seconds"],
-                server.CONTROL_PERIOD_SECONDS,
+                workspace["transitions"][0]["duration_seconds"],
+                return_duration,
             ],
             hold_seconds_by_target=[keyframe["hold_seconds"], 0],
             workspace=workspace,
@@ -4105,6 +4178,22 @@ class LegacyArmWorkspaceTests(unittest.TestCase):
         test_target.assert_called_once()
         self.assertEqual(capture_order, ["low_state", "low_state", "pose"])
         self.assertTrue(test_target.call_args.kwargs["include_recording"])
+        self.assertEqual(test_target.call_args.kwargs["trajectory_profile"], "ruckig")
+        self.assertEqual(
+            {
+                key: test_target.call_args.kwargs[key]
+                for key in (
+                    "max_velocity_rad_s",
+                    "max_acceleration_rad_s2",
+                    "max_jerk_rad_s3",
+                )
+            },
+            {
+                "max_velocity_rad_s": 1.25,
+                "max_acceleration_rad_s2": 2.5,
+                "max_jerk_rad_s3": 9.0,
+            },
+        )
         self.assertEqual(result["workspace"]["lifecycle"]["test_status"], "passed")
         self.assertNotIn("recording", result)
         evidence_id = result["evidence_id"]

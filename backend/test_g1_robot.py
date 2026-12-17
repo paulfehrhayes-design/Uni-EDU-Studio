@@ -623,7 +623,7 @@ class G1RobotProgramTests(unittest.TestCase):
                 self.position = target
                 return duration_seconds
 
-            def hold(self, target, duration, stop_requested):
+            def hold(self, target, duration, stop_requested, **options):
                 self.holds.append((tuple(target), duration))
 
             def release(self):
@@ -658,6 +658,24 @@ class G1RobotProgramTests(unittest.TestCase):
         self.assertEqual(result["ending_behavior"], "return_to_default")
         self.assertTrue(controller.released)
 
+        fast_workspace = {
+            "trajectory_profile": "smoothstep",
+            "keyframes": [{
+                "target_rad": target,
+                "waist_yaw_rad": 0.0,
+                "transition_seconds": 0.03,
+                "hold_seconds": 0,
+            }],
+            "ending": {"behavior": "release_in_final"},
+        }
+        fast_controller = FakeController()
+        g1_robot.execute_approved_arm_workspace(
+            fast_workspace,
+            fast_controller,
+            speed_rad_s=None,
+        )
+        self.assertAlmostEqual(fast_controller.moves[0][1], 0.03)
+
         recorded_workspace = {**workspace, "trajectory_profile": "recorded_linear"}
         recorded_controller = FakeController()
         g1_robot.execute_approved_arm_workspace(
@@ -670,6 +688,86 @@ class G1RobotProgramTests(unittest.TestCase):
         self.assertAlmostEqual(recorded_controller.moves[0][1], 0.2)
         self.assertAlmostEqual(recorded_controller.moves[1][1], 0.2)
         self.assertEqual(recorded_controller.moves[0][2], {"profile": "recorded_linear"})
+
+        timestamped_workspace = {
+            **workspace,
+            "trajectory_profile": "recorded_linear",
+            "source_recording": {"id": "legacy-wave", "label": "Legacy recording · Wave"},
+            "return_samples": [{
+                "target_rad": [target[0] - 0.4, *target[1:]],
+                "waist_yaw_rad": 0.2,
+                "transition_seconds": 0.07,
+            }],
+            "return_transition_seconds": 0.1,
+            "keyframes": [{
+                **workspace["keyframes"][0],
+                "waist_yaw_rad": 0.4,
+                "transition_seconds": 0.1,
+            }],
+        }
+        timestamped_controller = FakeController()
+        g1_robot.execute_approved_arm_workspace(
+            timestamped_workspace,
+            timestamped_controller,
+            speed_rad_s=3,
+        )
+        self.assertEqual(
+            [move[1] for move in timestamped_controller.moves],
+            [0.1, 0.07],
+        )
+        self.assertEqual(
+            timestamped_controller.moves[1][2],
+            {"profile": "recorded_linear", "waist_yaw_rad": 0.2},
+        )
+
+        timestamped_return_controller = FakeController()
+        g1_robot.execute_approved_arm_workspace(
+            timestamped_workspace,
+            timestamped_return_controller,
+            speed_rad_s=3,
+            return_to_default=True,
+        )
+        self.assertEqual(
+            [move[1] for move in timestamped_return_controller.moves],
+            [0.1, 0.07, 0.1],
+        )
+        self.assertEqual(
+            timestamped_return_controller.moves[0][2],
+            {"profile": "recorded_linear", "waist_yaw_rad": 0.4},
+        )
+        self.assertEqual(
+            timestamped_return_controller.moves[1][2],
+            {"profile": "recorded_linear", "waist_yaw_rad": 0.2},
+        )
+
+        naturalized_workspace = {
+            **workspace,
+            "trajectory_profile": "ruckig",
+            "naturalization": {
+                "parameters": {
+                    "max_velocity_rad_s": 1.25,
+                    "max_acceleration_rad_s2": 2.5,
+                    "max_jerk_rad_s3": 9.0,
+                },
+            },
+        }
+        naturalized_controller = FakeController()
+        g1_robot.execute_approved_arm_workspace(
+            naturalized_workspace,
+            naturalized_controller,
+            speed_rad_s=3,
+            hold_seconds=0.25,
+            return_to_default=True,
+        )
+        self.assertEqual(
+            naturalized_controller.moves[0][2],
+            {
+                "profile": "ruckig",
+                "max_velocity_rad_s": 1.25,
+                "max_acceleration_rad_s2": 2.5,
+                "max_jerk_rad_s3": 9.0,
+            },
+        )
 
     def test_gesture_cycle_count_runs_exact_cycles_then_returns_to_default(self):
         first_target = list(g1_robot.DEFAULT_ARM_POSE_RAD)

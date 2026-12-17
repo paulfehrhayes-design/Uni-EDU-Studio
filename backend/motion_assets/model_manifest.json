@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "status": "disabled_pending_g1_runtime_validation",
+  "automatic_downloads_allowed": false,
+  "source_repository": "https://huggingface.co/nvidia/GEM-X",
+  "source_revision": "b111f2dcf3ebcf57965fd53499cb645dfa5ba25c",
+  "license": {
+    "name": "NVIDIA Open Model License",
+    "url": "https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/",
+    "acceptance_required_before_download": true
+  },
+  "models": [
+    {
+      "name": "Body Pose",
+      "filename": "body_s240000.ckpt",
+      "url": "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/body_s240000.ckpt",
+      "size_bytes": 3538753341,
+      "sha256": "e244d27f2834eb6382c5f6b9cbf2a38681b685514a1b2e86f8f3d2592d614959",
+      "purpose": "Body pose and frozen features consumed by the native77 Body Motion model."
+    },
+    {
+      "name": "Body Motion native77",
+      "filename": "motion_native77_e774_s292175.ckpt",
+      "url": "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/motion_native77_e774_s292175.ckpt",
+      "size_bytes": 187134331,
+      "sha256": "c7790f4587e518bcea40cb8281c9be2233d37f6caa668835462542760dcf82aa",
+      "purpose": "Temporal body-motion estimation from native77 observations."
+    },
+    {
+      "name": "ViTPose observation model",
+      "filename": "vitpose.pth",
+      "url": "https://huggingface.co/nvidia/GEM-X/resolve/b111f2dcf3ebcf57965fd53499cb645dfa5ba25c/vitpose.pth",
+      "size_bytes": 3388483384,
+      "sha256": "8e3eec71dbd6bb745eba8c6debe3e4b97bcfd1d01f300099f2eedf50b9a80c8e",
+      "purpose": "Native77 2D keypoint observations for video motion estimation."
+    }
+  ],
+  "not_yet_pinned": [
+    {
+      "name": "YOLOX-X HumanArt person detector",
+      "reason": "Upstream publishes a ZIP archive and extraction instructions, but an independently verified archive/member checksum has not been recorded."
+    },
+    {
+      "name": "SOMA-X runtime geometry and rig assets",
+      "reason": "The pinned SOMA-X checkout contains LFS assets with additional model/identity terms; none are required by the currently enabled Ruckig-only feature."
+    }
+  ],
+  "storage": {
+    "required_model_bytes": 7114371056,
+    "minimum_free_space_reserve_bytes": 21474836480,
+    "note": "The reserve is a conservative preflight gate; actual runtime, detector, geometry, and temporary extraction sizes have not been measured on the G1."
+  },
+  "download_policy": "Do not download these models until the onboard runtime, licensing acceptance, detector checksum, and G1 inference self-test are implemented and validated."
+}

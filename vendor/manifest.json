@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "vendored": [
+    {
+      "name": "GEM-X",
+      "repository": "https://github.com/NVlabs/GEM-X",
+      "commit": "4aef1452e5df171deff4f293c08e643eb450981e",
+      "license": "Apache-2.0 source; model weights use NVIDIA Open Model License",
+      "path": "vendor/gem-x",
+      "included": "Upstream source, documentation, tests, and license/attribution notices.",
+      "excluded": "Demo media and pretrained model weights."
+    },
+    {
+      "name": "SOMA-X",
+      "repository": "https://github.com/NVlabs/SOMA-X",
+      "commit": "01ab5b5c0876058bd27d34b1607d74b2e55e0cf4",
+      "license": "Apache-2.0 source; optional identity assets have separate terms",
+      "path": "vendor/soma-x",
+      "included": "Upstream source, documentation, tests, and license/attribution notices.",
+      "excluded": "LFS model, rig, identity, and example assets; none are installed or fetched automatically."
+    },
+    {
+      "name": "SOMA Retargeter",
+      "repository": "https://github.com/NVIDIA/soma-retargeter",
+      "commit": "cbdb2b494a2af82137bf9b6f15122d60167281c4",
+      "license": "Apache-2.0 source; included robot-description and dependency license notices are retained",
+      "path": "vendor/soma-retargeter",
+      "included": "Upstream source, configuration, documentation, and license notices.",
+      "excluded": "Separately licensed BONES-SEED motion samples, LFS documentation media, and robot meshes."
+    },
+    {
+      "name": "ruckig",
+      "repository": "https://github.com/pantor/ruckig",
+      "commit": "4b30fdc917360740092b6a07baa263876d9ba15d",
+      "version": "0.19.6",
+      "license": "MIT",
+      "path": "vendor/ruckig",
+      "integration": "Local C++ state-to-state trajectory generation; cloud waypoint client disabled. G1 compiler compatibility remains to be measured."
+    }
+  ]
+}

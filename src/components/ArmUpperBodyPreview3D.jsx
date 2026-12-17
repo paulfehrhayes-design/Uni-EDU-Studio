@@ -36,14 +36,6 @@ const INITIAL_VIEW = Object.freeze({
 });
 const INITIAL_POSE = Object.freeze([0.35, 0.18, 0, 0.87, 0, 0.35, -0.18, 0, 0.87, 0]);
 
-function getJointLabel(name) {
-  return name
-    .replace(/_joint$/, '')
-    .split('_')
-    .map((word) => word[0].toUpperCase() + word.slice(1))
-    .join(' ');
-}
-
 function visibleRobotBounds(robot) {
   const bounds = new THREE.Box3();
   robot.updateWorldMatrix(true, true);
@@ -106,7 +98,6 @@ function addJointHandles(joints) {
     );
     handle.name = `arm-joint-handle-${name}`;
     handle.userData.armJointName = name;
-    handle.userData.label = getJointLabel(name);
     handle.userData.baseColor = color;
     handle.renderOrder = 5;
     const side = name.startsWith('left_') ? 1 : -1;
@@ -189,12 +180,13 @@ export default function ArmUpperBodyPreview3D({
   targets,
   waistYaw = 0,
   onJointChange,
+  onJointSelect,
 }) {
   const [renderError, setRenderError] = useState('');
-  const [activeJointLabel, setActiveJointLabel] = useState('');
   const mountRef = useRef(null);
   const targetsRef = useRef({ targets, waistYaw });
   const changeCallbackRef = useRef(onJointChange);
+  const selectCallbackRef = useRef(onJointSelect);
   const viewRef = useRef({ ...INITIAL_VIEW });
   const initialViewRef = useRef({ ...INITIAL_VIEW });
   const cameraRef = useRef(null);
@@ -210,6 +202,10 @@ export default function ArmUpperBodyPreview3D({
   useEffect(() => {
     changeCallbackRef.current = onJointChange;
   }, [onJointChange]);
+
+  useEffect(() => {
+    selectCallbackRef.current = onJointSelect;
+  }, [onJointSelect]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -304,13 +300,12 @@ export default function ArmUpperBodyPreview3D({
       renderer.domElement.focus({ preventScroll: true });
       const handle = getJointHandleAtPointer(handles, camera, renderer.domElement, event);
       if (handle && event.button === 0) {
-        const wasSelected = selectedHandleRef.current === handle;
         if (selectedHandleRef.current && selectedHandleRef.current !== handle) {
           selectedHandleRef.current.scale.setScalar(1);
           selectedHandleRef.current.material.emissiveIntensity = 0.2;
         }
         selectedHandleRef.current = handle;
-        setActiveJointLabel(handle.userData.label);
+        selectCallbackRef.current?.(handle.userData.armJointName);
         const material = handle.material;
         material.emissiveIntensity = 0.85;
         handle.scale.setScalar(1.28);
@@ -319,8 +314,6 @@ export default function ArmUpperBodyPreview3D({
           pointerId: event.pointerId,
           lastX: event.clientX,
           lastY: event.clientY,
-          wasSelected,
-          moved: false,
           handle,
         };
         renderer.domElement.style.cursor = 'grabbing';
@@ -334,7 +327,7 @@ export default function ArmUpperBodyPreview3D({
         selectedHandleRef.current.material.emissiveIntensity = 0.2;
         selectedHandleRef.current = null;
         hoveredHandleRef.current = null;
-        setActiveJointLabel('');
+        selectCallbackRef.current?.('');
       }
       pointerStatesRef.current.set(event.pointerId, {
         x: event.clientX,
@@ -352,7 +345,6 @@ export default function ArmUpperBodyPreview3D({
         jointDrag.lastX = event.clientX;
         jointDrag.lastY = event.clientY;
         if (delta) {
-          jointDrag.moved = true;
           changeCallbackRef.current?.(jointDrag.jointName, delta);
         }
         event.preventDefault();
@@ -370,9 +362,6 @@ export default function ArmUpperBodyPreview3D({
           if (hoveredHandle) hoveredHandle.material.emissiveIntensity = 0.55;
           hoveredHandleRef.current = hoveredHandle;
         }
-        setActiveJointLabel(
-          hoveredHandle?.userData.label || selectedHandleRef.current?.userData.label || '',
-        );
         renderer.domElement.style.cursor = hoveredHandle ? 'pointer' : 'grab';
         return;
       }
@@ -388,20 +377,9 @@ export default function ArmUpperBodyPreview3D({
     const onPointerUp = (event) => {
       const jointDrag = jointDragRef.current;
       if (jointDrag?.pointerId === event.pointerId) {
-        if (jointDrag.wasSelected && !jointDrag.moved) {
-          jointDrag.handle.scale.setScalar(1);
-          jointDrag.handle.material.emissiveIntensity = 0.2;
-          selectedHandleRef.current = null;
-          setActiveJointLabel(
-            hoveredHandleRef.current === jointDrag.handle
-              ? ''
-              : hoveredHandleRef.current?.userData.label || '',
-          );
-        } else {
-          jointDrag.handle.material.emissiveIntensity = hoveredHandleRef.current === jointDrag.handle
-            ? 0.85
-            : 0.65;
-        }
+        jointDrag.handle.material.emissiveIntensity = hoveredHandleRef.current === jointDrag.handle
+          ? 0.85
+          : 0.65;
         jointDragRef.current = null;
       }
       pointerStatesRef.current.delete(event.pointerId);
@@ -525,32 +503,27 @@ export default function ArmUpperBodyPreview3D({
       className="absolute inset-0 overflow-hidden rounded-xl bg-[radial-gradient(ellipse_at_50%_42%,#ffffff_0%,#e8eef5_100%)]"
       aria-label="Interactive G1 upper body arm motion preview"
     >
-      {activeJointLabel && (
-        <div className="pointer-events-none absolute left-1/2 top-3 z-10 -translate-x-1/2 rounded-full border border-white/80 bg-slate-950/85 px-3 py-1.5 text-xs font-semibold tracking-wide text-white shadow-lg">
-          {activeJointLabel}
-        </div>
-      )}
       {renderError && (
         <div role="alert" className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-slate-100/95 p-6 text-center text-sm text-slate-700">
           {renderError}
         </div>
       )}
-      <div data-testid="arm-preview-legend" className="pointer-events-none absolute left-3 right-[9.5rem] top-3 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-slate-300/80 bg-white/85 px-3 py-2 text-xs font-medium text-slate-700 shadow-sm backdrop-blur-sm">
-        <span>Drag a joint marker to pose</span>
+      <div data-testid="arm-preview-legend" className="pointer-events-none absolute left-3 right-[9.5rem] top-3 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-slate-400 bg-white/95 px-3 py-2 text-xs font-semibold leading-5 text-slate-800 shadow-md backdrop-blur-sm sm:text-sm">
+        <span>Click a joint to select its control · drag to pose</span>
         <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-sky-600" /> Left arm</span>
         <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-pink-600" /> Right arm</span>
         <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-amber-500" /> Waist yaw</span>
         <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-cyan-500" /> Fixed base</span>
         <span>Drag empty space to orbit 360°</span>
       </div>
-      <div role="group" aria-label="Arm preview camera controls" className="absolute right-3 top-3 z-10 flex items-center gap-1 rounded-lg border border-slate-300/80 bg-white/85 p-1 shadow-sm backdrop-blur-sm">
-        <button type="button" aria-label="Zoom out" title="Zoom out" onClick={() => zoom(1.12)} className="flex h-9 w-9 items-center justify-center rounded-md text-slate-700 hover:bg-slate-100">
-          <Minus size={16} />
+      <div role="group" aria-label="Arm preview camera controls" className="absolute right-3 top-3 z-20 flex items-center gap-1 rounded-lg border border-slate-400 bg-white p-1 shadow-md">
+        <button type="button" aria-label="Zoom out" title="Zoom out" onClick={() => zoom(1.12)} className="flex h-11 w-11 items-center justify-center rounded-md text-slate-900 hover:bg-slate-100">
+          <Minus size={20} strokeWidth={3} />
         </button>
-        <button type="button" aria-label="Zoom in" title="Zoom in" onClick={() => zoom(0.89)} className="flex h-9 w-9 items-center justify-center rounded-md text-slate-700 hover:bg-slate-100">
-          <Plus size={16} />
+        <button type="button" aria-label="Zoom in" title="Zoom in" onClick={() => zoom(0.89)} className="flex h-11 w-11 items-center justify-center rounded-md text-slate-900 hover:bg-slate-100">
+          <Plus size={20} strokeWidth={3} />
         </button>
-        <button type="button" aria-label="Reset camera view" title="Reset front view" onClick={resetView} className="flex h-9 w-9 items-center justify-center rounded-md text-slate-700 hover:bg-slate-100">
+        <button type="button" aria-label="Reset camera view" title="Reset front view" onClick={resetView} className="flex h-11 w-11 items-center justify-center rounded-md text-slate-900 hover:bg-slate-100">
           <RotateCcw size={15} />
         </button>
       </div>

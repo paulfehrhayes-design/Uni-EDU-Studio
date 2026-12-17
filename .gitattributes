@@ -1,0 +1,2 @@
+*.usd !text !filter !merge !diff
+*.bvh !text !filter !merge !diff
