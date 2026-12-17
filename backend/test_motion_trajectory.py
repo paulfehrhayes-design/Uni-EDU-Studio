@@ -16,6 +16,12 @@ except ImportError:
 
 
 class RuckigTrajectoryTests(unittest.TestCase):
+    def test_type_annotations_are_deferred_for_python_38_compatibility(self):
+        self.assertIsInstance(
+            generate_arm_trajectory.__annotations__["start_positions_rad"],
+            str,
+        )
+
     def test_rejects_mismatched_joint_positions(self):
         with self.assertRaisesRegex(MotionTrajectoryError, "counts must match"):
             generate_arm_trajectory([0.0], [0.0, 1.0])
